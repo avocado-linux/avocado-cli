@@ -1054,6 +1054,15 @@ enum ConnectExtCommands {
         /// Profile name (defaults to the active default profile)
         #[arg(long)]
         profile: Option<String>,
+        /// After confirm, poll the version status until it reaches --wait-for
+        #[arg(long)]
+        wait: bool,
+        /// Status to wait for (ingested also accepts published)
+        #[arg(long, value_enum, default_value_t = commands::connect::ext::WaitTarget::Published, requires = "wait")]
+        wait_for: commands::connect::ext::WaitTarget,
+        /// Give up waiting after this many seconds
+        #[arg(long, default_value_t = 5400, requires = "wait")]
+        wait_timeout: u64,
     },
     /// Show the status of a published extension version
     Status {
@@ -4229,6 +4238,9 @@ async fn main() -> Result<()> {
                     targets,
                     config,
                     profile,
+                    wait,
+                    wait_for,
+                    wait_timeout,
                 } => {
                     let cmd = commands::connect::ext::ExtPublishCommand {
                         config,
@@ -4240,6 +4252,9 @@ async fn main() -> Result<()> {
                         release,
                         arch,
                         targets,
+                        wait,
+                        wait_for,
+                        wait_timeout,
                     };
                     cmd.execute().await?;
                     Ok(())

@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::time::Duration;
 
 use crate::commands::connect::client;
 use crate::utils::output::{print_info, print_success, OutputLevel};
@@ -64,6 +65,111 @@ fn parse_nevra(path: &Path) -> Result<(String, String, String, String)> {
     ))
 }
 
+/// Status a `--wait` publish stops on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum WaitTarget {
+    Published,
+    Ingested,
+}
+
+impl WaitTarget {
+    fn as_str(self) -> &'static str {
+        match self {
+            WaitTarget::Published => "published",
+            WaitTarget::Ingested => "ingested",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaitDecision {
+    Continue,
+    Done,
+    Failed,
+}
+
+const WAIT_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Decide what a polled version status means for the chosen wait target.
+/// `ingested` is reached before `published`, so a published version also
+/// satisfies an ingested target; the reverse does not hold.
+fn wait_decision(status: &str, target: WaitTarget) -> WaitDecision {
+    match (status, target) {
+        ("failed", _) => WaitDecision::Failed,
+        ("published", _) => WaitDecision::Done,
+        ("ingested", WaitTarget::Ingested) => WaitDecision::Done,
+        _ => WaitDecision::Continue,
+    }
+}
+
+/// Poll `fetch` (status plus the stored error, if any) until the target
+/// status, a failure, or the timeout. `on_change` sees each new status.
+async fn wait_for_status<F, Fut>(
+    mut fetch: F,
+    target: WaitTarget,
+    interval: Duration,
+    timeout: Duration,
+    mut on_change: impl FnMut(&str),
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(String, Option<String>)>>,
+{
+    let start = tokio::time::Instant::now();
+    let mut last: Option<String> = None;
+    loop {
+        let (status, error) = fetch().await?;
+        if last.as_deref() != Some(status.as_str()) {
+            on_change(&status);
+            last = Some(status.clone());
+        }
+        match wait_decision(&status, target) {
+            WaitDecision::Done => return Ok(()),
+            WaitDecision::Failed => {
+                anyhow::bail!(
+                    "extension version failed: {}",
+                    error.unwrap_or_else(|| "no error recorded".to_string())
+                );
+            }
+            WaitDecision::Continue => {}
+        }
+        if start.elapsed() >= timeout {
+            anyhow::bail!(
+                "timed out after {}s waiting for {}; last status: {status}",
+                timeout.as_secs(),
+                target.as_str()
+            );
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+async fn fetch_version_status(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+) -> Result<(String, Option<String>)> {
+    let res = client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .context("status request failed")?;
+    let code = res.status().as_u16();
+    let body = res.text().await.unwrap_or_default();
+    if !(200..300).contains(&code) {
+        return Err(api_error(code, &body));
+    }
+    let data: serde_json::Value =
+        serde_json::from_str(&body).context("failed to parse status response")?;
+    let status = data["data"]["status"]
+        .as_str()
+        .context("status response missing status")?
+        .to_string();
+    let error = data["data"]["error"].as_str().map(|e| e.to_string());
+    Ok((status, error))
+}
+
 pub struct ExtPublishCommand {
     pub config: String,
     pub org: Option<String>,
@@ -74,6 +180,9 @@ pub struct ExtPublishCommand {
     pub release: Option<String>,
     pub arch: Option<String>,
     pub targets: Option<String>,
+    pub wait: bool,
+    pub wait_for: WaitTarget,
+    pub wait_timeout: u64,
 }
 
 impl ExtPublishCommand {
@@ -238,6 +347,24 @@ impl ExtPublishCommand {
             &format!("Track it:  avocado connect ext status {id}"),
             OutputLevel::Normal,
         );
+
+        if self.wait {
+            let url = format!("{api}/api/admin/extensions/{id}");
+            wait_for_status(
+                || fetch_version_status(&client, &url, &token),
+                self.wait_for,
+                WAIT_POLL_INTERVAL,
+                Duration::from_secs(self.wait_timeout),
+                |st| {
+                    print_info(&format!("Status: {st}"), OutputLevel::Normal);
+                },
+            )
+            .await?;
+            print_success(
+                &format!("{name}-{version} reached {}.", self.wait_for.as_str()),
+                OutputLevel::Normal,
+            );
+        }
         Ok(())
     }
 }
@@ -336,4 +463,109 @@ fn api_and_token(
         client::load_config()?.context("Not logged in. Run 'avocado connect auth login' first.")?;
     let (_name, p) = cfg.resolve_profile(profile, org.as_deref())?;
     Ok((p.api_url.trim_end_matches('/').to_string(), p.token.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const TICK: Duration = Duration::from_millis(5);
+
+    type Polled = std::future::Ready<Result<(String, Option<String>)>>;
+
+    /// Yields the scripted statuses in order, then repeats the last one.
+    fn scripted(seq: Vec<(&'static str, Option<&'static str>)>) -> impl FnMut() -> Polled {
+        let seq = RefCell::new(seq.into_iter());
+        let mut last = ("", None);
+        move || {
+            if let Some(n) = seq.borrow_mut().next() {
+                last = n;
+            }
+            std::future::ready(Ok((last.0.to_string(), last.1.map(String::from))))
+        }
+    }
+
+    #[test]
+    fn ext_wait_published_target_done_on_published_continues_on_ingested() {
+        assert_eq!(
+            wait_decision("published", WaitTarget::Published),
+            WaitDecision::Done
+        );
+        assert_eq!(
+            wait_decision("ingested", WaitTarget::Published),
+            WaitDecision::Continue
+        );
+    }
+
+    #[test]
+    fn ext_wait_ingested_target_done_on_ingested_and_on_published() {
+        assert_eq!(
+            wait_decision("ingested", WaitTarget::Ingested),
+            WaitDecision::Done
+        );
+        assert_eq!(
+            wait_decision("published", WaitTarget::Ingested),
+            WaitDecision::Done
+        );
+        assert_eq!(
+            wait_decision("pending", WaitTarget::Ingested),
+            WaitDecision::Continue
+        );
+    }
+
+    #[tokio::test]
+    async fn ext_wait_failed_returns_stored_error() {
+        let f = scripted(vec![
+            ("pending", None),
+            ("failed", Some("pulp rejected rpm")),
+        ]);
+        let err = wait_for_status(
+            f,
+            WaitTarget::Published,
+            TICK,
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("pulp rejected rpm"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_progresses_to_target_and_reports_each_change() {
+        let f = scripted(vec![
+            ("pending", None),
+            ("pending", None),
+            ("ingested", None),
+            ("published", None),
+        ]);
+        let mut seen = Vec::new();
+        wait_for_status(
+            f,
+            WaitTarget::Published,
+            TICK,
+            Duration::from_secs(5),
+            |s| seen.push(s.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen, vec!["pending", "ingested", "published"]);
+    }
+
+    #[tokio::test]
+    async fn ext_wait_times_out_naming_last_status() {
+        let f = scripted(vec![("pending", None), ("ingested", None)]);
+        let err = wait_for_status(
+            f,
+            WaitTarget::Published,
+            TICK,
+            Duration::from_millis(30),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        let m = err.to_string();
+        assert!(m.contains("timed out") && m.contains("ingested"), "{m}");
+    }
 }
