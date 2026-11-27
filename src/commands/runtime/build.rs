@@ -3558,6 +3558,8 @@ elif [ -f "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}" ]; then
     echo "  Applying var file from extension '{ext_name}': {clean_pattern}"
     mkdir -p "$(dirname "$VAR_DIR/{dest}")"
     cp -f "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}" "$VAR_DIR/{dest}"
+else
+    echo "WARNING: extension '{ext_name}' var_files source not found: {clean_pattern}"
 fi"#
             )
         })
@@ -3577,11 +3579,26 @@ struct VarFilesCopy {
     placed: String,
 }
 
+/// Where `runtime_var_files_script` puts a runtime `var_files` source, under
+/// `$VAR_DIR`. The copy goes to `<dest>/<basename of source>`, so a source
+/// that ends in `.` (such as `seed/conf/.`) puts its content straight into
+/// `dest`. `None` when the copy target cannot be known or leaves `dest`
+/// (an empty source, `/`, or one that ends in `..`).
+fn runtime_var_files_placed(source: &str, dest: &str) -> Option<String> {
+    let base = source.trim_end_matches('/').rsplit('/').next()?;
+    let dest = dest.trim_matches('/');
+    match base {
+        "" | ".." => None,
+        "." => Some(dest.to_string()),
+        _ if dest.is_empty() => Some(base.to_string()),
+        _ => Some(format!("{dest}/{base}")),
+    }
+}
+
 /// Every copy that `ext_var_files_script` and `runtime_var_files_script`
 /// make, so the build can record what they placed and remove it again.
-/// A runtime source with no last path part (such as `.`) is left out: what it
-/// places cannot be known from the config, so it is never recorded or
-/// removed.
+/// A copy whose target is all of var staging, or cannot be known, is left
+/// out, so it is never recorded or removed.
 fn var_files_copies(
     ext_var_files: &[(String, String)],
     runtime_var_files: &[crate::utils::config::VarFileMapping],
@@ -3595,17 +3612,9 @@ fn var_files_copies(
         }
     });
     let runtime = runtime_var_files.iter().filter_map(|mapping| {
-        let base = std::path::Path::new(&mapping.source)
-            .file_name()?
-            .to_str()?;
-        let dest = mapping.dest.trim_matches('/');
         Some(VarFilesCopy {
             source: format!("{src_root}/{}", mapping.source),
-            placed: if dest.is_empty() {
-                base.to_string()
-            } else {
-                format!("{dest}/{base}")
-            },
+            placed: runtime_var_files_placed(&mapping.source, &mapping.dest)?,
         })
     });
     ext.chain(runtime)
@@ -3648,7 +3657,7 @@ var_files_provides() {{{provides}
 }}
 if [ -f "$var_files_list" ]; then
     # Reverse order puts a directory's content before the directory.
-    sort -rzu "$var_files_list" | while IFS= read -r -d '' relpath; do
+    LC_ALL=C sort -rzu "$var_files_list" | while IFS= read -r -d '' relpath; do
         [ -n "$relpath" ] || continue
         # Never reach outside var staging, whatever the list holds.
         case "$relpath" in /*|.|..|../*|*/../*|*/..) continue ;; esac
@@ -4104,7 +4113,19 @@ extensions:
                     dest: "".to_string(),
                 },
                 VarFileMapping {
+                    source: "seed/conf/.".to_string(),
+                    dest: "etc".to_string(),
+                },
+                VarFileMapping {
                     source: ".".to_string(),
+                    dest: "lib".to_string(),
+                },
+                VarFileMapping {
+                    source: ".".to_string(),
+                    dest: "/".to_string(),
+                },
+                VarFileMapping {
+                    source: "seed/..".to_string(),
                     dest: "lib".to_string(),
                 },
             ],
@@ -4121,6 +4142,8 @@ extensions:
                 ("$AVOCADO_EXT_SYSROOTS/app/var/lib/app.conf", "lib/app.conf"),
                 ("/opt/src/seed/conf/", "lib/conf"),
                 ("/opt/src/top", "top"),
+                ("/opt/src/seed/conf/.", "etc"),
+                ("/opt/src/.", "lib"),
             ]
         );
     }
@@ -4248,6 +4271,36 @@ extensions:
         assert!(var.join("lib/app/primed").exists());
         assert!(var.join("lib/app/old.txt").exists());
         assert_eq!(std::fs::read(&list).unwrap(), b"");
+    }
+
+    /// A runtime source that ends in `/.` copies its content straight into
+    /// `dest`; the record and the removal follow that. An extension pattern
+    /// with no source in the sysroot is reported.
+    #[cfg(unix)]
+    #[test]
+    fn var_files_dot_source_is_recorded_where_the_copy_puts_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for rel in ["src/seed/conf/c.txt", "src/seed/conf/d.txt"] {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, rel).unwrap();
+        }
+        let ext = [("app", "var/lib/missing/**")];
+        let runtime = [("seed/conf/.", "etc")];
+
+        let out = run_var_files_build(root, &ext, &runtime);
+        assert!(
+            out.contains("WARNING: extension 'app' var_files source not found: var/lib/missing"),
+            "{out}"
+        );
+        assert!(root.join("var/etc/c.txt").exists());
+        assert!(!root.join("var/etc/conf").exists());
+
+        std::fs::remove_file(root.join("src/seed/conf/c.txt")).unwrap();
+        run_var_files_build(root, &ext, &runtime);
+        assert!(!root.join("var/etc/c.txt").exists());
+        assert!(root.join("var/etc/d.txt").exists());
     }
 
     #[test]
