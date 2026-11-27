@@ -2416,57 +2416,31 @@ echo "Provisioned update authority: metadata/root.json""#
         //   compression: btrfs property set
         //   quotas: btrfs quota enable + btrfs qgroup limit
 
-        // Build var_files section: apply extension var_files to var staging in reverse order
-        // (last in extensions list applied first = lowest priority, first applied last = wins conflicts)
-        let var_files_section = {
-            let mut var_files_commands = Vec::new();
-
-            // Process in reverse order so first-listed extension wins conflicts
-            for ext_name in ext_list.iter().rev() {
-                let var_files = parsed
+        // Extension var_files in the order they are applied: last in the
+        // extensions list first (lowest priority), so the first-listed
+        // extension is applied last and wins conflicts.
+        let ext_var_files: Vec<(String, String)> = ext_list
+            .iter()
+            .rev()
+            .flat_map(|ext_name| {
+                parsed
                     .get("extensions")
                     .and_then(|e| e.get(*ext_name))
                     .map(crate::utils::config::get_ext_var_files)
-                    .unwrap_or_default();
-
-                if !var_files.is_empty() {
-                    for pattern in &var_files {
-                        // Strip trailing glob suffixes and leading "var/" to get the dest path under $VAR_DIR
-                        let clean_pattern = pattern.trim_end_matches("/**").trim_end_matches("/*");
-                        // The pattern is relative to the sysroot (e.g., "var/lib/docker")
-                        // $VAR_DIR maps to /var on the target, so strip the leading "var/" for dest
-                        let dest = clean_pattern.strip_prefix("var/").unwrap_or(clean_pattern);
-                        var_files_commands.push(format!(
-                            r#"
-if [ -d "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}" ]; then
-    echo "  Applying var files from extension '{ext_name}': {clean_pattern}/"
-    mkdir -p "$VAR_DIR/{dest}"
-    cp -a "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}/." "$VAR_DIR/{dest}/"
-elif [ -f "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}" ]; then
-    echo "  Applying var file from extension '{ext_name}': {clean_pattern}"
-    mkdir -p "$(dirname "$VAR_DIR/{dest}")"
-    cp -f "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}" "$VAR_DIR/{dest}"
-fi"#
-                        ));
-                    }
-                }
-            }
-
-            if var_files_commands.is_empty() {
-                "# No extension var_files to apply".to_string()
-            } else {
-                format!(
-                    "echo \"Applying extension var files to var partition...\"\n{}",
-                    var_files_commands.join("\n")
-                )
-            }
-        };
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|pattern| (ext_name.to_string(), pattern))
+            })
+            .collect();
+        let var_files_section = ext_var_files_script(&ext_var_files);
 
         // Build runtime-level var_files section
-        let runtime_var_files_section = runtime_var_files_script(
-            &crate::utils::config::get_runtime_var_files(&merged_runtime),
-            "/opt/src",
-        );
+        let runtime_var_files = crate::utils::config::get_runtime_var_files(&merged_runtime);
+        let runtime_var_files_section = runtime_var_files_script(&runtime_var_files, "/opt/src");
+
+        let var_files_copies = var_files_copies(&ext_var_files, &runtime_var_files, "/opt/src");
+        let var_files_prune_section = var_files_prune_script(&var_files_copies);
+        let var_files_record_section = var_files_record_script(&var_files_copies);
 
         // Helper closure: given the rootfs/initramfs ImageConfig the runtime
         // resolves to, render the users/groups script that will edit the
@@ -2621,6 +2595,7 @@ export RUNTIME_VERSION="{runtime_version}"
 {capability_check_section}
 
 VAR_DIR=$AVOCADO_PREFIX/runtimes/$RUNTIME_NAME/var-staging
+{var_files_prune_section}
 mkdir -p "$VAR_DIR/lib/avocado/images"
 mkdir -p "$VAR_DIR/lib/avocado/runtimes"
 {subvol_mkdir_section}
@@ -2688,6 +2663,7 @@ export AVOCADO_OS_VERSION_ID
 # Assemble var partition content and build var image
 {var_files_section}
 {runtime_var_files_section}
+{var_files_record_section}
 {manifest_section}
 {update_authority_section}
 
@@ -2714,6 +2690,8 @@ export AVOCADO_OS_VERSION_ID
             subvol_warnings_section = subvol_warnings_section,
             var_files_section = var_files_section,
             runtime_var_files_section = runtime_var_files_section,
+            var_files_prune_section = var_files_prune_section,
+            var_files_record_section = var_files_record_section,
             manifest_section = manifest_section,
             update_authority_section = update_authority_section,
             ota_tail_section = crate::commands::runtime::var_image::render_ota_tail(
@@ -3548,6 +3526,174 @@ fi"#,
     )
 }
 
+/// The path an extension `var_files` pattern copies from (relative to the
+/// extension sysroot), and the path under `$VAR_DIR` it copies to.
+/// `var/lib/app/**` copies `var/lib/app` to `lib/app`, because `$VAR_DIR`
+/// is `/var` on the target.
+fn ext_var_files_paths(pattern: &str) -> (&str, &str) {
+    let clean_pattern = pattern.trim_end_matches("/**").trim_end_matches("/*");
+    let dest = clean_pattern.strip_prefix("var/").unwrap_or(clean_pattern);
+    (clean_pattern, dest)
+}
+
+/// Shell that copies extension `var_files` from the extension sysroots into
+/// the var partition staging (`$VAR_DIR`). `ext_var_files` holds
+/// `(extension, pattern)` pairs in the order they are applied, so a later
+/// pair wins a conflict.
+fn ext_var_files_script(ext_var_files: &[(String, String)]) -> String {
+    if ext_var_files.is_empty() {
+        return "# No extension var_files to apply".to_string();
+    }
+    let commands: Vec<String> = ext_var_files
+        .iter()
+        .map(|(ext_name, pattern)| {
+            let (clean_pattern, dest) = ext_var_files_paths(pattern);
+            format!(
+                r#"
+if [ -d "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}" ]; then
+    echo "  Applying var files from extension '{ext_name}': {clean_pattern}/"
+    mkdir -p "$VAR_DIR/{dest}"
+    cp -a "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}/." "$VAR_DIR/{dest}/"
+elif [ -f "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}" ]; then
+    echo "  Applying var file from extension '{ext_name}': {clean_pattern}"
+    mkdir -p "$(dirname "$VAR_DIR/{dest}")"
+    cp -f "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}" "$VAR_DIR/{dest}"
+fi"#
+            )
+        })
+        .collect();
+    format!(
+        "echo \"Applying extension var files to var partition...\"\n{}",
+        commands.join("\n")
+    )
+}
+
+/// One `var_files` copy into var staging. `placed` is the path under
+/// `$VAR_DIR` that the copy creates or fills, and `source` is the shell path
+/// (it may hold `$AVOCADO_EXT_SYSROOTS`) whose content ends up there.
+#[derive(Debug)]
+struct VarFilesCopy {
+    source: String,
+    placed: String,
+}
+
+/// Every copy that `ext_var_files_script` and `runtime_var_files_script`
+/// make, so the build can record what they placed and remove it again.
+/// A runtime source with no last path part (such as `.`) is left out: what it
+/// places cannot be known from the config, so it is never recorded or
+/// removed.
+fn var_files_copies(
+    ext_var_files: &[(String, String)],
+    runtime_var_files: &[crate::utils::config::VarFileMapping],
+    src_root: &str,
+) -> Vec<VarFilesCopy> {
+    let ext = ext_var_files.iter().map(|(ext_name, pattern)| {
+        let (clean_pattern, dest) = ext_var_files_paths(pattern);
+        VarFilesCopy {
+            source: format!("$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}"),
+            placed: dest.trim_matches('/').to_string(),
+        }
+    });
+    let runtime = runtime_var_files.iter().filter_map(|mapping| {
+        let base = std::path::Path::new(&mapping.source)
+            .file_name()?
+            .to_str()?;
+        let dest = mapping.dest.trim_matches('/');
+        Some(VarFilesCopy {
+            source: format!("{src_root}/{}", mapping.source),
+            placed: if dest.is_empty() {
+                base.to_string()
+            } else {
+                format!("{dest}/{base}")
+            },
+        })
+    });
+    ext.chain(runtime)
+        .filter(|copy| !copy.placed.is_empty())
+        .collect()
+}
+
+/// Shell that removes from var staging what earlier `var_files` copies
+/// placed and the current ones no longer provide. It reads the list that
+/// `var_files_record_script` wrote, in
+/// `$AVOCADO_PREFIX/.stamps/runtime/<runtime>/var-staging.files`, next to the
+/// runtime's stamps so `avocado runtime clean` removes it with var staging.
+/// It runs before anything else writes to `$VAR_DIR`.
+fn var_files_prune_script(copies: &[VarFilesCopy]) -> String {
+    let provides: String = copies
+        .iter()
+        .map(|VarFilesCopy { source, placed }| {
+            format!(
+                r#"
+    case "$1" in
+        "{placed}"|"{placed}"/*)
+            if [ -e "{source}${{1#"{placed}"}}" ] || [ -L "{source}${{1#"{placed}"}}" ]; then
+                return 0
+            fi ;;
+    esac"#
+            )
+        })
+        .collect();
+    format!(
+        r#"
+# Remove what earlier var_files copies placed in var staging that the current
+# var_files no longer provide. Var staging persists between builds and the var
+# image is made from it, so a removed file would otherwise reach the device.
+# Only listed paths are touched: files that packages, provisioning or the
+# manifest steps put in var staging are never listed. A directory goes only
+# when it is empty.
+var_files_list="$AVOCADO_PREFIX/.stamps/runtime/$RUNTIME_NAME/var-staging.files"
+var_files_provides() {{{provides}
+    return 1
+}}
+if [ -f "$var_files_list" ]; then
+    # Reverse order puts a directory's content before the directory.
+    sort -rzu "$var_files_list" | while IFS= read -r -d '' relpath; do
+        [ -n "$relpath" ] || continue
+        # Never reach outside var staging, whatever the list holds.
+        case "$relpath" in /*|.|..|../*|*/../*|*/..) continue ;; esac
+        var_files_provides "$relpath" && continue
+        if [ -f "$VAR_DIR/$relpath" ] || [ -L "$VAR_DIR/$relpath" ]; then
+            rm -f "$VAR_DIR/$relpath"
+            echo "Removed /var/$relpath from var staging (no longer in var_files)"
+        elif [ -d "$VAR_DIR/$relpath" ] && rmdir "$VAR_DIR/$relpath" 2>/dev/null; then
+            echo "Removed empty directory /var/$relpath from var staging (no longer in var_files)"
+        fi
+    done
+fi"#
+    )
+}
+
+/// Shell that records every path the `var_files` copies placed in var
+/// staging, for `var_files_prune_script` in the next build. The list is
+/// NUL-delimited so any path survives. Runs after the copies.
+fn var_files_record_script(copies: &[VarFilesCopy]) -> String {
+    let entries: String = copies
+        .iter()
+        .map(|VarFilesCopy { source, placed }| {
+            format!(
+                r#"
+if [ -d "{source}" ]; then
+    printf '%s\0' "{placed}"
+    (cd "{source}" && find . -mindepth 1 -print0) | while IFS= read -r -d '' path; do
+        printf '%s\0' "{placed}/${{path#./}}"
+    done
+elif [ -e "{source}" ] || [ -L "{source}" ]; then
+    printf '%s\0' "{placed}"
+fi >> "$var_files_list.tmp""#
+            )
+        })
+        .collect();
+    format!(
+        r#"
+# Record what the var_files copies placed, so the next build can remove what
+# it no longer provides.
+mkdir -p "$(dirname "$var_files_list")"
+: > "$var_files_list.tmp"{entries}
+mv "$var_files_list.tmp" "$var_files_list""#
+    )
+}
+
 /// Shell that exports `AVOCADO_KERNEL_IMAGE` (and `AVOCADO_KERNEL_VERSION`)
 /// for the build hooks, from the kernels `rootfs install` staged at
 /// `$AVOCADO_PREFIX/kernel/<kver>/Image`.
@@ -3938,6 +4084,191 @@ extensions:
             .unwrap();
         assert!(!out.status.success(), "script went on after mktemp failed");
         assert!(!cp_log.exists(), "cp ran after mktemp failed");
+    }
+
+    #[test]
+    fn var_files_copies_match_where_the_copies_put_files() {
+        use crate::utils::config::VarFileMapping;
+        let copies = super::var_files_copies(
+            &[
+                ("app".to_string(), "var/lib/app/**".to_string()),
+                ("app".to_string(), "var/lib/app.conf".to_string()),
+            ],
+            &[
+                VarFileMapping {
+                    source: "seed/conf/".to_string(),
+                    dest: "/lib/".to_string(),
+                },
+                VarFileMapping {
+                    source: "top".to_string(),
+                    dest: "".to_string(),
+                },
+                VarFileMapping {
+                    source: ".".to_string(),
+                    dest: "lib".to_string(),
+                },
+            ],
+            "/opt/src",
+        );
+        let pairs: Vec<(&str, &str)> = copies
+            .iter()
+            .map(|c| (c.source.as_str(), c.placed.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("$AVOCADO_EXT_SYSROOTS/app/var/lib/app", "lib/app"),
+                ("$AVOCADO_EXT_SYSROOTS/app/var/lib/app.conf", "lib/app.conf"),
+                ("/opt/src/seed/conf/", "lib/conf"),
+                ("/opt/src/top", "top"),
+            ]
+        );
+    }
+
+    /// Runs the var_files part of the runtime build (prune, extension and
+    /// runtime copies, record) against `root`, the way the build script
+    /// orders it. `root` holds `sysroots/<ext>`, `src`, `var` (var staging)
+    /// and `prefix` (`$AVOCADO_PREFIX`).
+    #[cfg(unix)]
+    fn run_var_files_build(
+        root: &std::path::Path,
+        ext_var_files: &[(&str, &str)],
+        runtime_var_files: &[(&str, &str)],
+    ) -> String {
+        use crate::utils::config::VarFileMapping;
+        use std::os::unix::fs::PermissionsExt;
+        let ext: Vec<(String, String)> = ext_var_files
+            .iter()
+            .map(|(e, p)| (e.to_string(), p.to_string()))
+            .collect();
+        let runtime: Vec<VarFileMapping> = runtime_var_files
+            .iter()
+            .map(|(source, dest)| VarFileMapping {
+                source: source.to_string(),
+                dest: dest.to_string(),
+            })
+            .collect();
+        let src = root.join("src");
+        let src = src.to_str().unwrap();
+        let copies = super::var_files_copies(&ext, &runtime, src);
+        let script = format!(
+            "{}\n{}\n{}\n{}",
+            super::var_files_prune_script(&copies),
+            super::ext_var_files_script(&ext),
+            super::runtime_var_files_script(&runtime, src),
+            super::var_files_record_script(&copies),
+        );
+        // The runtime copy makes its files root's; the test is not root.
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("chown"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(bin.join("chown"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("VAR_DIR", root.join("var"))
+            .env("AVOCADO_EXT_SYSROOTS", root.join("sysroots"))
+            .env("AVOCADO_PREFIX", root.join("prefix"))
+            .env("RUNTIME_NAME", "dev")
+            .env("TMPDIR", root)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            out.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+    }
+
+    /// A file dropped from an extension's or the runtime's `var_files`
+    /// leaves var staging on the next build, and so stays out of the var
+    /// image. What var_files did not place there stays.
+    #[cfg(unix)]
+    #[test]
+    fn var_files_removed_between_builds_leave_var_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let write = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        let var = root.join("var");
+        write("sysroots/app/var/lib/app/a.txt", "a");
+        write("sysroots/app/var/lib/app/keep.txt", "k");
+        write("sysroots/app/var/lib/app/sub dir/b.txt", "b");
+        write("src/seed/conf/c.txt", "c");
+        // In var staging before the first build: from an older CLI that kept
+        // no list, or from a package. Never listed, so never removed.
+        write("var/lib/app/old.txt", "o");
+        let ext = [("app", "var/lib/app/**")];
+        let runtime = [("seed/conf", "lib")];
+
+        run_var_files_build(root, &ext, &runtime);
+        for rel in ["a.txt", "keep.txt", "sub dir/b.txt", "old.txt"] {
+            assert!(var.join("lib/app").join(rel).exists(), "{rel}");
+        }
+        assert!(var.join("lib/conf/c.txt").exists());
+
+        // Provisioning writes into a var_files directory between builds.
+        write("var/lib/app/primed", "p");
+        // A list entry that points outside var staging is ignored.
+        write("victim", "v");
+        let list = root.join("prefix/.stamps/runtime/dev/var-staging.files");
+        let mut recorded = std::fs::read(&list).unwrap();
+        recorded.extend_from_slice(b"../victim\0");
+        recorded.extend_from_slice(root.join("victim").to_str().unwrap().as_bytes());
+        recorded.push(0);
+        std::fs::write(&list, recorded).unwrap();
+
+        // Files leave the extension and the runtime entry is dropped.
+        std::fs::remove_file(root.join("sysroots/app/var/lib/app/a.txt")).unwrap();
+        std::fs::remove_dir_all(root.join("sysroots/app/var/lib/app/sub dir")).unwrap();
+        let out = run_var_files_build(root, &ext, &[]);
+        assert!(out.contains("Removed /var/lib/app/a.txt"), "{out}");
+        assert!(!var.join("lib/app/a.txt").exists());
+        assert!(!var.join("lib/app/sub dir").exists(), "empty dir removed");
+        assert!(!var.join("lib/conf").exists(), "runtime entry removed");
+        for rel in ["keep.txt", "old.txt", "primed"] {
+            assert!(var.join("lib/app").join(rel).exists(), "{rel}");
+        }
+        assert!(root.join("victim").exists());
+
+        // The extension entry is dropped: its last file goes, and the
+        // directory stays because files var_files did not place are in it.
+        run_var_files_build(root, &[], &[]);
+        assert!(!var.join("lib/app/keep.txt").exists());
+        assert!(var.join("lib/app/primed").exists());
+        assert!(var.join("lib/app/old.txt").exists());
+        assert_eq!(std::fs::read(&list).unwrap(), b"");
+    }
+
+    #[test]
+    fn build_script_prunes_var_staging_first_and_records_after_the_copies() {
+        let tmp = TempDir::new().unwrap();
+        let yaml = format!(
+            "{DEV_RUNTIME_HEAD}    extensions: [app]\n    var_files:\n      - source: seed/conf\n        dest: lib\nextensions:\n  app:\n    version: '1.0.0'\n    var_files: ['var/lib/app/**']\n"
+        );
+        let script = dev_build_script(&tmp, &yaml);
+        let at = |needle: &str| {
+            script
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let prune = at("var_files_provides \"$relpath\" && continue");
+        assert!(at("VAR_DIR=$AVOCADO_PREFIX/runtimes/$RUNTIME_NAME/var-staging") < prune);
+        assert!(prune < at("mkdir -p \"$VAR_DIR/lib/avocado/images\""));
+        let record = at("mv \"$var_files_list.tmp\" \"$var_files_list\"");
+        assert!(at("Applying var files from extension 'app'") < record);
+        assert!(at("Copied runtime var_files: seed/conf -> lib") < record);
+        assert!(record < at("$VAR_DIR/lib/avocado/active"));
     }
 
     #[test]
