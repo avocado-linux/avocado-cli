@@ -63,13 +63,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A kernel block with only `version` is now an error.** It pinned kernel-versioned packages to that version without installing a kernel image, so `runtime build` and `runtime install` now fail naming the runtime and asking for `package:` or `compile:`.
 - **Invalid runtime `kernel:` blocks fail instead of installing the default kernel.** `package` with `compile`, or `compile` without `install`, used to exit 0 with the platform default; the validation error is now reported.
 - **`avocado build` lists every stale install layer in one run.** It checks the SDK, each extension and each runtime and prints one fix command, and stamp fix commands are listed in dependency order.
-- **`enable_services` errors name the overlay `.wants` alternative.** Both errors point to `overlay/etc/systemd/system/<target>.wants/<unit>`, and the schema text no longer claims services can come from the base system.
 
 ### Fixed
 - **Unsupported `var.compression` fails before provisioning does any work.** The value is probed with `mkfs.btrfs` first, so it errors before Docker is primed or the var image is touched.
 - **`avocado build` names compile sections it will not run.** It warns once per `sdk.compile` section that no extension, runtime kernel or runtime package references.
 - **A build volume still used by another tree is refused.** A copied project tree no longer silently shares the original's volume, and a moved tree gets a warning.
 - **`runtime install` warns when a top-level `kernel.package` is ignored.** It applies to a runtime with no `kernel:` entry, where the package was silently not installed.
+- **`enable_services` errors give the right fix.** A unit from the rootfs,
+  such as `systemd-networkd.service`, still fails the build. The error now
+  says it is a rootfs unit and gives the overlay link to ship, for each
+  `WantedBy=` target of the rootfs unit. A unit with no `WantedBy=` or
+  `RequiredBy=` now gets the drop-in path that can add one, and the error no
+  longer claims an `[Install]` section the unit does not have. The schema
+  text for `enable_services` now says what the build can enable.
 
 ## [1.2.0] - 2026-11-19
 

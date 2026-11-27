@@ -2185,7 +2185,7 @@
         "enable_services": {
           "title": "Enable services",
           "$ref": "#/definitions/stringList",
-          "description": "Systemd units to enable when the extension is active. Each unit must ship in the extension itself (its packages or its overlay) with an [Install] section naming WantedBy= or RequiredBy=. A template instance (name@instance.service) is enabled through its template when the extension ships the template. To enable a unit that ships in the rootfs, or one without an [Install] section, drop it from this list and ship the symlink in the overlay instead: overlay/etc/systemd/system/<target>.wants/<unit>.",
+          "description": "List of systemd units to enable when the extension is active. The build links each unit into the .wants or .requires directory of every target its [Install] section gives with WantedBy= or RequiredBy=. The unit must be in the extension, under /etc/systemd/system or /usr/lib/systemd/system. A template instance such as foo@bar.service uses the template foo@.service from the extension. A drop-in in the extension, such as usr/lib/systemd/system/<unit>.d/install.conf, can supply the [Install] section. The build cannot enable a unit from the rootfs, and fails if you list one. For a rootfs unit, ship the link in the overlay instead: overlay/etc/systemd/system/<target>.wants/<unit> -> /usr/lib/systemd/system/<unit>.",
           "examples": [
             [
               "sshd.socket",

@@ -1617,10 +1617,11 @@ if [ -n "$unit_file" ]; then
         echo "Created symlink: $target_dir/$service -> $unit_target"
     done
 
-    # An [Install] section with neither key enables nothing, so the declaration
-    # is unmet just as surely as a missing unit - fail rather than warn.
+    # No WantedBy= or RequiredBy= in the unit or its drop-ins enables nothing,
+    # so the declaration is unmet just as surely as a missing unit - fail
+    # rather than warn.
     if [ -z "$wanted_by" ] && [ -z "$required_by" ]; then
-        echo "Error: enable_services lists $service, but it has no [Install] section with WantedBy= or RequiredBy=, so there is no target to enable it into. Add one to the unit, or drop it from enable_services and ship the link in the overlay instead: overlay/etc/systemd/system/<target>.wants/$service -> /usr/lib/systemd/system/$service."
+        echo "Error: enable_services lists $service, but the unit and its drop-ins have no WantedBy= or RequiredBy=, so there is no target to enable it into. Add an [Install] section with WantedBy= to the unit, or add a drop-in such as overlay/usr/lib/systemd/system/$service.d/install.conf that holds '[Install]' and 'WantedBy=multi-user.target'. Or drop it from enable_services."
         exit 1
     fi
     echo "Successfully enabled $service"
@@ -1631,7 +1632,38 @@ elif [ -n "$template" ]; then
     echo "Error: enable_services lists $service, but its template $template is not in the extension sysroot ($sysroot). If the template comes from the rootfs, drop $service from enable_services and ship the link in the overlay instead: overlay/etc/systemd/system/<target>.wants/$service -> /usr/lib/systemd/system/$template."
     exit 1
 else
-    echo "Error: enable_services lists $service, but no such unit exists in the extension sysroot ($sysroot) under /etc/systemd/system or /usr/lib/systemd/system. Units shipped via overlay belong in overlay/usr/lib/systemd/system/. If $service ships in the rootfs, drop it from enable_services and ship the link in the overlay instead: overlay/etc/systemd/system/<target>.wants/$service -> /usr/lib/systemd/system/$service."
+    # A unit from the rootfs (systemd-networkd.service ships with systemd) is
+    # out of this build's sight, and nothing on the device enables it at merge
+    # time. Look it up in the rootfs sysroot only to give the exact overlay
+    # link. A bare template (foo@.service) cannot be linked into a .wants
+    # directory, so it gets the plain missing-unit error.
+    rootfs_unit=""
+    case "$service" in
+        *@.*) ;;
+        *)
+            for unit_dir in /etc/systemd/system /usr/lib/systemd/system; do
+                if [ -f "$AVOCADO_PREFIX/rootfs$unit_dir/$service" ]; then
+                    rootfs_unit="$unit_dir/$service"
+                    break
+                fi
+            done
+            ;;
+    esac
+    if [ -n "$rootfs_unit" ]; then
+        rootfs_wanted_by=$(sed -n '/^\[Install\]/,/^\[/{{/^WantedBy=/s/^WantedBy=//p;}}' "$AVOCADO_PREFIX/rootfs$rootfs_unit" | tr ',' ' ')
+        rootfs_wanted_by=$(echo $rootfs_wanted_by)
+        if [ -n "$rootfs_wanted_by" ]; then
+            echo "Error: enable_services lists $service, but $service is a rootfs unit ($rootfs_unit), not part of the extension sysroot ($sysroot). This build only enables units the extension ships. Drop $service from enable_services and ship this link in the overlay instead:"
+        else
+            rootfs_wanted_by="multi-user.target"
+            echo "Error: enable_services lists $service, but $service is a rootfs unit ($rootfs_unit), not part of the extension sysroot ($sysroot). This build only enables units the extension ships. Drop $service from enable_services and ship a link in the overlay instead. The unit has no WantedBy=, so you must pick the target. This link uses multi-user.target as an example:"
+        fi
+        for target in $rootfs_wanted_by; do
+            echo "  overlay/etc/systemd/system/$target.wants/$service -> $rootfs_unit"
+        done
+    else
+        echo "Error: enable_services lists $service, but no such unit exists in the extension sysroot ($sysroot) or the rootfs under /etc/systemd/system or /usr/lib/systemd/system. Install the package that provides it in the extension, or ship the unit in overlay/usr/lib/systemd/system/."
+    fi
     exit 1
 fi"#,
                     service, self.extension, self.extension, service
@@ -2794,8 +2826,8 @@ extensions:
 
         // Unit absent from both search directories.
         assert!(script.contains("no such unit exists in the extension sysroot"));
-        // An [Install] section carrying neither key enables nothing either.
-        assert!(script.contains("has no [Install] section with WantedBy= or RequiredBy="));
+        // A unit and drop-ins with neither key enable nothing either.
+        assert!(script.contains("have no WantedBy= or RequiredBy="));
 
         // Each failure path exits non-zero rather than falling through: the
         // missing unit, the missing template, no install target, a specifier
@@ -3389,12 +3421,12 @@ extensions:
         );
     }
 
-    /// A unit that ships in the rootfs is out of this build's sight, so the
-    /// error names the overlay link that enables it instead.
+    /// A unit from the rootfs (systemd-networkd.service ships with systemd) is
+    /// out of this build's sight, so the build fails and gives the exact
+    /// overlay link for each WantedBy= target the rootfs unit declares.
     #[test]
     #[cfg(unix)]
-    #[serial_test::serial]
-    fn enable_services_error_names_overlay_wants_for_a_unit_missing_from_the_sysroot() {
+    fn a_rootfs_unit_fails_with_the_overlay_link() {
         if crate::utils::gnu_test_tools::missing() {
             return;
         }
@@ -3402,6 +3434,13 @@ extensions:
         let root = tmp.path();
         overlay_fixture(root, &[], &["usr/local/bin/hello.sh"], None);
         std::fs::create_dir_all(root.join("sysroots/app")).unwrap();
+        let unit_dir = root.join("prefix/rootfs/usr/lib/systemd/system");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::write(
+            unit_dir.join("systemd-networkd.service"),
+            "[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n",
+        )
+        .unwrap();
         let out = run_overlay_script_raw(
             &confext_script_for(root, OverlayMode::Merge, &["systemd-networkd.service"]),
             root,
@@ -3409,19 +3448,61 @@ extensions:
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!out.status.success(), "{stdout}");
-        assert!(stdout.contains("ship the link in the overlay"), "{stdout}");
         assert!(
-            stdout.contains(".wants/systemd-networkd.service"),
+            stdout.contains("systemd-networkd.service is a rootfs unit"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(
+                "overlay/etc/systemd/system/multi-user.target.wants/systemd-networkd.service \
+                 -> /usr/lib/systemd/system/systemd-networkd.service"
+            ),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("Units shipped via overlay"), "{stdout}");
+    }
+
+    /// A rootfs unit with no WantedBy= gives the link with an example target,
+    /// and says the target is an example.
+    #[test]
+    #[cfg(unix)]
+    fn a_rootfs_unit_without_wanted_by_gets_an_example_target() {
+        if crate::utils::gnu_test_tools::missing() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        overlay_fixture(root, &[], &["usr/local/bin/hello.sh"], None);
+        std::fs::create_dir_all(root.join("sysroots/app")).unwrap();
+        let unit_dir = root.join("prefix/rootfs/usr/lib/systemd/system");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::write(
+            unit_dir.join("nv_init.service"),
+            "[Service]\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        let out = run_overlay_script_raw(
+            &confext_script_for(root, OverlayMode::Merge, &["nv_init.service"]),
+            root,
+            None,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{stdout}");
+        assert!(stdout.contains("has no WantedBy="), "{stdout}");
+        assert!(
+            stdout.contains(
+                "overlay/etc/systemd/system/multi-user.target.wants/nv_init.service \
+                 -> /usr/lib/systemd/system/nv_init.service"
+            ),
             "{stdout}"
         );
     }
 
-    /// A unit with no [Install] section has no target to enable into; the
-    /// error offers the overlay link as the way out.
+    /// A unit with no install target says how to add one with a drop-in, and
+    /// does not claim an [Install] section the unit does not have.
     #[test]
     #[cfg(unix)]
-    #[serial_test::serial]
-    fn enable_services_error_names_overlay_wants_for_a_unit_without_install_section() {
+    fn a_unit_without_an_install_target_points_at_a_dropin() {
         if crate::utils::gnu_test_tools::missing() {
             return;
         }
@@ -3431,19 +3512,22 @@ extensions:
         let unit_dir = root.join("sysroots/app/usr/lib/systemd/system");
         std::fs::create_dir_all(&unit_dir).unwrap();
         std::fs::write(
-            unit_dir.join("bare.service"),
+            unit_dir.join("qga.service"),
             "[Service]\nExecStart=/bin/true\n",
         )
         .unwrap();
         let out = run_overlay_script_raw(
-            &confext_script_for(root, OverlayMode::Merge, &["bare.service"]),
+            &confext_script_for(root, OverlayMode::Merge, &["qga.service"]),
             root,
             None,
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!out.status.success(), "{stdout}");
-        assert!(stdout.contains("has no [Install] section"), "{stdout}");
-        assert!(stdout.contains(".wants/"), "{stdout}");
+        assert!(!stdout.contains("its [Install] section"), "{stdout}");
+        assert!(
+            stdout.contains("overlay/usr/lib/systemd/system/qga.service.d/install.conf"),
+            "{stdout}"
+        );
     }
 
     /// A specifier the build cannot expand fails rather than linking a target
