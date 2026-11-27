@@ -880,12 +880,31 @@ fn remove_connect_fields_in_yaml(content: &str) -> (String, bool) {
         None => return (content.to_string(), false),
     };
 
-    let section_end = top_level_block_end(&lines, idx);
+    let mut section_end = top_level_block_end(&lines, idx);
+
+    // Indented comments after the last child belong to the block. Blank
+    // lines between them go too. A column-0 line ends the scan.
+    for (i, line) in lines.iter().enumerate().skip(section_end) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !line.trim().starts_with('#') || leading_spaces(line) == 0 {
+            break;
+        }
+        section_end = i + 1;
+    }
 
     // Also consume blank lines immediately before connect:
     let mut start = idx;
     while start > 0 && lines[start - 1].trim().is_empty() {
         start -= 1;
+    }
+
+    // When connect: is the first key, do not leave a blank first line.
+    if start == 0 {
+        while section_end < lines.len() && lines[section_end].trim().is_empty() {
+            section_end += 1;
+        }
     }
 
     let mut result_lines: Vec<String> = Vec::with_capacity(lines.len());
@@ -1139,10 +1158,23 @@ fn set_connect_fields_in_yaml(content: &str, org: &str, project: &str, server_ke
                 ("server_key", server_key),
             ];
             let mut found = [false; 3];
+            let mut dropped = vec![false; lines.len()];
+            // Set while the lines are part of the value of a replaced field.
+            let mut in_replaced_value = false;
 
             for i in idx + 1..block_end {
                 let line = lines[i];
-                if is_blank_or_comment(line) || leading_spaces(line) != child_indent {
+                if is_blank_or_comment(line) {
+                    continue;
+                }
+                if leading_spaces(line) > child_indent {
+                    // A deeper line continues the value of the field above it.
+                    // The new value replaces it.
+                    dropped[i] = in_replaced_value;
+                    continue;
+                }
+                in_replaced_value = false;
+                if leading_spaces(line) != child_indent {
                     continue;
                 }
                 let Some(key) = extract_package_name(line) else {
@@ -1151,6 +1183,7 @@ fn set_connect_fields_in_yaml(content: &str, org: &str, project: &str, server_ke
                 if let Some(pos) = fields.iter().position(|(name, _)| *name == key) {
                     result_lines[i] = replace_yaml_value(line, fields[pos].1);
                     found[pos] = true;
+                    in_replaced_value = true;
                 }
             }
 
@@ -1166,7 +1199,14 @@ fn set_connect_fields_in_yaml(content: &str, org: &str, project: &str, server_ke
                 .filter(|(_, found)| !found)
                 .map(|((name, value), _)| format!("{indent}{name}: {value}"))
                 .collect();
+            dropped.splice(insert_at..insert_at, vec![false; missing.len()]);
             result_lines.splice(insert_at..insert_at, missing);
+            let result_lines: Vec<String> = result_lines
+                .into_iter()
+                .zip(dropped)
+                .filter(|(_, dropped)| !dropped)
+                .map(|(line, _)| line)
+                .collect();
 
             let mut out = result_lines.join("\n");
             if content.ends_with('\n') && !out.ends_with('\n') {
@@ -1242,6 +1282,11 @@ fn replace_yaml_value(line: &str, value: &str) -> String {
     let old_value = old[..comment_start].trim_end();
     let gap = &old[old_value.len()..comment_start];
     let comment = &old[comment_start..];
+    let gap = if gap.is_empty() && !comment.is_empty() {
+        " "
+    } else {
+        gap
+    };
 
     let new_value = match old_value.chars().next() {
         Some(q @ ('"' | '\'')) => format!("{q}{value}{q}"),
@@ -2280,6 +2325,65 @@ runtimes:
             result,
             "sdk:\n  image: x\n\nconnect:\n  org: o\n  project: p\n  server_key: k\n"
         );
+    }
+
+    #[test]
+    fn test_set_connect_fields_empty_value_with_comment() {
+        let config = "connect:\n  org: # fill in\n  project:\n  server_key: k\n";
+        let result = set_connect_fields_in_yaml(config, "o", "p", "k");
+        assert_eq!(
+            result,
+            "connect:\n  org: o # fill in\n  project: p\n  server_key: k\n"
+        );
+    }
+
+    #[test]
+    fn test_set_connect_fields_replaces_value_on_next_lines() {
+        let config = r#"connect:
+  org:
+    old-org
+  # project comment
+  project: old-project
+  server_key: >
+    old-key-part-1
+    # key comment
+    old-key-part-2
+  extra:
+    org: nested
+"#;
+        let result = set_connect_fields_in_yaml(config, "o", "p", "k");
+        assert_eq!(
+            result,
+            r#"connect:
+  org: o
+  # project comment
+  project: p
+  server_key: k
+    # key comment
+  extra:
+    org: nested
+"#
+        );
+    }
+
+    #[test]
+    fn test_remove_connect_fields_removes_trailing_indented_comment() {
+        let config =
+            "sdk:\n  image: x\n\nconnect:\n  org: a\n  # old\n\n# header\nruntimes:\n  dev: {}\n";
+        let (result, changed) = remove_connect_fields_in_yaml(config);
+        assert!(changed);
+        assert_eq!(
+            result,
+            "sdk:\n  image: x\n\n# header\nruntimes:\n  dev: {}\n"
+        );
+    }
+
+    #[test]
+    fn test_remove_connect_fields_first_key_leaves_no_leading_blank_line() {
+        let config = "connect:\n  org: a\n  # old\n\nsdk:\n  image: x\n";
+        let (result, changed) = remove_connect_fields_in_yaml(config);
+        assert!(changed);
+        assert_eq!(result, "sdk:\n  image: x\n");
     }
 
     #[test]
