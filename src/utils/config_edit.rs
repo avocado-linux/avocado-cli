@@ -989,15 +989,26 @@ fn remove_extension_definition(content: &str, ext_name: &str) -> Result<String> 
         .ok_or_else(|| anyhow::anyhow!("Extension '{ext_name}' not found in avocado.yaml"))?;
     let ext_def_indent = leading_spaces(lines[ext_line]);
 
-    // Find end of this extension's block (all lines indented deeper)
+    // The block ends at its last real child line (deeper than the key).
+    // Blank lines and comments after it belong to whatever comes next.
     let mut block_end = ext_line + 1;
     for (i, line) in lines.iter().enumerate().skip(ext_line + 1) {
         if line.trim().is_empty() || line.trim().starts_with('#') {
-            block_end = i + 1;
             continue;
         }
-        let indent = leading_spaces(line);
-        if indent <= ext_def_indent {
+        if leading_spaces(line) <= ext_def_indent {
+            break;
+        }
+        block_end = i + 1;
+    }
+
+    // Comments indented deeper than the key right after the last child
+    // still belong to the block. Blank lines between them go too.
+    for (i, line) in lines.iter().enumerate().skip(block_end) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !line.trim().starts_with('#') || leading_spaces(line) <= ext_def_indent {
             break;
         }
         block_end = i + 1;
@@ -1007,6 +1018,14 @@ fn remove_extension_definition(content: &str, ext_name: &str) -> Result<String> 
     let mut start = ext_line;
     while start > 0 && lines[start - 1].trim().is_empty() {
         start -= 1;
+    }
+
+    // When it is the first extension, do not leave a blank line under
+    // `extensions:`.
+    if start == ext_section + 1 {
+        while block_end < lines.len() && lines[block_end].trim().is_empty() {
+            block_end += 1;
+        }
     }
 
     let mut result_lines: Vec<String> = Vec::with_capacity(lines.len());
@@ -2117,5 +2136,116 @@ extensions:
         let (result, changed) = remove_connect_config_extension_in_yaml(config, "dev").unwrap();
         assert!(!changed);
         assert_eq!(result, config);
+    }
+
+    #[test]
+    fn test_remove_connect_config_extension_keeps_comment_above_next_extension() {
+        let config = r#"extensions:
+  app:
+    packages:
+      hello: '*'
+  avocado-ext-connect-config:
+    types:
+    - confext
+    version: "0.1.0"
+    overlay: overlay
+
+  # Sensor support
+  sensors:
+    packages:
+      i2c-tools: '*'
+
+runtimes:
+  dev:
+    extensions:
+      - app
+      - avocado-ext-connect-config
+      - sensors
+"#;
+        let expected = r#"extensions:
+  app:
+    packages:
+      hello: '*'
+
+  # Sensor support
+  sensors:
+    packages:
+      i2c-tools: '*'
+
+runtimes:
+  dev:
+    extensions:
+      - app
+      - sensors
+"#;
+        let (result, changed) = remove_connect_config_extension_in_yaml(config, "dev").unwrap();
+        assert!(changed);
+        assert_eq!(result, expected);
+        serde_yaml::from_str::<serde_yaml::Value>(&result).unwrap();
+    }
+
+    #[test]
+    fn test_remove_connect_config_extension_keeps_header_after_last_extension() {
+        let config = r#"extensions:
+  app:
+    packages:
+      hello: '*'
+
+  avocado-ext-connect-config:
+    types:
+    - confext
+    version: "0.1.0"
+    overlay: overlay
+    # old overlay: overlay-v0
+
+##
+## Runtimes
+##
+runtimes:
+  dev:
+    extensions:
+      - app
+      - avocado-ext-connect-config
+"#;
+        let expected = r#"extensions:
+  app:
+    packages:
+      hello: '*'
+
+##
+## Runtimes
+##
+runtimes:
+  dev:
+    extensions:
+      - app
+"#;
+        let (result, changed) = remove_connect_config_extension_in_yaml(config, "dev").unwrap();
+        assert!(changed);
+        assert_eq!(result, expected);
+        serde_yaml::from_str::<serde_yaml::Value>(&result).unwrap();
+    }
+
+    #[test]
+    fn test_remove_connect_config_extension_first_leaves_no_blank_under_section() {
+        let config = r#"extensions:
+  avocado-ext-connect-config:
+    types:
+    - confext
+    overlay: overlay
+
+  # Application
+  app:
+    packages:
+      hello: '*'
+"#;
+        let expected = r#"extensions:
+  # Application
+  app:
+    packages:
+      hello: '*'
+"#;
+        let result = remove_extension_definition(config, "avocado-ext-connect-config").unwrap();
+        assert_eq!(result, expected);
     }
 }
