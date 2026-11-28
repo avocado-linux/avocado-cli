@@ -1519,21 +1519,87 @@ case "$service" in
     *@?*.*) template="${{service%%@*}}@.${{service##*.}}" ;;
 esac
 #
-# Symlinks are followed inside the given root: an absolute link target such as
-# /usr/lib/systemd/system/foo.service points into that root, not into this
-# build container. Prints the resolved path, after at most 8 links.
+# Symlinks are followed inside the given root, for each part of the path: an
+# absolute link target such as /usr/lib/systemd/system/foo.service points into
+# that root, not into this build container. Prints the resolved path. Prints
+# nothing when more than 8 links are followed, so the path is not found.
 _avocado_resolve_in() {{
-    path="$1$2"
+    resolved=""
+    rest="$2"
     hops=0
-    while [ -L "$path" ] && [ "$hops" -lt 8 ]; do
-        link=$(readlink "$path")
-        case "$link" in
-            /*) path="$1$link" ;;
-            *) path="${{path%/*}}/$link" ;;
+    while [ -n "$rest" ]; do
+        rest="${{rest#/}}"
+        part="${{rest%%/*}}"
+        case "$rest" in
+            */*) rest="/${{rest#*/}}" ;;
+            *) rest="" ;;
         esac
-        hops=$((hops + 1))
+        case "$part" in
+            ""|.) continue ;;
+            ..) resolved="${{resolved%/*}}"; continue ;;
+        esac
+        if [ -L "$1$resolved/$part" ]; then
+            hops=$((hops + 1))
+            [ "$hops" -le 8 ] || return 0
+            link=$(readlink "$1$resolved/$part")
+            case "$link" in
+                /*) resolved="" ;;
+            esac
+            rest="/$link$rest"
+        else
+            resolved="$resolved/$part"
+        fi
     done
-    printf '%s\n' "$path"
+    printf '%s\n' "$1$resolved"
+}}
+# Prints the drop-ins of the units given after the root, one per line, in the
+# order systemd applies them. Of drop-ins with the same basename only one
+# counts: systemd takes the one in /etc before /usr/lib and, within one
+# directory, the instance's before the template's. It then applies them
+# sorted by basename.
+_avocado_dropins() {{
+    root="$1"
+    shift
+    seen_dropins="/"
+    for dropin_dir in /etc/systemd/system /usr/lib/systemd/system; do
+        for name in "$@"; do
+            for dropin in "$root$dropin_dir/$name.d/"*.conf; do
+                [ -f "$dropin" ] || continue
+                case "$seen_dropins" in
+                    */"${{dropin##*/}}"/*) continue ;;
+                esac
+                seen_dropins="$seen_dropins${{dropin##*/}}/"
+                printf '%s/%s\n' "${{dropin##*/}}" "$dropin"
+            done
+        done
+    done | LC_ALL=C sort -t/ -k1,1 | sed 's|^[^/]*/||'
+}}
+# Prints the targets that the [Install] key $1 holds after the file $2 is
+# read, starting from the targets in $3. An empty assignment (WantedBy=)
+# drops the targets set before it, as in systemd.
+_avocado_install_key() {{
+    AVOCADO_TARGETS="$3" awk -v key="$1" '
+        BEGIN {{ out = ENVIRON["AVOCADO_TARGETS"] }}
+        /^\[/ {{ install = ($0 ~ /^\[Install\]/) }}
+        install && index($0, key "=") == 1 {{
+            value = substr($0, length(key) + 2)
+            if (value ~ /^[ \t]*$/) out = ""
+            else {{ gsub(",", " ", value); out = out " " value }}
+        }}
+        END {{ print out }}' "$2"
+}}
+# [Install] can come from a drop-in as well as the unit body, and
+# `systemctl enable` honours a WantedBy= declared there. Reading only
+# the unit made the standard way to enable a vendor unit that ships
+# without an [Install] (a drop-in supplying one) invisible here, so
+# the build failed with the fix already sitting in the overlay.
+#
+# Each file is parsed as it is encountered, through a quoted "$1", so a
+# path with a space in it is never split. Call it for the unit first and
+# then for each drop-in in the order _avocado_dropins prints them.
+_avocado_collect_install() {{
+    wanted_by=$(_avocado_install_key WantedBy "$1" "$wanted_by")
+    required_by=$(_avocado_install_key RequiredBy "$1" "$required_by")
 }}
 unit_file=""
 unit_target=""
@@ -1551,23 +1617,6 @@ done
 if [ -n "$unit_file" ]; then
     echo "Enabling service: $service (found at $unit_target) in sysroot $sysroot"
 
-    # [Install] can come from a drop-in as well as the unit body, and
-    # `systemctl enable` honours a WantedBy= declared there. Reading only
-    # the unit made the standard way to enable a vendor unit that ships
-    # without an [Install] — a drop-in supplying one — invisible here, so
-    # the build failed with the fix already sitting in the overlay.
-    #
-    # Each file is parsed as it is encountered, through a quoted "$1" —
-    # accumulating paths into one string and re-splitting it would break on
-    # any path with a space in it.
-    #
-    # One sed per file: a single invocation over several files shares one
-    # input stream, so the /^\[Install\]/,/^\[/ range would run past the
-    # end of one file and match keys in the next.
-    _avocado_collect_install() {{
-        wanted_by="$wanted_by $(sed -n '/^\[Install\]/,/^\[/{{/^WantedBy=/s/^WantedBy=//p;}}' "$1" | tr ',' ' ')"
-        required_by="$required_by $(sed -n '/^\[Install\]/,/^\[/{{/^RequiredBy=/s/^RequiredBy=//p;}}' "$1" | tr ',' ' ')"
-    }}
     # Targets can name the instance through specifiers, as templates do
     # (WantedBy=sys-subsystem-net-devices-%i.device); `systemctl enable`
     # expands them, so link under the expanded name or systemd never reads
@@ -1595,23 +1644,14 @@ if [ -n "$unit_file" ]; then
     wanted_by=""
     required_by=""
     _avocado_collect_install "$unit_file"
-    # An instance also reads its template's drop-ins, as systemd does. Only
-    # the effective file for each name counts: systemd takes the first one in
-    # /etc before /usr/lib and, within one directory, the instance's before
-    # the template's, so an override can drop the template's WantedBy=.
-    seen_dropins="/"
-    for dropin_dir in /etc/systemd/system /usr/lib/systemd/system; do
-        for name in "$service" $template; do
-            for dropin in "$sysroot$dropin_dir/$name.d/"*.conf; do
-                [ -f "$dropin" ] || continue
-                case "$seen_dropins" in
-                    */"${{dropin##*/}}"/*) continue ;;
-                esac
-                seen_dropins="$seen_dropins${{dropin##*/}}/"
-                _avocado_collect_install "$dropin"
-            done
-        done
-    done
+    # An instance also reads its template's drop-ins, as systemd does, so an
+    # instance override can drop the template's WantedBy=.
+    while IFS= read -r dropin; do
+        [ -n "$dropin" ] || continue
+        _avocado_collect_install "$dropin"
+    done <<AVOCADO_DROPINS
+$(_avocado_dropins "$sysroot" "$service" $template)
+AVOCADO_DROPINS
     # Unquoted: collapses the separators left by accumulation so the
     # emptiness checks below see "" rather than a run of spaces.
     wanted_by=$(echo $wanted_by)
@@ -1671,13 +1711,23 @@ else
             ;;
     esac
     if [ -n "$rootfs_unit" ]; then
-        rootfs_wanted_by=$(sed -n '/^\[Install\]/,/^\[/{{/^WantedBy=/s/^WantedBy=//p;}}' "$rootfs_file" | tr ',' ' ')
-        rootfs_wanted_by=$(echo $rootfs_wanted_by)
+        # The advice uses the same [Install] rules as an extension unit: the
+        # unit, then its drop-ins in the rootfs.
+        wanted_by=""
+        required_by=""
+        _avocado_collect_install "$rootfs_file"
+        while IFS= read -r dropin; do
+            [ -n "$dropin" ] || continue
+            _avocado_collect_install "$dropin"
+        done <<AVOCADO_DROPINS
+$(_avocado_dropins "$AVOCADO_PREFIX/rootfs" "$service")
+AVOCADO_DROPINS
+        rootfs_wanted_by=$(echo $wanted_by)
         if [ -n "$rootfs_wanted_by" ]; then
             echo "Error: enable_services lists $service, but $service is a rootfs unit ($rootfs_unit), not part of the extension sysroot ($sysroot). This build only enables units the extension ships. Drop $service from enable_services and ship this link in the overlay instead:"
         else
             rootfs_wanted_by="multi-user.target"
-            echo "Error: enable_services lists $service, but $service is a rootfs unit ($rootfs_unit), not part of the extension sysroot ($sysroot). This build only enables units the extension ships. Drop $service from enable_services and ship a link in the overlay instead. The unit has no WantedBy=, so you must pick the target. This link uses multi-user.target as an example:"
+            echo "Error: enable_services lists $service, but $service is a rootfs unit ($rootfs_unit), not part of the extension sysroot ($sysroot). This build only enables units the extension ships. Drop $service from enable_services and ship a link in the overlay instead. The unit and its drop-ins have no WantedBy=, so you must pick the target. This link uses multi-user.target as an example:"
         fi
         # systemd expands specifiers in WantedBy=, but not in the path of a
         # .wants directory, so the link must use the expanded target. For a
@@ -2807,10 +2857,10 @@ extensions:
         assert!(script.contains("for unit_dir in /etc/systemd/system /usr/lib/systemd/system; do"));
         assert!(script.contains("_avocado_resolve_in \"$sysroot\" \"$unit_dir/$name\""));
         // Check for WantedBy= parsing
-        assert!(script.contains("/^WantedBy=/"));
+        assert!(script.contains("_avocado_install_key WantedBy \"$1\""));
         assert!(script.contains("$sysroot/etc/systemd/system/$target.wants"));
         // Check for RequiredBy= parsing
-        assert!(script.contains("/^RequiredBy=/"));
+        assert!(script.contains("_avocado_install_key RequiredBy \"$1\""));
         // [Install] is collected from drop-ins too, matching systemd.
         assert!(script.contains("$name.d/\"*.conf"));
         assert!(script.contains("$sysroot/etc/systemd/system/$target.requires"));
@@ -3664,7 +3714,7 @@ extensions:
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!out.status.success(), "{stdout}");
-        assert!(stdout.contains("has no WantedBy="), "{stdout}");
+        assert!(stdout.contains("drop-ins have no WantedBy="), "{stdout}");
         assert!(
             stdout.contains(
                 "overlay/etc/systemd/system/multi-user.target.wants/nv_init.service \
@@ -3762,6 +3812,153 @@ extensions:
             ),
             "{stdout}"
         );
+    }
+
+    /// An absolute directory symlink in the middle of a unit path resolves
+    /// inside the sysroot, not in the build container.
+    #[test]
+    #[cfg(unix)]
+    fn a_unit_behind_an_absolute_directory_symlink_is_enabled() {
+        if crate::utils::gnu_test_tools::missing() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        overlay_fixture(root, &[], &["usr/local/bin/hello.sh"], None);
+        let sysroot = root.join("sysroots/app");
+        let lib_dir = sysroot.join("usr/lib/systemd/system");
+        let etc_dir = sysroot.join("etc/systemd/system");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&etc_dir).unwrap();
+        std::fs::write(
+            lib_dir.join("vendor-test-unit.service"),
+            "[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/usr/lib", sysroot.join("lib")).unwrap();
+        std::os::unix::fs::symlink(
+            "/lib/systemd/system/vendor-test-unit.service",
+            etc_dir.join("alias-test-unit.service"),
+        )
+        .unwrap();
+
+        run_overlay_script(
+            &confext_script_for(root, OverlayMode::Merge, &["alias-test-unit.service"]),
+            root,
+            None,
+        );
+        assert!(etc_dir
+            .join("multi-user.target.wants/alias-test-unit.service")
+            .is_symlink());
+    }
+
+    /// An empty WantedBy= or RequiredBy= drops the targets set before it.
+    /// systemd reads the unit, then its drop-ins sorted by basename, so a
+    /// reset in /etc/.../20-reset.conf also drops what
+    /// /usr/lib/.../10-add.conf added.
+    #[test]
+    #[cfg(unix)]
+    fn an_empty_install_assignment_resets_the_earlier_targets() {
+        if crate::utils::gnu_test_tools::missing() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        overlay_fixture(root, &[], &["usr/local/bin/hello.sh"], None);
+        let sysroot = root.join("sysroots/app");
+        for (rel, body) in [
+            (
+                "usr/lib/systemd/system/foo.service",
+                "[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\nRequiredBy=basic.target\n",
+            ),
+            (
+                "usr/lib/systemd/system/foo.service.d/10-add.conf",
+                "[Install]\nWantedBy=graphical.target\n",
+            ),
+            (
+                "etc/systemd/system/foo.service.d/20-reset.conf",
+                "[Install]\nWantedBy=\nRequiredBy=\nWantedBy=rescue.target\n",
+            ),
+        ] {
+            std::fs::create_dir_all(sysroot.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(sysroot.join(rel), body).unwrap();
+        }
+
+        run_overlay_script(
+            &confext_script_for(root, OverlayMode::Merge, &["foo.service"]),
+            root,
+            None,
+        );
+        let etc = sysroot.join("etc/systemd/system");
+        assert!(etc.join("rescue.target.wants/foo.service").is_symlink());
+        assert!(!etc.join("multi-user.target.wants").exists());
+        assert!(!etc.join("graphical.target.wants").exists());
+        assert!(!etc.join("basic.target.requires").exists());
+    }
+
+    /// The rootfs advice reads [Install] from the unit's drop-ins too, with
+    /// the same rules: a drop-in in /etc replaces one with the same basename in
+    /// /usr/lib, and an empty WantedBy= drops the targets before it, in the
+    /// unit itself as well.
+    #[test]
+    #[cfg(unix)]
+    fn a_rootfs_unit_gets_the_overlay_link_from_its_dropins() {
+        if crate::utils::gnu_test_tools::missing() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        overlay_fixture(root, &[], &["usr/local/bin/hello.sh"], None);
+        std::fs::create_dir_all(root.join("sysroots/app")).unwrap();
+        let rootfs = root.join("prefix/rootfs");
+        for (rel, body) in [
+            (
+                "usr/lib/systemd/system/foo.service",
+                "[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n",
+            ),
+            (
+                "usr/lib/systemd/system/foo.service.d/install.conf",
+                "[Install]\nWantedBy=basic.target\n",
+            ),
+            (
+                "etc/systemd/system/foo.service.d/install.conf",
+                "[Install]\nWantedBy=\nWantedBy=graphical.target\n",
+            ),
+            (
+                "usr/lib/systemd/system/bar.service",
+                "[Service]\nExecStart=/bin/true\n",
+            ),
+            (
+                "usr/lib/systemd/system/bar.service.d/install.conf",
+                "[Install]\nWantedBy=graphical.target\n",
+            ),
+            (
+                "usr/lib/systemd/system/baz.service",
+                "[Install]\nWantedBy=multi-user.target\nWantedBy=\nWantedBy=graphical.target\n",
+            ),
+        ] {
+            std::fs::create_dir_all(rootfs.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(rootfs.join(rel), body).unwrap();
+        }
+
+        for service in ["foo.service", "bar.service", "baz.service"] {
+            let out = run_overlay_script_raw(
+                &confext_script_for(root, OverlayMode::Merge, &[service]),
+                root,
+                None,
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(!out.status.success(), "{stdout}");
+            assert!(
+                stdout.contains(&format!(
+                    "overlay/etc/systemd/system/graphical.target.wants/{service} \
+                     -> /usr/lib/systemd/system/{service}"
+                )),
+                "{stdout}"
+            );
+            assert!(!stdout.contains("multi-user.target"), "{stdout}");
+            assert!(!stdout.contains("basic.target"), "{stdout}");
+        }
     }
 
     /// An instance's drop-in replaces the template's drop-in of the same name,
