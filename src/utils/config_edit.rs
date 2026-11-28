@@ -1143,13 +1143,14 @@ fn set_connect_fields_in_yaml(content: &str, org: &str, project: &str, server_ke
     match connect_line {
         Some((idx, _)) => {
             let block_end = top_level_block_end(&lines, idx);
+            let in_scalar = multiline_scalar_lines(&lines);
+            let is_comment = |i: usize| is_blank_or_comment(lines[i]) && !in_scalar[i];
             let mut result_lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
 
             // Direct children use the indent of the first real child line.
-            let child_indent = lines[idx + 1..block_end]
-                .iter()
-                .find(|line| !is_blank_or_comment(line))
-                .map(|line| leading_spaces(line))
+            let child_indent = (idx + 1..block_end)
+                .find(|&i| !is_comment(i))
+                .map(|i| leading_spaces(lines[i]))
                 .unwrap_or(2);
 
             let fields = [
@@ -1164,7 +1165,7 @@ fn set_connect_fields_in_yaml(content: &str, org: &str, project: &str, server_ke
 
             for i in idx + 1..block_end {
                 let line = lines[i];
-                if is_blank_or_comment(line) {
+                if is_comment(i) {
                     continue;
                 }
                 if leading_spaces(line) > child_indent {
@@ -1190,7 +1191,7 @@ fn set_connect_fields_in_yaml(content: &str, org: &str, project: &str, server_ke
             // Add missing fields after the last real child line of the block.
             let insert_at = (idx + 1..block_end)
                 .rev()
-                .find(|&i| !is_blank_or_comment(lines[i]))
+                .find(|&i| !is_comment(i))
                 .map_or(idx + 1, |i| i + 1);
             let indent = " ".repeat(child_indent);
             let missing: Vec<String> = fields
@@ -1233,6 +1234,83 @@ fn is_blank_or_comment(line: &str) -> bool {
     trimmed.is_empty() || trimmed.starts_with('#')
 }
 
+/// Mark the lines that continue a multi-line scalar value.
+///
+/// A line that starts with `#` inside a block scalar (`key: |` or `key: >`)
+/// or inside a quoted value that spans lines is data, not a comment. The
+/// returned vector has one entry per line and is true for such lines.
+fn multiline_scalar_lines(lines: &[&str]) -> Vec<bool> {
+    let mut in_scalar = vec![false; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
+        let Some(value) = scalar_value(line) else {
+            continue;
+        };
+        if is_block_scalar_header(value) {
+            let indent = leading_spaces(line);
+            while i < lines.len()
+                && (lines[i].trim().is_empty() || leading_spaces(lines[i]) > indent)
+            {
+                in_scalar[i] = !lines[i].trim().is_empty();
+                i += 1;
+            }
+        } else if let Some(quote @ ('"' | '\'')) = value.chars().next() {
+            let mut open = !quote_closes(&value[1..], quote);
+            while open && i < lines.len() {
+                in_scalar[i] = !lines[i].trim().is_empty();
+                open = !quote_closes(lines[i], quote);
+                i += 1;
+            }
+        }
+    }
+    in_scalar
+}
+
+/// Return the value part of a `key: value` or `- value` line, if any.
+fn scalar_value(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    if let Some(item) = trimmed.strip_prefix("- ") {
+        if !item.contains(": ") && !item.ends_with(':') {
+            return Some(item.trim());
+        }
+    }
+    let pos = trimmed.find(": ")?;
+    Some(trimmed[pos + 2..].trim())
+}
+
+/// True for a block scalar header such as `|`, `>-` or `|2 # comment`.
+fn is_block_scalar_header(value: &str) -> bool {
+    let header = value.split(" #").next().unwrap_or("").trim_end();
+    let mut chars = header.chars();
+    matches!(chars.next(), Some('|' | '>'))
+        && chars.all(|c| c.is_ascii_digit() || c == '+' || c == '-')
+}
+
+/// True if `text` holds the closing `quote` of a quoted scalar.
+///
+/// Inside double quotes a backslash escapes the next character. Inside
+/// single quotes two quotes in a row stand for one quote.
+fn quote_closes(text: &str, quote: char) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quote == '"' && c == '\\' {
+            chars.next();
+        } else if c == quote {
+            if quote == '\'' && chars.peek() == Some(&'\'') {
+                chars.next();
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Return the index one past the last child line of the top-level block that
 /// starts at `idx`.
 ///
@@ -1240,9 +1318,10 @@ fn is_blank_or_comment(line: &str) -> bool {
 /// and comments after the last real child line are not part of the block, so
 /// a section header comment before the next top-level key stays with that key.
 fn top_level_block_end(lines: &[&str], idx: usize) -> usize {
+    let in_scalar = multiline_scalar_lines(lines);
     let mut end = idx + 1;
     for (i, line) in lines.iter().enumerate().skip(idx + 1) {
-        if is_blank_or_comment(line) {
+        if is_blank_or_comment(line) && !in_scalar[i] {
             continue;
         }
         if leading_spaces(line) == 0 {
@@ -2359,10 +2438,58 @@ runtimes:
   # project comment
   project: p
   server_key: k
-    # key comment
   extra:
     org: nested
 "#
+        );
+    }
+
+    #[test]
+    fn test_set_connect_fields_keeps_hash_lines_in_block_scalar() {
+        let config = "connect:\n  extra: |\n    # retained data\nruntimes: {}\n";
+        let result = set_connect_fields_in_yaml(config, "o", "p", "k");
+        assert_eq!(
+            result,
+            "connect:\n  extra: |\n    # retained data\n  org: o\n  project: p\n  server_key: k\nruntimes: {}\n"
+        );
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&result).unwrap();
+        assert_eq!(
+            parsed["connect"]["extra"].as_str(),
+            Some("# retained data\n")
+        );
+    }
+
+    #[test]
+    fn test_set_connect_fields_keeps_hash_line_in_quoted_value() {
+        let config = "connect:\n  extra: \"first\n    # last\"\nruntimes: {}\n";
+        let result = set_connect_fields_in_yaml(config, "o", "p", "k");
+        assert_eq!(
+            result,
+            "connect:\n  extra: \"first\n    # last\"\n  org: o\n  project: p\n  server_key: k\nruntimes: {}\n"
+        );
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&result).unwrap();
+        assert_eq!(parsed["connect"]["extra"].as_str(), Some("first # last"));
+        assert_eq!(parsed["connect"]["org"].as_str(), Some("o"));
+    }
+
+    #[test]
+    fn test_multiline_scalar_lines() {
+        let lines = [
+            "a: |-",
+            "  # data",
+            "",
+            "  more",
+            "# comment",
+            "b: 'it''s",
+            "  # data'",
+            "c: \"x\\\"",
+            "  # data\"",
+            "d: plain",
+            "  # comment",
+        ];
+        assert_eq!(
+            multiline_scalar_lines(&lines),
+            [false, true, false, true, false, false, true, false, true, false, false]
         );
     }
 
