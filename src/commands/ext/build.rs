@@ -1637,20 +1637,36 @@ else
     # time. Look it up in the rootfs sysroot only to give the exact overlay
     # link. A bare template (foo@.service) cannot be linked into a .wants
     # directory, so it gets the plain missing-unit error.
+    #
+    # Symlinks are followed inside the rootfs: an absolute link target such as
+    # /usr/lib/systemd/system/foo.service points into the rootfs, not into
+    # this build container.
     rootfs_unit=""
+    rootfs_file=""
     case "$service" in
         *@.*) ;;
         *)
             for unit_dir in /etc/systemd/system /usr/lib/systemd/system; do
-                if [ -f "$AVOCADO_PREFIX/rootfs$unit_dir/$service" ]; then
+                path="$AVOCADO_PREFIX/rootfs$unit_dir/$service"
+                hops=0
+                while [ -L "$path" ] && [ "$hops" -lt 8 ]; do
+                    link=$(readlink "$path")
+                    case "$link" in
+                        /*) path="$AVOCADO_PREFIX/rootfs$link" ;;
+                        *) path="${{path%/*}}/$link" ;;
+                    esac
+                    hops=$((hops + 1))
+                done
+                if [ ! -L "$path" ] && [ -f "$path" ]; then
                     rootfs_unit="$unit_dir/$service"
+                    rootfs_file="$path"
                     break
                 fi
             done
             ;;
     esac
     if [ -n "$rootfs_unit" ]; then
-        rootfs_wanted_by=$(sed -n '/^\[Install\]/,/^\[/{{/^WantedBy=/s/^WantedBy=//p;}}' "$AVOCADO_PREFIX/rootfs$rootfs_unit" | tr ',' ' ')
+        rootfs_wanted_by=$(sed -n '/^\[Install\]/,/^\[/{{/^WantedBy=/s/^WantedBy=//p;}}' "$rootfs_file" | tr ',' ' ')
         rootfs_wanted_by=$(echo $rootfs_wanted_by)
         if [ -n "$rootfs_wanted_by" ]; then
             echo "Error: enable_services lists $service, but $service is a rootfs unit ($rootfs_unit), not part of the extension sysroot ($sysroot). This build only enables units the extension ships. Drop $service from enable_services and ship this link in the overlay instead:"
@@ -1658,7 +1674,32 @@ else
             rootfs_wanted_by="multi-user.target"
             echo "Error: enable_services lists $service, but $service is a rootfs unit ($rootfs_unit), not part of the extension sysroot ($sysroot). This build only enables units the extension ships. Drop $service from enable_services and ship a link in the overlay instead. The unit has no WantedBy=, so you must pick the target. This link uses multi-user.target as an example:"
         fi
+        # systemd expands specifiers in WantedBy=, but not in the path of a
+        # .wants directory, so the link must use the expanded target. For a
+        # unit that is not an instance, such as foo.service, %n expands to
+        # foo.service, and %N and %p expand to foo.
         for target in $rootfs_wanted_by; do
+            case "$target" in
+                *%*)
+                    expanded=$(printf '%s\n' "$target" | AVOCADO_UNIT="$service" awk '{{
+                        n = ENVIRON["AVOCADO_UNIT"]; p = n; sub(/\.[^.]*$/, "", p); s = $0; out = ""
+                        while ((i = index(s, "%")) > 0) {{
+                            c = substr(s, i + 1, 1); out = out substr(s, 1, i - 1)
+                            if (c == "%") out = out "%"
+                            else if (c == "n") out = out n
+                            else if (c == "N" || c == "p") out = out p
+                            else exit 1
+                            s = substr(s, i + 2)
+                        }}
+                        print out s
+                    }}') || {{
+                        echo "  overlay/etc/systemd/system/<target>.wants/$service -> $rootfs_unit"
+                        echo "  The unit has WantedBy=$target, with a specifier this build cannot expand. Expand it by hand to get <target>."
+                        continue
+                    }}
+                    target="$expanded"
+                    ;;
+            esac
             echo "  overlay/etc/systemd/system/$target.wants/$service -> $rootfs_unit"
         done
     else
@@ -2833,10 +2874,11 @@ extensions:
         // missing unit, the missing template, no install target, a specifier
         // in each of WantedBy= and RequiredBy=, and awk's own exit on one. The
         // build script must not continue past any - the whole point is that a
-        // silent pass is what shipped the bug.
+        // silent pass is what shipped the bug. The seventh is awk's exit in the
+        // specifier expansion of the rootfs unit advice.
         assert_eq!(
             script.matches("exit 1").count(),
-            6,
+            7,
             "every enable_services guard must exit non-zero"
         );
     }
@@ -3460,6 +3502,96 @@ extensions:
             "{stdout}"
         );
         assert!(!stdout.contains("Units shipped via overlay"), "{stdout}");
+    }
+
+    /// A rootfs unit found through an absolute symlink is looked up inside the
+    /// rootfs, and its WantedBy= comes from the link target there.
+    #[test]
+    #[cfg(unix)]
+    fn a_rootfs_unit_behind_an_absolute_symlink_gets_the_overlay_link() {
+        if crate::utils::gnu_test_tools::missing() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        overlay_fixture(root, &[], &["usr/local/bin/hello.sh"], None);
+        std::fs::create_dir_all(root.join("sysroots/app")).unwrap();
+        let lib_dir = root.join("prefix/rootfs/usr/lib/systemd/system");
+        let etc_dir = root.join("prefix/rootfs/etc/systemd/system");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&etc_dir).unwrap();
+        std::fs::write(
+            lib_dir.join("vendor-test-unit.service"),
+            "[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=graphical.target\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/lib/systemd/system/vendor-test-unit.service",
+            etc_dir.join("alias-test-unit.service"),
+        )
+        .unwrap();
+        let out = run_overlay_script_raw(
+            &confext_script_for(root, OverlayMode::Merge, &["alias-test-unit.service"]),
+            root,
+            None,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("alias-test-unit.service is a rootfs unit"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(
+                "overlay/etc/systemd/system/graphical.target.wants/alias-test-unit.service \
+                 -> /etc/systemd/system/alias-test-unit.service"
+            ),
+            "{stdout}"
+        );
+    }
+
+    /// Specifiers in a rootfs unit's WantedBy= are expanded in the printed
+    /// link, since systemd does not expand them in a .wants directory path.
+    #[test]
+    #[cfg(unix)]
+    fn a_rootfs_unit_with_a_specifier_target_gets_the_expanded_link() {
+        if crate::utils::gnu_test_tools::missing() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        overlay_fixture(root, &[], &["usr/local/bin/hello.sh"], None);
+        std::fs::create_dir_all(root.join("sysroots/app")).unwrap();
+        let unit_dir = root.join("prefix/rootfs/usr/lib/systemd/system");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::write(
+            unit_dir.join("foo.service"),
+            "[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=%p.target %j.target\n",
+        )
+        .unwrap();
+        let out = run_overlay_script_raw(
+            &confext_script_for(root, OverlayMode::Merge, &["foo.service"]),
+            root,
+            None,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{stdout}");
+        assert!(
+            stdout.contains(
+                "overlay/etc/systemd/system/foo.target.wants/foo.service \
+                 -> /usr/lib/systemd/system/foo.service"
+            ),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("%p.target.wants"), "{stdout}");
+        assert!(
+            stdout.contains("WantedBy=%j.target, with a specifier this build cannot expand"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("overlay/etc/systemd/system/<target>.wants/foo.service"),
+            "{stdout}"
+        );
     }
 
     /// A rootfs unit with no WantedBy= gives the link with an example target,
