@@ -3571,12 +3571,17 @@ fi"#
 }
 
 /// One `var_files` copy into var staging. `placed` is the path under
-/// `$VAR_DIR` that the copy creates or fills, and `source` is the shell path
-/// (it may hold `$AVOCADO_EXT_SYSROOTS`) whose content ends up there.
+/// `$VAR_DIR` that the copy creates or fills (empty when the copy fills var
+/// staging itself), and `source` is the shell path (it may hold
+/// `$AVOCADO_EXT_SYSROOTS`) whose content ends up there. `runtime` is true
+/// for a runtime copy: it copies any existing source with `cp -a`, which
+/// keeps a symlink as a link. An extension copy takes a directory's content
+/// or a regular file only.
 #[derive(Debug)]
 struct VarFilesCopy {
     source: String,
     placed: String,
+    runtime: bool,
 }
 
 /// Where `runtime_var_files_script` puts a runtime `var_files` source, under
@@ -3597,8 +3602,8 @@ fn runtime_var_files_placed(source: &str, dest: &str) -> Option<String> {
 
 /// Every copy that `ext_var_files_script` and `runtime_var_files_script`
 /// make, so the build can record what they placed and remove it again.
-/// A copy whose target is all of var staging, or cannot be known, is left
-/// out, so it is never recorded or removed.
+/// A copy whose target cannot be known is left out, so it is never recorded
+/// or removed.
 fn var_files_copies(
     ext_var_files: &[(String, String)],
     runtime_var_files: &[crate::utils::config::VarFileMapping],
@@ -3609,17 +3614,17 @@ fn var_files_copies(
         VarFilesCopy {
             source: format!("$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}"),
             placed: dest.trim_matches('/').to_string(),
+            runtime: false,
         }
     });
     let runtime = runtime_var_files.iter().filter_map(|mapping| {
         Some(VarFilesCopy {
             source: format!("{src_root}/{}", mapping.source),
             placed: runtime_var_files_placed(&mapping.source, &mapping.dest)?,
+            runtime: true,
         })
     });
-    ext.chain(runtime)
-        .filter(|copy| !copy.placed.is_empty())
-        .collect()
+    ext.chain(runtime).collect()
 }
 
 /// Shell that removes from var staging what earlier `var_files` copies
@@ -3631,12 +3636,21 @@ fn var_files_copies(
 fn var_files_prune_script(copies: &[VarFilesCopy]) -> String {
     let provides: String = copies
         .iter()
-        .map(|VarFilesCopy { source, placed }| {
+        .map(|VarFilesCopy { source, placed, .. }| {
+            // A copy into var staging itself provides any path its source has.
+            let (pattern, path) = if placed.is_empty() {
+                ("*".to_string(), format!("{source}/$1"))
+            } else {
+                (
+                    format!("\"{placed}\"|\"{placed}\"/*"),
+                    format!("{source}${{1#\"{placed}\"}}"),
+                )
+            };
             format!(
                 r#"
     case "$1" in
-        "{placed}"|"{placed}"/*)
-            if [ -e "{source}${{1#"{placed}"}}" ] || [ -L "{source}${{1#"{placed}"}}" ]; then
+        {pattern})
+            if [ -e "{path}" ] || [ -L "{path}" ]; then
                 return 0
             fi ;;
     esac"#
@@ -3655,6 +3669,17 @@ var_files_list="$AVOCADO_PREFIX/.stamps/runtime/$RUNTIME_NAME/var-staging.files"
 var_files_provides() {{{provides}
     return 1
 }}
+# True when a directory above the path in var staging is a symlink. Removal
+# never goes through one, so it cannot reach files var_files did not place.
+# The path itself may be a symlink: rm -f removes the link.
+var_files_parent_is_link() {{
+    parent="$1"
+    while case "$parent" in */*) true ;; *) false ;; esac; do
+        parent="${{parent%/*}}"
+        [ -L "$VAR_DIR/$parent" ] && return 0
+    done
+    return 1
+}}
 if [ -f "$var_files_list" ]; then
     # Reverse order puts a directory's content before the directory.
     LC_ALL=C sort -rzu "$var_files_list" | while IFS= read -r -d '' relpath; do
@@ -3662,6 +3687,7 @@ if [ -f "$var_files_list" ]; then
         # Never reach outside var staging, whatever the list holds.
         case "$relpath" in /*|.|..|../*|*/../*|*/..) continue ;; esac
         var_files_provides "$relpath" && continue
+        var_files_parent_is_link "$relpath" && continue
         if [ -f "$VAR_DIR/$relpath" ] || [ -L "$VAR_DIR/$relpath" ]; then
             rm -f "$VAR_DIR/$relpath"
             echo "Removed /var/$relpath from var staging (no longer in var_files)"
@@ -3679,19 +3705,48 @@ fi"#
 fn var_files_record_script(copies: &[VarFilesCopy]) -> String {
     let entries: String = copies
         .iter()
-        .map(|VarFilesCopy { source, placed }| {
-            format!(
-                r#"
-if [ -d "{source}" ]; then
-    printf '%s\0' "{placed}"
+        .map(
+            |VarFilesCopy {
+                 source,
+                 placed,
+                 runtime,
+             }| {
+                // Record only what the copy made: the same tests the copy uses
+                // select the source, so a dangling link is never recorded. A
+                // runtime copy keeps a symlink source as a link, so the link is
+                // one entry and the files it points at are not listed.
+                let (copied, tree) = if *runtime {
+                    (
+                        format!("[ -e \"{source}\" ]"),
+                        format!("[ -d \"{source}\" ] && [ ! -L \"{source}\" ]"),
+                    )
+                } else {
+                    (
+                        format!("[ -d \"{source}\" ] || [ -f \"{source}\" ]"),
+                        format!("[ -d \"{source}\" ]"),
+                    )
+                };
+                // Var staging itself is never listed, only what is copied into it.
+                let (top, prefix) = if placed.is_empty() {
+                    (":".to_string(), String::new())
+                } else {
+                    (format!("printf '%s\\0' \"{placed}\""), format!("{placed}/"))
+                };
+                format!(
+                    r#"
+if ! {{ {copied}; }}; then
+    :
+elif {tree}; then
+    {top}
     (cd "{source}" && find . -mindepth 1 -print0) | while IFS= read -r -d '' path; do
-        printf '%s\0' "{placed}/${{path#./}}"
+        printf '%s\0' "{prefix}${{path#./}}"
     done
-elif [ -e "{source}" ] || [ -L "{source}" ]; then
-    printf '%s\0' "{placed}"
+else
+    {top}
 fi >> "$var_files_list.tmp""#
-            )
-        })
+                )
+            },
+        )
         .collect();
     format!(
         r#"
@@ -4144,6 +4199,7 @@ extensions:
                 ("/opt/src/top", "top"),
                 ("/opt/src/seed/conf/.", "etc"),
                 ("/opt/src/.", "lib"),
+                ("/opt/src/.", ""),
             ]
         );
     }
@@ -4301,6 +4357,107 @@ extensions:
         run_var_files_build(root, &ext, &runtime);
         assert!(!root.join("var/etc/c.txt").exists());
         assert!(root.join("var/etc/d.txt").exists());
+    }
+
+    /// A runtime source that ends in `/.` with `dest: /` copies its content
+    /// into var staging itself. Its files are recorded and removed like any
+    /// others, and var staging itself is never listed.
+    #[cfg(unix)]
+    #[test]
+    fn var_files_copied_to_the_staging_root_are_recorded_and_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for rel in [
+            "src/seed/conf/c.txt",
+            "src/seed/conf/sub/d.txt",
+            "var/pkg.txt",
+        ] {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, rel).unwrap();
+        }
+        let runtime = [("seed/conf/.", "/")];
+
+        run_var_files_build(root, &[], &runtime);
+        assert!(root.join("var/c.txt").exists());
+        assert!(root.join("var/sub/d.txt").exists());
+        let list = root.join("prefix/.stamps/runtime/dev/var-staging.files");
+        let recorded = std::fs::read(&list).unwrap();
+        let mut entries: Vec<&[u8]> = recorded.split(|b| *b == 0).collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            [&b""[..], b"c.txt", b"sub", b"sub/d.txt"],
+            "only what the copy placed, never var staging itself"
+        );
+
+        std::fs::remove_file(root.join("src/seed/conf/c.txt")).unwrap();
+        run_var_files_build(root, &[], &runtime);
+        assert!(!root.join("var/c.txt").exists());
+        assert!(root.join("var/sub/d.txt").exists());
+
+        run_var_files_build(root, &[], &[]);
+        assert!(!root.join("var/sub").exists());
+        assert!(root.join("var/pkg.txt").exists());
+    }
+
+    /// A runtime source that is a symlink to a directory is copied as a link,
+    /// so only the link is recorded. Removing it never goes through the link,
+    /// even when an older list holds paths below it.
+    #[cfg(unix)]
+    #[test]
+    fn var_files_never_remove_through_a_symlinked_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("x.txt"), "x").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("src/link")).unwrap();
+        let runtime = [("link", "lib")];
+
+        run_var_files_build(root, &[], &runtime);
+        let staged = root.join("var/lib/link");
+        assert!(staged.symlink_metadata().unwrap().file_type().is_symlink());
+        let list = root.join("prefix/.stamps/runtime/dev/var-staging.files");
+        assert_eq!(std::fs::read(&list).unwrap(), b"lib/link\0");
+
+        // A list from an older build that followed the link.
+        std::fs::write(&list, b"lib/link\0lib/link/x.txt\0").unwrap();
+        run_var_files_build(root, &[], &[]);
+        assert!(staged.symlink_metadata().is_err(), "the link is removed");
+        assert!(outside.join("x.txt").exists(), "its target is not touched");
+    }
+
+    /// A dangling source link is not copied, so it is not recorded, and a
+    /// file already at its destination stays when the entry is dropped.
+    #[cfg(unix)]
+    #[test]
+    fn var_files_do_not_record_a_dangling_source_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for rel in [
+            "var/lib/dangling",
+            "var/lib/app/gone",
+            "sysroots/app/var/lib/app/a",
+        ] {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, rel).unwrap();
+        }
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("src/dangling")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("sysroots/app/var/lib/app/gone")).unwrap();
+        let ext = [("app", "var/lib/app/gone")];
+        let runtime = [("dangling", "lib")];
+
+        run_var_files_build(root, &ext, &runtime);
+        let list = root.join("prefix/.stamps/runtime/dev/var-staging.files");
+        assert_eq!(std::fs::read(&list).unwrap(), b"");
+
+        run_var_files_build(root, &[], &[]);
+        assert!(root.join("var/lib/dangling").exists());
+        assert!(root.join("var/lib/app/gone").exists());
     }
 
     #[test]
