@@ -2104,9 +2104,9 @@ extensions:
   image: docker.io/avocadolinux/sdk:latest
 
 connect:
-  org: 019d2097-a017-733e-a67f-edbafaa7eee9
-  project: 019d2097-a11a-798d-9a3e-e8c624495567
-  server_key: 463d217f9c292dc4d36cdc86d19a6e7074f7ca71e1a8bcf084d7a1c5df0f5e75
+  org: 00000000-0000-7000-8000-000000000001
+  project: 00000000-0000-7000-8000-000000000002
+  server_key: 0000000000000000000000000000000000000000000000000000000000000abc
 "#;
         let (result, changed) = remove_connect_fields_in_yaml(config);
         assert!(changed);
@@ -2184,14 +2184,14 @@ runtimes:
   image: docker.io/avocadolinux/sdk:latest
 
 connect:
-  org: 019d2097-a017-733e-a67f-edbafaa7eee9
+  org: 00000000-0000-7000-8000-000000000001
   # The project and server key come from Avocado Connect.
   # Run `avocado connect init` to refresh them.
   #
   # Keep these values in sync with the fleet in Connect.
   # Do not edit them by hand.
-  project: 019d2097-a11a-798d-9a3e-e8c624495567
-  server_key: 463d217f9c292dc4d36cdc86d19a6e7074f7ca71e1a8bcf084d7a1c5df0f5e75
+  project: 00000000-0000-7000-8000-000000000002
+  server_key: 0000000000000000000000000000000000000000000000000000000000000abc
 
 ##
 ## Runtimes
@@ -2206,9 +2206,9 @@ runtimes:
     fn test_set_connect_fields_same_values_leaves_file_unchanged() {
         let result = set_connect_fields_in_yaml(
             CONNECT_WITH_COMMENTS,
-            "019d2097-a017-733e-a67f-edbafaa7eee9",
-            "019d2097-a11a-798d-9a3e-e8c624495567",
-            "463d217f9c292dc4d36cdc86d19a6e7074f7ca71e1a8bcf084d7a1c5df0f5e75",
+            "00000000-0000-7000-8000-000000000001",
+            "00000000-0000-7000-8000-000000000002",
+            "0000000000000000000000000000000000000000000000000000000000000abc",
         );
         assert_eq!(result, CONNECT_WITH_COMMENTS);
     }
@@ -2217,13 +2217,13 @@ runtimes:
     fn test_set_connect_fields_new_values_keeps_comments() {
         let result = set_connect_fields_in_yaml(CONNECT_WITH_COMMENTS, "o2", "p2", "k2");
         let expected = CONNECT_WITH_COMMENTS
-            .replace("org: 019d2097-a017-733e-a67f-edbafaa7eee9", "org: o2")
+            .replace("org: 00000000-0000-7000-8000-000000000001", "org: o2")
             .replace(
-                "project: 019d2097-a11a-798d-9a3e-e8c624495567",
+                "project: 00000000-0000-7000-8000-000000000002",
                 "project: p2",
             )
             .replace(
-                "server_key: 463d217f9c292dc4d36cdc86d19a6e7074f7ca71e1a8bcf084d7a1c5df0f5e75",
+                "server_key: 0000000000000000000000000000000000000000000000000000000000000abc",
                 "server_key: k2",
             );
         assert_eq!(result, expected);
