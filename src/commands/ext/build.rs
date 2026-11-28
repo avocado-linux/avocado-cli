@@ -1518,12 +1518,30 @@ template=""
 case "$service" in
     *@?*.*) template="${{service%%@*}}@.${{service##*.}}" ;;
 esac
+#
+# Symlinks are followed inside the given root: an absolute link target such as
+# /usr/lib/systemd/system/foo.service points into that root, not into this
+# build container. Prints the resolved path, after at most 8 links.
+_avocado_resolve_in() {{
+    path="$1$2"
+    hops=0
+    while [ -L "$path" ] && [ "$hops" -lt 8 ]; do
+        link=$(readlink "$path")
+        case "$link" in
+            /*) path="$1$link" ;;
+            *) path="${{path%/*}}/$link" ;;
+        esac
+        hops=$((hops + 1))
+    done
+    printf '%s\n' "$path"
+}}
 unit_file=""
 unit_target=""
 for name in "$service" $template; do
     for unit_dir in /etc/systemd/system /usr/lib/systemd/system; do
-        if [ -f "$sysroot$unit_dir/$name" ]; then
-            unit_file="$sysroot$unit_dir/$name"
+        resolved=$(_avocado_resolve_in "$sysroot" "$unit_dir/$name")
+        if [ ! -L "$resolved" ] && [ -f "$resolved" ]; then
+            unit_file="$resolved"
             unit_target="$unit_dir/$name"
             break 2
         fi
@@ -1637,26 +1655,13 @@ else
     # time. Look it up in the rootfs sysroot only to give the exact overlay
     # link. A bare template (foo@.service) cannot be linked into a .wants
     # directory, so it gets the plain missing-unit error.
-    #
-    # Symlinks are followed inside the rootfs: an absolute link target such as
-    # /usr/lib/systemd/system/foo.service points into the rootfs, not into
-    # this build container.
     rootfs_unit=""
     rootfs_file=""
     case "$service" in
         *@.*) ;;
         *)
             for unit_dir in /etc/systemd/system /usr/lib/systemd/system; do
-                path="$AVOCADO_PREFIX/rootfs$unit_dir/$service"
-                hops=0
-                while [ -L "$path" ] && [ "$hops" -lt 8 ]; do
-                    link=$(readlink "$path")
-                    case "$link" in
-                        /*) path="$AVOCADO_PREFIX/rootfs$link" ;;
-                        *) path="${{path%/*}}/$link" ;;
-                    esac
-                    hops=$((hops + 1))
-                done
+                path=$(_avocado_resolve_in "$AVOCADO_PREFIX/rootfs" "$unit_dir/$service")
                 if [ ! -L "$path" ] && [ -f "$path" ]; then
                     rootfs_unit="$unit_dir/$service"
                     rootfs_file="$path"
@@ -2800,7 +2805,7 @@ extensions:
         // The unit is searched for in systemd's own directories, in its
         // precedence order - not /usr/lib alone.
         assert!(script.contains("for unit_dir in /etc/systemd/system /usr/lib/systemd/system; do"));
-        assert!(script.contains("if [ -f \"$sysroot$unit_dir/$name\" ]; then"));
+        assert!(script.contains("_avocado_resolve_in \"$sysroot\" \"$unit_dir/$name\""));
         // Check for WantedBy= parsing
         assert!(script.contains("/^WantedBy=/"));
         assert!(script.contains("$sysroot/etc/systemd/system/$target.wants"));
@@ -3430,6 +3435,45 @@ extensions:
         assert!(!etc
             .join("sys-subsystem-net-devices-%i.device.wants")
             .exists());
+    }
+
+    /// An extension unit that is an absolute symlink inside the sysroot is
+    /// found and enabled. The link target is resolved in the sysroot, not in
+    /// the build container.
+    #[test]
+    #[cfg(unix)]
+    fn an_extension_unit_behind_an_absolute_symlink_is_enabled() {
+        if crate::utils::gnu_test_tools::missing() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        overlay_fixture(root, &[], &["usr/local/bin/hello.sh"], None);
+        let lib_dir = root.join("sysroots/app/usr/lib/systemd/system");
+        let etc = root.join("sysroots/app/etc/systemd/system");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(
+            lib_dir.join("vendor-test-unit.service"),
+            "[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/lib/systemd/system/vendor-test-unit.service",
+            etc.join("alias-test-unit.service"),
+        )
+        .unwrap();
+
+        run_overlay_script(
+            &confext_script_for(root, OverlayMode::Merge, &["alias-test-unit.service"]),
+            root,
+            None,
+        );
+        assert_eq!(
+            std::fs::read_link(etc.join("multi-user.target.wants/alias-test-unit.service"))
+                .unwrap(),
+            std::path::Path::new("/etc/systemd/system/alias-test-unit.service")
+        );
     }
 
     /// An instance whose template comes from the rootfs (serial-getty@.service)
