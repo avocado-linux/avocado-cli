@@ -1168,9 +1168,10 @@ fn set_connect_fields_in_yaml(content: &str, org: &str, project: &str, server_ke
                 if is_comment(i) {
                     continue;
                 }
-                if leading_spaces(line) > child_indent {
-                    // A deeper line continues the value of the field above it.
-                    // The new value replaces it.
+                if in_scalar[i] || leading_spaces(line) > child_indent {
+                    // A deeper line or a line inside a multi-line scalar
+                    // continues the value of the field above it. The new value
+                    // replaces it.
                     dropped[i] = in_replaced_value;
                     continue;
                 }
@@ -1237,7 +1238,10 @@ fn is_blank_or_comment(line: &str) -> bool {
 /// Mark the lines that continue a multi-line scalar value.
 ///
 /// A line that starts with `#` inside a block scalar (`key: |` or `key: >`)
-/// or inside a quoted value that spans lines is data, not a comment. The
+/// or inside a quoted value that spans lines is data, not a comment. A blank
+/// line is data in a keep (`|+` or `>+`) block scalar, where trailing blank
+/// lines are part of the value. Clip and strip drop trailing blank lines, and
+/// a blank line between data lines stays inside the value either way. The
 /// returned vector has one entry per line and is true for such lines.
 fn multiline_scalar_lines(lines: &[&str]) -> Vec<bool> {
     let mut in_scalar = vec![false; lines.len()];
@@ -1250,10 +1254,11 @@ fn multiline_scalar_lines(lines: &[&str]) -> Vec<bool> {
         };
         if is_block_scalar_header(value) {
             let indent = leading_spaces(line);
+            let keep = value.split(" #").next().unwrap_or("").contains('+');
             while i < lines.len()
                 && (lines[i].trim().is_empty() || leading_spaces(lines[i]) > indent)
             {
-                in_scalar[i] = !lines[i].trim().is_empty();
+                in_scalar[i] = keep || !lines[i].trim().is_empty();
                 i += 1;
             }
         } else if let Some(quote @ ('"' | '\'')) = value.chars().next() {
@@ -1317,11 +1322,16 @@ fn quote_closes(text: &str, quote: char) -> bool {
 /// The block ends before the next non-comment line at indent 0. Blank lines
 /// and comments after the last real child line are not part of the block, so
 /// a section header comment before the next top-level key stays with that key.
+/// A blank line that is scalar data belongs to the block.
 fn top_level_block_end(lines: &[&str], idx: usize) -> usize {
     let in_scalar = multiline_scalar_lines(lines);
     let mut end = idx + 1;
     for (i, line) in lines.iter().enumerate().skip(idx + 1) {
-        if is_blank_or_comment(line) && !in_scalar[i] {
+        if in_scalar[i] {
+            end = i + 1;
+            continue;
+        }
+        if is_blank_or_comment(line) {
             continue;
         }
         if leading_spaces(line) == 0 {
@@ -1334,12 +1344,21 @@ fn top_level_block_end(lines: &[&str], idx: usize) -> usize {
 
 /// Replace the value of a `key: value` line with `value`.
 ///
-/// Keeps the key, the indent, the quote style of the old value and any
-/// inline comment.
+/// Keeps the key, the indent, any anchor (`&anchor`) or tag (`!tag`) before
+/// the old value, the quote style of the old value and any inline comment.
 fn replace_yaml_value(line: &str, value: &str) -> String {
     let colon = line.find(':').unwrap_or(line.len());
     let (prefix, rest) = line.split_at(colon + 1);
-    let old = rest.trim_start();
+    let mut old = rest.trim_start();
+
+    // An alias elsewhere can refer to the anchor, so it stays with the key.
+    let mut properties = String::new();
+    while old.starts_with(['&', '!']) {
+        let end = old.find(char::is_whitespace).unwrap_or(old.len());
+        properties.push_str(&old[..end]);
+        properties.push(' ');
+        old = old[end..].trim_start();
+    }
 
     // Find an inline comment: a `#` after whitespace, outside quotes.
     let mut quote: Option<char> = None;
@@ -1371,7 +1390,7 @@ fn replace_yaml_value(line: &str, value: &str) -> String {
         Some(q @ ('"' | '\'')) => format!("{q}{value}{q}"),
         _ => value.to_string(),
     };
-    format!("{prefix} {new_value}{gap}{comment}")
+    format!("{prefix} {properties}{new_value}{gap}{comment}")
 }
 
 fn scope_label(scope: &PackageScope) -> String {
@@ -2473,6 +2492,45 @@ runtimes:
     }
 
     #[test]
+    fn test_set_connect_fields_skips_key_like_lines_in_quoted_value() {
+        let config = "connect:\n  extra: \"first\n  org: data\"\n  project: old\nruntimes: {}\n";
+        let result = set_connect_fields_in_yaml(config, "o", "p", "k");
+        assert_eq!(
+            result,
+            "connect:\n  extra: \"first\n  org: data\"\n  project: p\n  org: o\n  server_key: k\nruntimes: {}\n"
+        );
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&result).unwrap();
+        assert_eq!(parsed["connect"]["extra"].as_str(), Some("first org: data"));
+        assert_eq!(parsed["connect"]["org"].as_str(), Some("o"));
+    }
+
+    #[test]
+    fn test_set_connect_fields_keeps_trailing_blank_lines_of_keep_block_scalar() {
+        let config = "connect:\n  extra: |+\n    payload\n\nruntimes: {}\n";
+        let result = set_connect_fields_in_yaml(config, "o", "p", "k");
+        assert_eq!(
+            result,
+            "connect:\n  extra: |+\n    payload\n\n  org: o\n  project: p\n  server_key: k\nruntimes: {}\n"
+        );
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&result).unwrap();
+        assert_eq!(parsed["connect"]["extra"].as_str(), Some("payload\n\n"));
+        assert_eq!(parsed["connect"]["org"].as_str(), Some("o"));
+    }
+
+    #[test]
+    fn test_set_connect_fields_keeps_anchor_and_tag() {
+        let config = "connect:\n  org: &org_id old-org\n  project: !!str old-project\n  server_key: &key \"old # key\" # note\n  extra: *org_id\n";
+        let result = set_connect_fields_in_yaml(config, "o", "p", "k");
+        assert_eq!(
+            result,
+            "connect:\n  org: &org_id o\n  project: !!str p\n  server_key: &key \"k\" # note\n  extra: *org_id\n"
+        );
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&result).unwrap();
+        assert_eq!(parsed["connect"]["extra"].as_str(), Some("o"));
+        assert_eq!(parsed["connect"]["server_key"].as_str(), Some("k"));
+    }
+
+    #[test]
     fn test_multiline_scalar_lines() {
         let lines = [
             "a: |-",
@@ -2486,10 +2544,17 @@ runtimes:
             "  # data\"",
             "d: plain",
             "  # comment",
+            "e: |+",
+            "  kept",
+            "",
+            "f: x",
         ];
         assert_eq!(
             multiline_scalar_lines(&lines),
-            [false, true, false, true, false, false, true, false, true, false, false]
+            [
+                false, true, false, true, false, false, true, false, true, false, false, false,
+                true, true, false
+            ]
         );
     }
 
