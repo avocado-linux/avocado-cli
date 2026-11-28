@@ -3584,6 +3584,19 @@ struct VarFilesCopy {
     runtime: bool,
 }
 
+impl VarFilesCopy {
+    /// Shell test that is true when the copy step copies `source`. It is
+    /// the same test the copy uses, so a dangling link is never copied.
+    fn copied_test(&self) -> String {
+        let source = &self.source;
+        if self.runtime {
+            format!("[ -e \"{source}\" ]")
+        } else {
+            format!("[ -d \"{source}\" ] || [ -f \"{source}\" ]")
+        }
+    }
+}
+
 /// Where `runtime_var_files_script` puts a runtime `var_files` source, under
 /// `$VAR_DIR`. The copy goes to `<dest>/<basename of source>`, so a source
 /// that ends in `.` (such as `seed/conf/.`) puts its content straight into
@@ -3636,7 +3649,8 @@ fn var_files_copies(
 fn var_files_prune_script(copies: &[VarFilesCopy]) -> String {
     let provides: String = copies
         .iter()
-        .map(|VarFilesCopy { source, placed, .. }| {
+        .map(|copy| {
+            let VarFilesCopy { source, placed, .. } = copy;
             // A copy into var staging itself provides any path its source has.
             let (pattern, path) = if placed.is_empty() {
                 ("*".to_string(), format!("{source}/$1"))
@@ -3646,11 +3660,14 @@ fn var_files_prune_script(copies: &[VarFilesCopy]) -> String {
                     format!("{source}${{1#\"{placed}\"}}"),
                 )
             };
+            // The source must pass the copy step's test. Below it, a dangling
+            // link counts: cp -a copies links inside a directory as links.
+            let copied = copy.copied_test();
             format!(
                 r#"
     case "$1" in
         {pattern})
-            if [ -e "{path}" ] || [ -L "{path}" ]; then
+            if {{ {copied}; }} && {{ [ -e "{path}" ] || [ -L "{path}" ]; }}; then
                 return 0
             fi ;;
     esac"#
@@ -3688,7 +3705,7 @@ if [ -f "$var_files_list" ]; then
         case "$relpath" in /*|.|..|../*|*/../*|*/..) continue ;; esac
         var_files_provides "$relpath" && continue
         var_files_parent_is_link "$relpath" && continue
-        if [ -f "$VAR_DIR/$relpath" ] || [ -L "$VAR_DIR/$relpath" ]; then
+        if [ -L "$VAR_DIR/$relpath" ] || {{ [ -e "$VAR_DIR/$relpath" ] && [ ! -d "$VAR_DIR/$relpath" ]; }}; then
             rm -f "$VAR_DIR/$relpath"
             echo "Removed /var/$relpath from var staging (no longer in var_files)"
         elif [ -d "$VAR_DIR/$relpath" ] && rmdir "$VAR_DIR/$relpath" 2>/dev/null; then
@@ -3705,35 +3722,30 @@ fi"#
 fn var_files_record_script(copies: &[VarFilesCopy]) -> String {
     let entries: String = copies
         .iter()
-        .map(
-            |VarFilesCopy {
-                 source,
-                 placed,
-                 runtime,
-             }| {
-                // Record only what the copy made: the same tests the copy uses
-                // select the source, so a dangling link is never recorded. A
-                // runtime copy keeps a symlink source as a link, so the link is
-                // one entry and the files it points at are not listed.
-                let (copied, tree) = if *runtime {
-                    (
-                        format!("[ -e \"{source}\" ]"),
-                        format!("[ -d \"{source}\" ] && [ ! -L \"{source}\" ]"),
-                    )
-                } else {
-                    (
-                        format!("[ -d \"{source}\" ] || [ -f \"{source}\" ]"),
-                        format!("[ -d \"{source}\" ]"),
-                    )
-                };
-                // Var staging itself is never listed, only what is copied into it.
-                let (top, prefix) = if placed.is_empty() {
-                    (":".to_string(), String::new())
-                } else {
-                    (format!("printf '%s\\0' \"{placed}\""), format!("{placed}/"))
-                };
-                format!(
-                    r#"
+        .map(|copy| {
+            let VarFilesCopy {
+                source,
+                placed,
+                runtime,
+            } = copy;
+            // Record only what the copy made: the same tests the copy uses
+            // select the source, so a dangling link is never recorded. A
+            // runtime copy keeps a symlink source as a link, so the link is
+            // one entry and the files it points at are not listed.
+            let copied = copy.copied_test();
+            let tree = if *runtime {
+                format!("[ -d \"{source}\" ] && [ ! -L \"{source}\" ]")
+            } else {
+                format!("[ -d \"{source}\" ]")
+            };
+            // Var staging itself is never listed, only what is copied into it.
+            let (top, prefix) = if placed.is_empty() {
+                (":".to_string(), String::new())
+            } else {
+                (format!("printf '%s\\0' \"{placed}\""), format!("{placed}/"))
+            };
+            format!(
+                r#"
 if ! {{ {copied}; }}; then
     :
 elif {tree}; then
@@ -3744,9 +3756,8 @@ elif {tree}; then
 else
     {top}
 fi >> "$var_files_list.tmp""#
-                )
-            },
-        )
+            )
+        })
         .collect();
     format!(
         r#"
@@ -4458,6 +4469,64 @@ extensions:
         run_var_files_build(root, &[], &[]);
         assert!(root.join("var/lib/dangling").exists());
         assert!(root.join("var/lib/app/gone").exists());
+    }
+
+    /// A source that the last build copied and that is now a dangling link
+    /// is not copied again, so its old copy leaves var staging. Otherwise it
+    /// would drop off the list and stay there for good.
+    #[cfg(unix)]
+    #[test]
+    fn var_files_remove_the_copy_of_a_source_that_became_a_dangling_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for rel in ["src/app.conf", "sysroots/app/var/lib/app/x.conf"] {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, rel).unwrap();
+        }
+        let ext = [("app", "var/lib/app/x.conf")];
+        let runtime = [("app.conf", "lib")];
+
+        run_var_files_build(root, &ext, &runtime);
+        assert!(root.join("var/lib/app.conf").exists());
+        assert!(root.join("var/lib/app/x.conf").exists());
+
+        for rel in ["src/app.conf", "sysroots/app/var/lib/app/x.conf"] {
+            std::fs::remove_file(root.join(rel)).unwrap();
+            std::os::unix::fs::symlink("missing", root.join(rel)).unwrap();
+        }
+        let out = run_var_files_build(root, &ext, &runtime);
+        assert!(out.contains("Removed /var/lib/app.conf"), "{out}");
+        assert!(root.join("var/lib/app.conf").symlink_metadata().is_err());
+        assert!(root.join("var/lib/app/x.conf").symlink_metadata().is_err());
+    }
+
+    /// `cp -a` copies a FIFO inside a source directory as a FIFO. It is
+    /// recorded like a file and removed like one when it leaves the source.
+    #[cfg(unix)]
+    #[test]
+    fn var_files_remove_a_special_file_that_left_the_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("sysroots/app/var/lib/app");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.join("pipe"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let ext = [("app", "var/lib/app/**")];
+
+        run_var_files_build(root, &ext, &[]);
+        let staged = root.join("var/lib/app/pipe");
+        assert!(staged.symlink_metadata().is_ok());
+
+        std::fs::remove_file(dir.join("pipe")).unwrap();
+        let out = run_var_files_build(root, &ext, &[]);
+        assert!(out.contains("Removed /var/lib/app/pipe"), "{out}");
+        assert!(staged.symlink_metadata().is_err());
+        assert!(root.join("var/lib/app/a.txt").exists());
     }
 
     #[test]
