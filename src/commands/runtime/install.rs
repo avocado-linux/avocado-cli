@@ -1101,6 +1101,7 @@ mod tests {
     /// container daemon either.
     #[tokio::test]
     #[serial_test::serial]
+    #[cfg(unix)]
     async fn invalid_kernel_block_fails_a_runtime_that_has_no_packages() {
         use std::os::unix::fs::PermissionsExt;
         let yaml = "default_target: qemux86-64\nsdk:\n  image: test-image\nruntimes:\n  dev:\n    kernel:\n      package: kernel-image\n      compile: k\n      install: i.sh\n";

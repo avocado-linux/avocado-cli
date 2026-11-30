@@ -7899,6 +7899,7 @@ extensions:
     /// A container tool that records each invocation in `marker` and fails, so
     /// a test can tell "no container was started" from "a container was started
     /// and the command failed".
+    #[cfg(unix)]
     fn recording_failing_tool(dir: &Path, marker: &Path) -> SdkContainer {
         use std::os::unix::fs::PermissionsExt;
         let tool = dir.join("fake-container-tool");
@@ -7917,6 +7918,7 @@ extensions:
 
     #[tokio::test]
     #[serial_test::serial]
+    #[cfg(unix)]
     async fn query_installed_providers_empty_names_runs_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("invoked");
@@ -7945,6 +7947,7 @@ extensions:
 
     #[tokio::test]
     #[serial_test::serial]
+    #[cfg(unix)]
     async fn query_installed_providers_failed_run_is_not_an_answer() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("invoked");
