@@ -438,6 +438,13 @@ impl ResolvedFeed {
             s.push_str(&format!("gpgkey={k}\n"));
         }
         s.push_str(&format!("priority={}\n", self.priority));
+        // A path feed keeps one baseurl while its directory is rebuilt in place,
+        // and every dnf call sets check_config_file_age=0, so dnf would serve
+        // the cached metadata until its default 48 h expiry. Reading a local
+        // directory is cheap, so expire it on every run.
+        if self.kind == FeedKind::Path {
+            s.push_str("metadata_expire=0\n");
+        }
         if let Some((u, p)) = &self.credential {
             s.push_str(&format!("username={u}\npassword={p}\n"));
         }
@@ -3143,6 +3150,46 @@ distro:
             "new repodata in the same directory must change the projection"
         );
         assert!(a1.contains("\"source\": \"./a\"") && a1.contains("\"content_digest\""));
+    }
+
+    /// A path feed is rebuilt in place under one baseurl, so dnf must read its
+    /// repodata on every run instead of trusting a cache up to 48 h old. A URL
+    /// feed keeps the dnf default. The setting lives only in the .repo text, so
+    /// the stage projection, and with it every stamp, stays the same.
+    #[test]
+    fn path_feed_repo_file_expires_metadata_every_run() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("out/repodata")).unwrap();
+        fs::write(dir.path().join("out/repodata/repomd.xml"), "<repomd/>").unwrap();
+        let c = load(&format!(
+            "{BASE}  feeds: [local, remote]\nrepos:\n  local:\n    path: ./out\n  remote:\n    url: https://r\n"
+        ));
+        let set = ResolvedFeedSet::resolve(&c, "t", dir.path(), None)
+            .unwrap()
+            .unwrap();
+        for &stage in FeedStage::ALL {
+            let m = set.materialize(stage).unwrap();
+            let read = |n: &str| {
+                fs::read_to_string(m.mounts[0].0.join(format!(
+                    "{}/{}/avocado-feed-{n}.repo",
+                    stage.dir_name(),
+                    if stage.is_host() { "host" } else { "target" }
+                )))
+                .unwrap()
+            };
+            assert!(
+                read("local").contains("metadata_expire=0\n"),
+                "{stage}: {}",
+                read("local")
+            );
+            assert!(
+                !read("remote").contains("metadata_expire"),
+                "{stage}: {}",
+                read("remote")
+            );
+        }
+        let projection = set.stage_projection_json(FeedStage::Ext).unwrap();
+        assert!(!projection.contains("metadata_expire"), "{projection}");
     }
 
     #[test]
