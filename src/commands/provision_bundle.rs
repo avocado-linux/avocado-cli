@@ -1011,57 +1011,106 @@ fn missing_path_feed_dirs(
         .collect()
 }
 
-/// Stub an empty, indexed feed at each of `missing`'s directories, so
-/// `sdk install`'s dnf run sees a valid (if empty) repo instead of hard-
-/// failing on a `path:` feed directory this replaying machine never had. A
-/// package genuinely needed from it still fails loudly later, through dnf's
-/// own resolution - `feeds.rs`'s own materialization check is untouched for
-/// every other caller.
-///
-/// A directory that already exists is left completely untouched: no
-/// re-index, no warning. That is also the correct behavior on a hub reusing
-/// one work directory across repeated replays of the same project - only
-/// the first replay stubs and warns, later ones stay silent.
-///
-/// A directory this call creates is removed again if indexing fails (a
-/// missing or broken `createrepo_c`): leaving an unindexed directory behind
-/// would make a retry see it as "already there" via `missing_path_feed_dirs`'s
-/// `is_dir()` check, skip stubbing it a second time, and hard-fail later with
-/// `feeds.rs`'s generic no-repodata message instead of a retry ever getting
-/// another chance to stub it. Cleanup is best-effort: a failure to remove it
-/// is folded into the original indexing error rather than replacing it.
-fn stub_missing_path_feeds(missing: &[&crate::utils::feeds::ResolvedFeed]) -> Result<()> {
-    stub_missing_path_feeds_with(missing, std::env::var_os("PATH").as_deref())
+/// An empty, valid repodata set (`repomd.xml` plus empty `primary`,
+/// `filelists` and `other`), written byte for byte into a stubbed feed so the
+/// replay needs no `createrepo_c` on the host. Generated once with
+/// `createrepo_c --simple-md-filenames --general-compress-type gz
+/// --no-database --revision 0 --set-timestamp-to-revision` over an empty
+/// directory, which makes the bytes deterministic.
+const EMPTY_REPODATA: [(&str, &[u8]); 4] = [
+    (
+        "repomd.xml",
+        include_bytes!("provision_bundle/empty_repodata/repomd.xml"),
+    ),
+    (
+        "primary.xml.gz",
+        include_bytes!("provision_bundle/empty_repodata/primary.xml.gz"),
+    ),
+    (
+        "filelists.xml.gz",
+        include_bytes!("provision_bundle/empty_repodata/filelists.xml.gz"),
+    ),
+    (
+        "other.xml.gz",
+        include_bytes!("provision_bundle/empty_repodata/other.xml.gz"),
+    ),
+];
+
+/// `path` with `.` and `..` components resolved without touching the disk
+/// (the directory may not exist yet, so `canonicalize` is not an option).
+fn lexically_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(c);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
-fn stub_missing_path_feeds_with(
+/// Stub an empty feed at each of `missing`'s directories, so `sdk install`'s
+/// dnf run sees a valid (if empty) repo instead of hard-failing on a `path:`
+/// feed directory this replaying machine never had. A package genuinely
+/// needed from it still fails loudly later, through dnf's own resolution -
+/// `feeds.rs`'s own materialization check is untouched for every other
+/// caller.
+///
+/// A feed whose directory resolves outside `cwd` is refused, and nothing is
+/// created for any feed in that case: the bundle does not rewrite
+/// `repos.*.path`, so an absolute or `../` path would otherwise make the
+/// replay (often root on a hub) create directories on a shared path and hide
+/// a config mistake from other projects pointing at it.
+///
+/// A directory that already exists is left completely untouched: no write,
+/// no warning. That is also the correct behavior on a hub reusing one work
+/// directory across repeated replays of the same project - only the first
+/// replay stubs and warns, later ones stay silent.
+///
+/// Returns one `repos.<name> (<path>)` label per feed it stubbed.
+fn stub_missing_path_feeds(
     missing: &[&crate::utils::feeds::ResolvedFeed],
-    path: Option<&std::ffi::OsStr>,
-) -> Result<()> {
+    cwd: &Path,
+) -> Result<Vec<String>> {
+    let root = lexically_clean(cwd);
     for f in missing {
         let Some(dir) = &f.mount else { continue };
-        std::fs::create_dir_all(dir).with_context(|| {
+        if !lexically_clean(dir).starts_with(&root) {
+            bail!(
+                "repos.{}: path feed {} is outside the replay directory {}; refusing to \
+                 create it there. Packing projects should keep `path:` feeds inside the \
+                 project directory",
+                f.name,
+                dir.display(),
+                cwd.display()
+            );
+        }
+    }
+    let mut stubbed = Vec::new();
+    for f in missing {
+        let Some(dir) = &f.mount else { continue };
+        let repodata = dir.join("repodata");
+        std::fs::create_dir_all(&repodata).with_context(|| {
             format!(
                 "repos.{}: could not create stub feed directory {}",
                 f.name,
-                dir.display()
+                repodata.display()
             )
         })?;
-        if let Err(e) = crate::commands::feed::index::run_with(dir, path, |tool, argv| {
-            std::process::Command::new(tool)
-                .args(argv)
-                .status()
-                .map(|s| s.success())
-        }) {
-            if let Err(cleanup_err) = std::fs::remove_dir_all(dir) {
-                return Err(e.context(format!(
-                    "repos.{}: also failed to remove the stub directory {} after the indexing \
-                     failure above ({cleanup_err}); remove it by hand before retrying",
+        for (name, bytes) in EMPTY_REPODATA {
+            std::fs::write(repodata.join(name), bytes).with_context(|| {
+                format!(
+                    "repos.{}: could not write stub repodata under {}",
                     f.name,
-                    dir.display()
-                )));
-            }
-            return Err(e);
+                    repodata.display()
+                )
+            })?;
         }
         crate::utils::output::print_warning(
             &format!(
@@ -1072,8 +1121,25 @@ fn stub_missing_path_feeds_with(
             ),
             OutputLevel::Normal,
         );
+        stubbed.push(format!("repos.{} ({})", f.name, dir.display()));
     }
-    Ok(())
+    Ok(stubbed)
+}
+
+/// The error for a failed replay `sdk install`. When feeds were stubbed empty,
+/// names them: a locked package only they carried surfaces as a dnf "No
+/// match", and the stub warning is far up a long job log.
+fn sdk_install_failure(status: impl std::fmt::Display, stubbed: &[String]) -> anyhow::Error {
+    let err = anyhow::anyhow!("avocado sdk install failed ({status})");
+    if stubbed.is_empty() {
+        err
+    } else {
+        err.context(format!(
+            "path feeds missing on this machine were stubbed empty: {}; a package from \
+             them may be the cause",
+            stubbed.join(", ")
+        ))
+    }
 }
 
 /// A replay writes the bundle's avocado.yaml and avocado.lock into the
@@ -1328,11 +1394,13 @@ impl BundleProvision {
         // check; stub an empty, indexed feed there instead, same as a hub
         // reusing one work directory across repeated replays leaves an
         // already-present directory untouched.
-        if let Some(feed_set) =
+        let stubbed_feeds = if let Some(feed_set) =
             crate::utils::feeds::ResolvedFeedSet::resolve(config, &meta.target, &cwd, None)?
         {
-            stub_missing_path_feeds(&missing_path_feed_dirs(&feed_set.feeds))?;
-        }
+            stub_missing_path_feeds(&missing_path_feed_dirs(&feed_set.feeds), &cwd)?
+        } else {
+            Vec::new()
+        };
 
         // The SDK matching the bundled lock. Reuses this directory's volume,
         // so later bundles for the same target skip the download.
@@ -1343,7 +1411,7 @@ impl BundleProvision {
             .status()
             .context("run avocado sdk install")?;
         if !st.success() {
-            bail!("avocado sdk install failed ({st})");
+            return Err(sdk_install_failure(st, &stubbed_feeds));
         }
 
         // Re-load composed config: `sdk install` just fetched and merged in
@@ -2341,29 +2409,15 @@ provision:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A fake `createrepo_c` for tests that must not assume the real tool is
-    /// on `$PATH`: writes `repodata/repomd.xml` under its last argument (the
-    /// directory `index_argv` passes), which is all a caller here checks for.
-    #[cfg(unix)]
-    fn write_fake_createrepo_c(bin_dir: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        let p = bin_dir.join("createrepo_c");
-        std::fs::write(
-            &p,
-            "#!/bin/sh\nfor a; do d=\"$a\"; done\nmkdir -p \"$d/repodata\" && printf '<repomd/>' > \"$d/repodata/repomd.xml\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
     /// A minimal composed config resolving to one `path:` feed named `local`,
-    /// pointed at `dir` (relative to `config_dir`, as `path:` is written).
+    /// with `path` written as-is (`./x`, `../x` or absolute) and resolved
+    /// against `config_dir`.
     fn resolve_one_path_feed(
         config_dir: &Path,
-        dir_name: &str,
+        path: &str,
     ) -> crate::utils::feeds::ResolvedFeedSet {
         let cfg: Config = serde_yaml::from_str(&format!(
-            "distro:\n  release: 2026\n  channel: next\n  feeds: [local]\nrepos:\n  local:\n    path: ./{dir_name}\n"
+            "distro:\n  release: 2026\n  channel: next\n  feeds: [local]\nrepos:\n  local:\n    path: {path}\n"
         ))
         .unwrap();
         crate::utils::feeds::ResolvedFeedSet::resolve(&cfg, "t", config_dir, None)
@@ -2371,64 +2425,149 @@ provision:
             .unwrap()
     }
 
-    #[cfg(unix)]
+    /// The text of the `<data type="{kind}">` block in `repomd`.
+    fn repomd_block<'a>(repomd: &'a str, kind: &str) -> &'a str {
+        let start = repomd
+            .find(&format!("<data type=\"{kind}\">"))
+            .unwrap_or_else(|| panic!("no {kind} entry in repomd.xml"));
+        let rest = &repomd[start..];
+        &rest[..rest.find("</data>").unwrap()]
+    }
+
+    fn repomd_field<'a>(block: &'a str, tag: &str) -> &'a str {
+        // The opening tag may carry attributes (`<checksum type="sha256">`).
+        let open = block.find(&format!("<{tag}")).unwrap();
+        let from = open + block[open..].find('>').unwrap() + 1;
+        &block[from..from + block[from..].find(&format!("</{tag}>")).unwrap()]
+    }
+
+    /// No host `createrepo_c` or dnf is needed to replay, so the embedded set
+    /// is checked here directly: every file repomd.xml names exists in the
+    /// embedded set, and its recorded size and sha256 (compressed and
+    /// uncompressed) match the bytes, and each is well-formed and empty.
     #[test]
-    // Not the PATH-mutation hazard the earlier version of this test carried -
-    // stub_missing_path_feeds_with now takes its search path as an argument,
-    // so no process-global env var is touched. Serialized instead against a
-    // reproduced flake in this environment: two tests concurrently writing,
-    // chmod'ing and exec'ing a freshly created script (write_fake_createrepo_c)
-    // can hit a transient ETXTBSY ("Text file busy") on the exec, even though
-    // each writes to its own unique tempdir.
-    #[serial_test::serial]
-    fn missing_path_feed_directories_are_stubbed_with_warning() {
+    fn embedded_empty_repodata_is_self_consistent() {
+        let files: std::collections::HashMap<_, _> = EMPTY_REPODATA.iter().copied().collect();
+        let repomd = std::str::from_utf8(files["repomd.xml"]).unwrap();
+        for (kind, ns) in [
+            ("primary", "common"),
+            ("filelists", "filelists"),
+            ("other", "other"),
+        ] {
+            let block = repomd_block(repomd, kind);
+            let href = block
+                .split("<location href=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .unwrap();
+            let name = href.strip_prefix("repodata/").unwrap();
+            let gz = files[name];
+            assert_eq!(repomd_field(block, "size"), gz.len().to_string(), "{kind}");
+            assert_eq!(
+                repomd_field(block, "checksum"),
+                hex_sha256(gz),
+                "{kind} checksum"
+            );
+            let mut xml = Vec::new();
+            flate2::read::GzDecoder::new(gz)
+                .read_to_end(&mut xml)
+                .unwrap();
+            assert_eq!(repomd_field(block, "open-size"), xml.len().to_string());
+            assert_eq!(repomd_field(block, "open-checksum"), hex_sha256(&xml));
+            let xml = String::from_utf8(xml).unwrap();
+            assert!(
+                xml.contains(&format!("xmlns=\"http://linux.duke.edu/metadata/{ns}\"")),
+                "{kind}: {xml}"
+            );
+            assert!(xml.contains("packages=\"0\"") || kind != "primary", "{xml}");
+            assert!(!xml.contains("<package"), "{kind} must list no packages");
+        }
+    }
+
+    #[test]
+    fn missing_path_feed_directories_are_stubbed_with_embedded_repodata() {
         let tmp = tempfile::tempdir().unwrap();
-        let feed_set = resolve_one_path_feed(tmp.path(), "missing-feed");
+        let feed_set = resolve_one_path_feed(tmp.path(), "./missing-feed");
         let missing = missing_path_feed_dirs(&feed_set.feeds);
         assert_eq!(missing.len(), 1, "{feed_set:?}");
         let dir = missing[0].mount.clone().unwrap();
         assert!(!dir.is_dir());
 
-        let bin = tempfile::tempdir().unwrap();
-        write_fake_createrepo_c(bin.path());
-        stub_missing_path_feeds_with(&missing, Some(bin.path().as_os_str())).unwrap();
+        let stubbed = stub_missing_path_feeds(&missing, tmp.path()).unwrap();
 
-        assert!(dir.is_dir());
-        assert!(dir.join("repodata/repomd.xml").is_file());
+        for (name, bytes) in EMPTY_REPODATA {
+            assert_eq!(
+                std::fs::read(dir.join("repodata").join(name)).unwrap(),
+                *bytes,
+                "{name}"
+            );
+        }
+        assert_eq!(stubbed.len(), 1);
+        assert!(stubbed[0].starts_with("repos.local ("), "{stubbed:?}");
+        assert!(stubbed[0].contains("missing-feed"), "{stubbed:?}");
     }
 
-    #[cfg(unix)]
     #[test]
-    #[serial_test::serial] // see missing_path_feed_directories_are_stubbed_with_warning above
-    fn failed_indexing_removes_the_stub_directory_so_a_retry_can_stub_it_again() {
+    fn stubbed_feed_passes_the_materialization_check() {
         let tmp = tempfile::tempdir().unwrap();
-        let feed_set = resolve_one_path_feed(tmp.path(), "missing-feed");
-        let missing = missing_path_feed_dirs(&feed_set.feeds);
-        let dir = missing[0].mount.clone().unwrap();
+        let feed_set = resolve_one_path_feed(tmp.path(), "./missing-feed");
+        stub_missing_path_feeds(&missing_path_feed_dirs(&feed_set.feeds), tmp.path()).unwrap();
+        feed_set
+            .materialize(crate::utils::feeds::FeedStage::Rootfs)
+            .expect("a stubbed feed has the repodata the check looks for");
+    }
 
-        // An empty PATH resolves no createrepo_c, so indexing fails.
-        let empty_bin = tempfile::tempdir().unwrap();
-        stub_missing_path_feeds_with(&missing, Some(empty_bin.path().as_os_str()))
-            .expect_err("indexing should fail with no createrepo_c on PATH");
+    #[test]
+    fn path_feed_outside_the_replay_directory_is_refused_and_not_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("replay");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let abs = tempfile::tempdir().unwrap();
+        let abs_feed = abs.path().join("local");
+        for (written, created) in [
+            ("../feeds".to_string(), tmp.path().join("feeds")),
+            (abs_feed.display().to_string(), abs_feed.clone()),
+        ] {
+            let feed_set = resolve_one_path_feed(&cwd, &written);
+            let missing = missing_path_feed_dirs(&feed_set.feeds);
+            assert_eq!(missing.len(), 1, "{written}");
+            let err = stub_missing_path_feeds(&missing, &cwd).expect_err(&written);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("repos.local"), "{written}: {msg}");
+            assert!(msg.contains("outside"), "{written}: {msg}");
+            assert!(!created.exists(), "{written}: must not create {created:?}");
+        }
+    }
+
+    #[test]
+    fn path_feed_under_the_replay_directory_is_stubbed() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A `..` that stays inside cwd is fine once lexically cleaned.
+        let feed_set = resolve_one_path_feed(tmp.path(), "./a/../feeds/local");
+        let missing = missing_path_feed_dirs(&feed_set.feeds);
+        stub_missing_path_feeds(&missing, tmp.path()).unwrap();
+        assert!(tmp.path().join("feeds/local/repodata/repomd.xml").is_file());
+    }
+
+    #[test]
+    fn sdk_install_failure_names_stubbed_feeds_only_when_there_are_some() {
+        let none = format!("{:#}", sdk_install_failure("exit status: 1", &[]));
+        assert!(none.contains("avocado sdk install failed"), "{none}");
+        assert!(!none.contains("stubbed"), "{none}");
+
+        let some = format!(
+            "{:#}",
+            sdk_install_failure("exit status: 1", &["repos.local (/w/feeds)".to_string()])
+        );
+        assert!(some.contains("avocado sdk install failed"), "{some}");
         assert!(
-            !dir.is_dir(),
-            "a failed stub must not leave the directory behind, or a retry's \
-             missing_path_feed_dirs would treat it as already present"
+            some.contains("stubbed empty: repos.local (/w/feeds)"),
+            "{some}"
         );
-
-        // A retry with a working createrepo_c on PATH succeeds, proving the
-        // directory is still eligible to be stubbed after the failure above.
-        let bin = tempfile::tempdir().unwrap();
-        write_fake_createrepo_c(bin.path());
-        let missing = missing_path_feed_dirs(&feed_set.feeds);
-        assert_eq!(
-            missing.len(),
-            1,
-            "retry should still see the feed as missing"
+        assert!(
+            some.contains("a package from them may be the cause"),
+            "{some}"
         );
-        stub_missing_path_feeds_with(&missing, Some(bin.path().as_os_str())).unwrap();
-        assert!(dir.is_dir());
-        assert!(dir.join("repodata/repomd.xml").is_file());
     }
 
     #[test]
@@ -2436,10 +2575,12 @@ provision:
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("present-feed")).unwrap();
         std::fs::write(tmp.path().join("present-feed").join("marker"), "untouched").unwrap();
-        let feed_set = resolve_one_path_feed(tmp.path(), "present-feed");
+        let feed_set = resolve_one_path_feed(tmp.path(), "./present-feed");
         let missing = missing_path_feed_dirs(&feed_set.feeds);
         assert!(missing.is_empty(), "{feed_set:?}");
-        stub_missing_path_feeds(&missing).unwrap();
+        assert!(stub_missing_path_feeds(&missing, tmp.path())
+            .unwrap()
+            .is_empty());
 
         assert_eq!(
             std::fs::read_to_string(tmp.path().join("present-feed").join("marker")).unwrap(),
@@ -2450,7 +2591,7 @@ provision:
                 .join("present-feed")
                 .join("repodata/repomd.xml")
                 .exists(),
-            "nothing indexed an already-present directory"
+            "nothing wrote repodata into an already-present directory"
         );
     }
 
@@ -2461,7 +2602,7 @@ provision:
     #[test]
     fn non_replay_commands_still_hard_fail_on_missing_path_feed() {
         let tmp = tempfile::tempdir().unwrap();
-        let feed_set = resolve_one_path_feed(tmp.path(), "never-indexed");
+        let feed_set = resolve_one_path_feed(tmp.path(), "./never-indexed");
         let err = feed_set
             .materialize(crate::utils::feeds::FeedStage::Rootfs)
             .unwrap_err();
