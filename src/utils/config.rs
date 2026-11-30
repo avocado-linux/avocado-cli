@@ -1028,28 +1028,13 @@ impl ContainerConfig {
             return args.clone();
         };
         let args = args.clone().unwrap_or_default();
-        // Walk every argument of every entry, as the entries are split for
-        // docker, so a value in the next entry still pairs with its flag.
-        let tokens: Vec<(usize, String)> = args
-            .iter()
-            .enumerate()
-            .flat_map(|(i, entry)| {
-                crate::utils::container::SdkContainer::parse_container_arg(entry)
-                    .into_iter()
-                    .map(move |token| (i, token))
-            })
-            .collect();
-        let mut replaced = vec![false; tokens.len()];
+        let tokens = entry_tokens(&args, false, 'v');
+        let mut gone = vec![false; tokens.len()];
         let mut k = 0;
         while k < tokens.len() {
-            let token = tokens[k].1.as_str();
-            let (flag, inline) = match token.split_once('=') {
-                Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
-                _ if token.starts_with("-v") && token.len() > 2 => ("-v", Some(&token[2..])),
-                _ => (token, None),
-            };
-            let value = inline.or(tokens.get(k + 1).map(|(_, t)| t.as_str()));
-            let (hit, valued) = match flag {
+            let flag = flag_at(&tokens, k);
+            let value = flag.value;
+            let (hit, valued) = match flag.name {
                 "--privileged" => (block.privileged.is_some(), false),
                 "--network" | "--net" => (block.network_mode.is_some(), true),
                 "-v" | "--volume" => (value.is_some_and(|v| block.mounts_on(v)), true),
@@ -1059,34 +1044,15 @@ impl ContainerConfig {
                 ),
                 _ => (false, false),
             };
-            let width = if valued && inline.is_none() { 2 } else { 1 };
+            let end = (k + flag.span(valued)).min(tokens.len());
             if hit {
-                let end = (k + width).min(tokens.len());
-                replaced[k..end].fill(true);
-            }
-            k += if hit { width } else { 1 };
-        }
-        // An entry nothing was taken from stays exactly as written.
-        let mut kept = Vec::new();
-        for (i, entry) in args.iter().enumerate() {
-            let mine = || {
-                tokens
-                    .iter()
-                    .zip(&replaced)
-                    .filter(move |((at, _), _)| *at == i)
-            };
-            if mine().all(|(_, gone)| !gone) {
-                kept.push(entry.clone());
-                continue;
-            }
-            let rest: Vec<String> = mine()
-                .filter(|(_, gone)| !**gone)
-                .map(|((_, token), _)| atom(token))
-                .collect();
-            if !rest.is_empty() {
-                kept.push(rest.join(" "));
+                gone[k..end].fill(true);
+                k = end;
+            } else {
+                k += 1;
             }
         }
+        let mut kept = rebuild_entries(&args, &tokens, &gone, false);
         kept.extend(block.to_args());
         Some(kept)
     }
@@ -1148,6 +1114,133 @@ pub(crate) fn atom(value: &str) -> String {
     }
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
+}
+
+/// Split a short-flag cluster that ends in the value flag `-<letter>` into its
+/// boolean flags and that flag with the rest of the token: `-itv` into `-i`,
+/// `-t` and `-v`, `-ieK=V` into `-i` and `-eK=V`. Only the boolean short flags
+/// docker takes without a value may precede the letter; any other letter
+/// (`-p`, `-w`) takes the rest of the token as its own operand, so such a token
+/// is not a cluster. `None` when the token is not one.
+pub(crate) fn unpack_cluster(tok: &str, letter: char) -> Option<(Vec<String>, String)> {
+    const BOOL_SHORT: &str = "dPqit";
+    let rest = tok
+        .strip_prefix('-')
+        .filter(|r| !r.starts_with('-') && !r.is_empty())?;
+    let at = rest.find(letter)?;
+    let flags = &rest[..at];
+    (!flags.is_empty() && flags.chars().all(|c| BOOL_SHORT.contains(c))).then(|| {
+        (
+            flags.chars().map(|c| format!("-{c}")).collect(),
+            format!("-{}", &rest[at..]),
+        )
+    })
+}
+
+/// Every argument of every `container_args` entry as docker gets them, each
+/// tagged with its entry's index, so a flag's value in the next entry still
+/// pairs with it. `tokenized` says each entry is already one argument, which
+/// is not split again (it may hold spaces). Short-flag clusters ending in
+/// `cluster` are unpacked, so `-itv /dev:/dev` reads as `-i -t -v /dev:/dev`.
+pub(crate) fn entry_tokens(
+    args: &[String],
+    tokenized: bool,
+    cluster: char,
+) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (i, entry) in args.iter().enumerate() {
+        let split = if tokenized {
+            vec![entry.clone()]
+        } else {
+            crate::utils::container::SdkContainer::parse_container_arg(entry)
+        };
+        for token in split {
+            match unpack_cluster(&token, cluster) {
+                Some((flags, last)) => out.extend(flags.into_iter().chain([last]).map(|t| (i, t))),
+                None => out.push((i, token)),
+            }
+        }
+    }
+    out
+}
+
+/// A flag read from the token at some index, and its operand.
+pub(crate) struct Flag<'a> {
+    pub name: &'a str,
+    /// The attached operand (`--name=V`, `-vV`, `-v=V`), else the next token.
+    pub value: Option<&'a str>,
+    inline: bool,
+}
+
+impl Flag<'_> {
+    /// Tokens the flag takes up, given whether it takes an operand.
+    pub fn span(&self, valued: bool) -> usize {
+        if valued && !self.inline {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Read the flag at `tokens[k]`: `--name=V`, the value flags `-v` and `-e`
+/// with an attached operand, or a bare token whose operand is the next one.
+pub(crate) fn flag_at(tokens: &[(usize, String)], k: usize) -> Flag<'_> {
+    let token = tokens[k].1.as_str();
+    if token.starts_with("--") {
+        if let Some((name, value)) = token.split_once('=') {
+            return Flag {
+                name,
+                value: Some(value),
+                inline: true,
+            };
+        }
+    } else {
+        for name in ["-v", "-e"] {
+            if let Some(value) = token.strip_prefix(name).filter(|v| !v.is_empty()) {
+                return Flag {
+                    name,
+                    value: Some(value.strip_prefix('=').unwrap_or(value)),
+                    inline: true,
+                };
+            }
+        }
+    }
+    Flag {
+        name: token,
+        value: tokens.get(k + 1).map(|(_, t)| t.as_str()),
+        inline: false,
+    }
+}
+
+/// The entries left once the tokens marked `gone` are removed. An entry
+/// nothing was taken from stays exactly as written; one that lost some is
+/// rebuilt from the rest, each quoted by [`atom`] (or, when `tokenized`, one
+/// entry per remaining token), and dropped when nothing is left.
+pub(crate) fn rebuild_entries(
+    args: &[String],
+    tokens: &[(usize, String)],
+    gone: &[bool],
+    tokenized: bool,
+) -> Vec<String> {
+    let mut kept = Vec::new();
+    for (i, entry) in args.iter().enumerate() {
+        let mine = || tokens.iter().zip(gone).filter(move |((at, _), _)| *at == i);
+        if mine().all(|(_, g)| !*g) {
+            kept.push(entry.clone());
+            continue;
+        }
+        let rest = mine().filter(|(_, g)| !**g).map(|((_, t), _)| t);
+        if tokenized {
+            kept.extend(rest.cloned());
+        } else {
+            let rest: Vec<String> = rest.map(|t| atom(t)).collect();
+            if !rest.is_empty() {
+                kept.push(rest.join(" "));
+            }
+        }
+    }
+    kept
 }
 
 impl SdkConfig {
@@ -8233,6 +8326,20 @@ mod tests {
         };
         let args = entries.iter().map(|s| s.to_string()).collect();
         super::ContainerConfig::with_args(&Some(args), &Some(block)).unwrap()
+    }
+
+    /// A `/dev` bind written inside a short-flag cluster is still a bind, so
+    /// `live_devices` owns it too.
+    #[test]
+    fn with_args_strips_a_dev_mount_inside_a_short_flag_cluster() {
+        for (input, want) in [
+            (&["-itv /dev:/dev"][..], &["-i -t"][..]),
+            (&["-diiv", "/dev:/dev"], &["-d -i -i"]),
+            (&["-itv/dev:/dev"], &["-i -t"]),
+            (&["-itv /dev:/x"], &["-itv /dev:/x"]),
+        ] {
+            assert_eq!(dev_filter(input), want, "{input:?}");
+        }
     }
 
     /// Pins what the `container_args` merge does to a `/dev` mount in each

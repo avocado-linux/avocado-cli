@@ -703,18 +703,7 @@ fn suppress_live_device_view(
     // Entries may hold several arguments, or one flag's value may sit in the
     // next entry, so walk the tokens as docker gets them. Splitting an
     // already-split token would read a value containing spaces as flags.
-    let tokens: Vec<(usize, String)> = args
-        .iter()
-        .enumerate()
-        .flat_map(|(i, entry)| {
-            let split = if tokenized {
-                vec![entry.clone()]
-            } else {
-                SdkContainer::parse_container_arg(entry)
-            };
-            split.into_iter().map(move |token| (i, token))
-        })
-        .collect();
+    let tokens = crate::utils::config::entry_tokens(&args, tokenized, 'v');
     // Any mount onto the container's /dev covers the hub's narrower view,
     // whatever it mounts there.
     let volume_onto_dev = |v: &str| {
@@ -726,35 +715,14 @@ fn suppress_live_device_view(
     let mut gone = vec![false; tokens.len()];
     let mut k = 0;
     while k < tokens.len() {
-        let token = tokens[k].1.as_str();
-        // `Some(true)` for a `--mount` spec, `Some(false)` for a volume.
-        let (mount, inline) = match token {
-            "-v" | "--volume" => (Some(false), None),
-            "--mount" => (Some(true), None),
-            _ => {
-                if let Some(v) = token.strip_prefix("--volume=") {
-                    (Some(false), Some(v))
-                } else if let Some(v) = token.strip_prefix("--mount=") {
-                    (Some(true), Some(v))
-                } else {
-                    match token.strip_prefix("-v") {
-                        Some(v) if !v.is_empty() => {
-                            (Some(false), Some(v.strip_prefix('=').unwrap_or(v)))
-                        }
-                        _ => (None, None),
-                    }
-                }
-            }
-        };
-        let width = if inline.is_some() { 1 } else { 2 };
-        let value = inline.or(tokens.get(k + 1).map(|(_, t)| t.as_str()));
-        let hit = match mount {
-            Some(true) => value.is_some_and(mount_onto_dev),
-            Some(false) => value.is_some_and(volume_onto_dev),
-            None => false,
+        let flag = crate::utils::config::flag_at(&tokens, k);
+        let hit = match flag.name {
+            "-v" | "--volume" => flag.value.is_some_and(volume_onto_dev),
+            "--mount" => flag.value.is_some_and(mount_onto_dev),
+            _ => false,
         };
         if hit {
-            let end = (k + width).min(tokens.len());
+            let end = (k + flag.span(true)).min(tokens.len());
             gone[k..end].fill(true);
             k = end;
         } else {
@@ -764,26 +732,7 @@ fn suppress_live_device_view(
     if !gone.contains(&true) {
         return (args, None);
     }
-    let mut kept = Vec::new();
-    for (i, entry) in args.into_iter().enumerate() {
-        let mine: Vec<_> = tokens
-            .iter()
-            .zip(&gone)
-            .filter(|((at, _), _)| *at == i)
-            .collect();
-        if mine.iter().all(|(_, g)| !**g) {
-            kept.push(entry);
-            continue;
-        }
-        let rest: Vec<String> = mine
-            .iter()
-            .filter(|(_, g)| !**g)
-            .map(|((_, t), _)| crate::utils::config::atom(t))
-            .collect();
-        if !rest.is_empty() {
-            kept.push(rest.join(" "));
-        }
-    }
+    let kept = crate::utils::config::rebuild_entries(&args, &tokens, &gone, tokenized);
     let warning = match profile {
         Some(name) => format!(
             "live-device-view suppressed for profile '{name}': running under hub USB scoping"
@@ -1663,34 +1612,38 @@ fn take_git_config_args_with(
 /// form [`docker_env_flag`] reads, including a bare `-e K` that would pass the
 /// host's value. Raw args may hold a flag and its operand in one string, so
 /// they are split as `build_container_command` splits them. With no match the
-/// args come back unchanged; otherwise as split tokens, a token with a space
-/// re-quoted so the later split keeps it whole.
+/// args come back unchanged; otherwise as split tokens, each quoted by `atom`
+/// so the later split keeps it whole.
 pub(crate) fn strip_env_args(args: &[String], keys: &[&str]) -> Vec<String> {
-    let tokens = split_env_tokens(args);
-    let mut kept = Vec::with_capacity(tokens.len());
-    let mut i = 0;
-    while i < tokens.len() {
-        if let Some((used, operand)) = docker_env_flag(&tokens, i) {
-            let key = operand.split_once('=').map_or(operand, |(k, _)| k);
-            if keys.contains(&key) {
-                i += used;
-                continue;
-            }
+    use crate::utils::config::{entry_tokens, flag_at};
+    let tokens = entry_tokens(args, false, 'e');
+    let mut gone = vec![false; tokens.len()];
+    let mut k = 0;
+    while k < tokens.len() {
+        let flag = flag_at(&tokens, k);
+        let hit = matches!(flag.name, "-e" | "--env")
+            && flag.value.is_some_and(|operand| {
+                keys.contains(&operand.split_once('=').map_or(operand, |(key, _)| key))
+            });
+        if hit {
+            let end = (k + flag.span(true)).min(tokens.len());
+            gone[k..end].fill(true);
+            k = end;
+        } else {
+            k += 1;
         }
-        kept.push(tokens[i].clone());
-        i += 1;
     }
-    if kept.len() == tokens.len() {
+    if !gone.contains(&true) {
         return args.to_vec();
     }
-    kept.into_iter()
-        .map(|t| {
-            if t.contains(' ') {
-                format!("\"{t}\"")
-            } else {
-                t
-            }
-        })
+    // One argument per remaining token, whatever entry it came from: callers
+    // that never re-split the args need that shape, which `rebuild_entries`
+    // does not give for the entries it leaves as written.
+    tokens
+        .iter()
+        .zip(&gone)
+        .filter(|(_, g)| !**g)
+        .map(|((_, t), _)| crate::utils::config::atom(t))
         .collect()
 }
 
@@ -1722,18 +1675,7 @@ fn split_env_tokens(args: &[String]) -> Vec<String> {
 /// (`-d`, `-i`) and the env flag with the rest of the token (`-eK=V` or a bare
 /// `-e`). `None` when the token is not such a cluster.
 fn unpack_env_cluster(tok: &str) -> Option<(Vec<String>, String)> {
-    const BOOL_SHORT: &str = "dPqit";
-    let rest = tok
-        .strip_prefix('-')
-        .filter(|r| !r.starts_with('-') && !r.is_empty())?;
-    let at = rest.find('e')?;
-    let flags = &rest[..at];
-    (!flags.is_empty() && flags.chars().all(|c| BOOL_SHORT.contains(c))).then(|| {
-        (
-            flags.chars().map(|c| format!("-{c}")).collect(),
-            format!("-{}", &rest[at..]),
-        )
-    })
+    crate::utils::config::unpack_cluster(tok, 'e')
 }
 
 /// What raw container args set in the container's environment: each env flag
@@ -5089,6 +5031,29 @@ mod tests {
             .collect()
     }
 
+    /// A kept value holding a double quote or backslash must survive the
+    /// re-split; a plain `"` wrap only protected values with a space.
+    #[test]
+    fn strip_env_args_requotes_a_kept_value_with_a_quote() {
+        let args = strs(&["-e K=1 -e \"J=a\\\"b\""]);
+        assert_eq!(resplit(&strip_env_args(&args, &["K"])), ["-e", "J=a\"b"]);
+    }
+
+    /// A `/dev` bind written inside a short-flag cluster is still a bind.
+    #[test]
+    fn a_hub_scoped_run_drops_a_dev_bind_inside_a_short_flag_cluster() {
+        for (input, want) in [
+            (&["-itv /dev:/dev"][..], &["-i -t"][..]),
+            (&["-diiv", "/dev:/dev"], &["-d -i -i"]),
+            (&["-itv/dev:/dev"], &["-i -t"]),
+            (&["-itv=/dev:/dev"], &["-i -t"]),
+            (&["-itv /dev:/x"], &["-itv /dev:/x"]),
+        ] {
+            assert_eq!(hub_scoped(input, false), want, "{input:?}");
+        }
+        assert_eq!(hub_scoped(&["-itv", "/dev:/dev"], true).join(" "), "-i -t");
+    }
+
     /// Pins what `strip_env_args` does to each env spelling, compared as the
     /// argv docker receives, so the shared argv matcher keeps it.
     #[test]
@@ -5097,9 +5062,9 @@ mod tests {
             (&["-e K=1"], &[]),
             (&["-e K"], &[]),
             (&["-e", "K"], &[]),
-            (&["-ie K=1"], &["-i"]),
-            (&["-ieK=1"], &["-i"]),
-            (&["-dite K=1"], &["-d", "-i", "-t"]),
+            (&["-ite K=1"], &["-i -t"]),
+            (&["-dieK=1"], &["-d -i"]),
+            (&["-dite K=1"], &["-d -i -t"]),
             (&["-e K=1 --privileged"], &["--privileged"]),
             (&["-e", "K=1", "-e", "J=2"], &["-e", "J=2"]),
             (&["-e K=1 -e \"J=a b\""], &["-e", "J=a b"]),
@@ -5108,7 +5073,7 @@ mod tests {
         ];
         for (input, want) in cases {
             let got = strip_env_args(&strs(input), &["K"]);
-            assert_eq!(resplit(&got), *want, "{input:?}");
+            assert_eq!(resplit(&got).join(" "), want.join(" "), "{input:?}");
         }
         // Nothing to strip: the entries come back exactly as written.
         for input in [
