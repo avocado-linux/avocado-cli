@@ -605,6 +605,7 @@ impl RuntimeProvisionCommand {
             print_info("Executing provision script.", OutputLevel::Normal);
         }
 
+        refuse_live_devices_under_hub_scoping(config, self.config.provision_profile.as_deref())?;
         let mut run_config = RunConfig {
             container_image: container_image.to_string(),
             target: target_arch.clone(),
@@ -1451,6 +1452,44 @@ pub(crate) fn provision_container_args(
     args
 }
 
+/// A profile that sets `live_devices` cannot run under hub USB scoping: the
+/// hub's view hides the block device a board re-enumerates as, so the flash
+/// would start and fail partway, possibly leaving the board half-flashed.
+/// Refused before the container starts.
+pub(crate) fn refuse_live_devices_under_hub_scoping(
+    config: &crate::utils::config::Config,
+    profile: Option<&str>,
+) -> Result<()> {
+    refuse_live_devices_under_hub_scoping_for(
+        config,
+        profile,
+        std::env::var("AVOCADO_USB_VIEW").ok().as_deref(),
+    )
+}
+
+fn refuse_live_devices_under_hub_scoping_for(
+    config: &crate::utils::config::Config,
+    profile: Option<&str>,
+    usb_view: Option<&str>,
+) -> Result<()> {
+    let (Some(view), Some(name)) = (usb_view, profile) else {
+        return Ok(());
+    };
+    let live = config
+        .get_provision_profile(name)
+        .and_then(|p| p.container.as_ref())
+        .is_some_and(|c| c.live_devices == Some(true));
+    if live {
+        anyhow::bail!(
+            "provision profile '{name}' sets container.live_devices, which needs the host's \
+             whole /dev, but AVOCADO_USB_VIEW={view} scopes this run to the job's USB view. The \
+             flash would fail after the board re-enumerates, so it is not started. Run the \
+             profile without hub scoping"
+        );
+    }
+    Ok(())
+}
+
 /// Whether the container's provision state file is copied over the host's.
 /// A dry run writes nothing, so the host state stays as it was.
 fn state_copy_applies(dry_run: bool) -> bool {
@@ -1631,6 +1670,33 @@ provision_profiles:
         let reloaded = Config::load_composed(hub.join("avocado.yaml"), Some("t")).unwrap();
         let profile = reloaded.config.get_provision_profile("usb-flash").unwrap();
         assert_eq!(profile.container.as_ref().unwrap().live_devices, Some(true));
+    }
+
+    #[test]
+    fn a_hub_scoped_run_refuses_a_profile_that_needs_live_devices() {
+        let config = Config::load_from_str(LIVE_DEVICES_CONFIG).unwrap();
+        let err = refuse_live_devices_under_hub_scoping_for(
+            &config,
+            Some("usb-flash"),
+            Some("/run/hub-view"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("usb-flash"), "{err}");
+        assert!(err.contains("live_devices"), "{err}");
+        assert!(err.contains("AVOCADO_USB_VIEW"), "{err}");
+    }
+
+    #[test]
+    fn live_devices_outside_hub_scoping_and_other_profiles_are_not_refused() {
+        let config = Config::load_from_str(LIVE_DEVICES_CONFIG).unwrap();
+        for (profile, view) in [
+            (Some("usb-flash"), None),
+            (Some("plain"), Some("/run/hub-view")),
+            (None, Some("/run/hub-view")),
+        ] {
+            refuse_live_devices_under_hub_scoping_for(&config, profile, view).unwrap();
+        }
     }
 
     #[test]

@@ -716,34 +716,13 @@ fn suppress_live_device_view(
         })
         .collect();
     // Any mount onto the container's /dev covers the hub's narrower view,
-    // whatever it mounts there. Docker cleans the target path, so compare it
-    // cleaned: `/dev/`, `//dev`, `/./dev` and `/x/../dev` are all `/dev`.
-    let onto_dev = |target: &str| {
-        let mut parts = Vec::new();
-        for c in target.split('/') {
-            match c {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                c => parts.push(c),
-            }
-        }
-        parts == ["dev"]
+    // whatever it mounts there.
+    let volume_onto_dev = |v: &str| {
+        v.split(':')
+            .nth(1)
+            .is_some_and(crate::utils::config::path_is_dev)
     };
-    let volume_onto_dev = |v: &str| v.split(':').nth(1).is_some_and(onto_dev);
-    // Docker reads `--mount` as CSV with case-insensitive keys.
-    let mount_onto_dev = |v: &str| {
-        v.split(',').any(|field| {
-            let field = field.trim_matches('"');
-            field.split_once('=').is_some_and(|(key, t)| {
-                matches!(
-                    key.to_ascii_lowercase().as_str(),
-                    "target" | "dst" | "destination"
-                ) && onto_dev(t)
-            })
-        })
-    };
+    let mount_onto_dev = crate::utils::config::mount_spec_onto_dev;
     let mut gone = vec![false; tokens.len()];
     let mut k = 0;
     while k < tokens.len() {

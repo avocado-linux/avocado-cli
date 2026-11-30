@@ -94,6 +94,7 @@ fn the_container_block_is_accepted_where_container_args_is() {
         "provision_profiles:\n  usb:\n    container:\n      live_devices: true\n"
     ));
     assert!(!accepts("sdk:\n  container:\n    priviledged: true\n"));
+    assert!(!accepts("sdk:\n  container:\n    live_devices: true\n"));
 }
 
 /// Rootfs install and the image step read every field of the selected named

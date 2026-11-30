@@ -422,6 +422,10 @@ fn replay_container_args(
         &meta.target,
     )
     .is_empty();
+    crate::commands::runtime::provision::refuse_live_devices_under_hub_scoping(
+        &composed.config,
+        profile,
+    )?;
     let mut args = crate::commands::runtime::provision::provision_container_args(
         &composed.config,
         profile,
@@ -2881,7 +2885,10 @@ provision_profiles:
         );
         let replay = replay_container_args(&composed, &meta, Some("usb-flash"), None).unwrap();
         assert_eq!(live, replay);
-        assert_eq!(live.unwrap(), ["--network=host", "-v", "/dev:/dev"]);
+        assert_eq!(
+            live.unwrap(),
+            ["--network=host", "--privileged", "-v", "/dev:/dev"]
+        );
     }
 
     #[test]

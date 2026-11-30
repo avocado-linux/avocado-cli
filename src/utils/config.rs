@@ -989,6 +989,9 @@ impl ContainerConfig {
             Some(true) => args.push("--privileged".to_string()),
             // Spelled out, so it overrides an earlier `--privileged` in a merge.
             Some(false) => args.push("--privileged=false".to_string()),
+            // A `/dev` bind shows the device nodes, but docker's device cgroup
+            // still denies opening block and USB devices without this.
+            None if self.live_devices == Some(true) => args.push("--privileged".to_string()),
             None => {}
         }
         if self.live_devices == Some(true) {
@@ -1050,6 +1053,10 @@ impl ContainerConfig {
                 "--privileged" => (block.privileged.is_some(), false),
                 "--network" | "--net" => (block.network_mode.is_some(), true),
                 "-v" | "--volume" => (value.is_some_and(|v| block.mounts_on(v)), true),
+                "--mount" => (
+                    value.is_some_and(|v| block.live_devices.is_some() && mount_spec_onto_dev(v)),
+                    true,
+                ),
                 _ => (false, false),
             };
             let width = if valued && inline.is_none() { 2 } else { 1 };
@@ -1091,7 +1098,7 @@ impl ContainerConfig {
         target(volume).is_some_and(|t| {
             // Either setting of `live_devices` owns the `/dev` mount, so
             // `false` can strip a hand-written one without adding its own.
-            (self.live_devices.is_some() && t == "/dev")
+            (self.live_devices.is_some() && path_is_dev(&t))
                 || self
                     .volumes
                     .iter()
@@ -1099,6 +1106,37 @@ impl ContainerConfig {
                     .any(|v| target(v).as_ref() == Some(&t))
         })
     }
+}
+
+/// Whether a mount target is the container's `/dev`. Docker cleans the target
+/// path, so compare it cleaned: `/dev/`, `//dev`, `/./dev` and `/x/../dev` are
+/// all `/dev`.
+pub(crate) fn path_is_dev(target: &str) -> bool {
+    let mut parts = Vec::new();
+    for c in target.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    parts == ["dev"]
+}
+
+/// Whether a `--mount` spec mounts onto the container's `/dev`. Docker reads
+/// the spec as CSV with case-insensitive keys.
+pub(crate) fn mount_spec_onto_dev(spec: &str) -> bool {
+    spec.split(',').any(|field| {
+        let field = field.trim_matches('"');
+        field.split_once('=').is_some_and(|(key, t)| {
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "target" | "dst" | "destination"
+            ) && path_is_dev(t)
+        })
+    })
 }
 
 /// One argument as a `container_args` entry. The entries are split on spaces
@@ -1113,6 +1151,24 @@ pub(crate) fn atom(value: &str) -> String {
 }
 
 impl SdkConfig {
+    /// `live_devices` binds the host's `/dev` into the container, which only
+    /// a provision profile may ask for: under `sdk.container` it would reach
+    /// every `install`, `build` and `sdk run` container.
+    pub(crate) fn reject_live_devices(&self) -> Result<()> {
+        if self
+            .container
+            .as_ref()
+            .is_some_and(|c| c.live_devices.is_some())
+        {
+            anyhow::bail!(
+                "sdk.container.live_devices is not allowed: it binds the host's /dev into the \
+                 container and applies only to provisioning. Set it under \
+                 provision_profiles.<name>.container instead"
+            );
+        }
+        Ok(())
+    }
+
     /// `container_args` followed by the `container` block.
     pub fn all_container_args(&self) -> Option<Vec<String>> {
         ContainerConfig::with_args(&self.container_args, &self.container)
@@ -2791,6 +2847,7 @@ impl Config {
         // up plaintext from config asking for encryption.
         config.validate_runtime_refs()?;
         config.validate_rubicon()?;
+        config.validate_sdk_container()?;
 
         // Promote config-file repo TLS settings (distro.repo.ca / tls_verify) to the process
         // env so the container env-builders pick them up the same as the env-var form.
@@ -4735,6 +4792,10 @@ impl Config {
     /// Check Rubicon run profiles and the provision profiles' references to
     /// them. Runs on the composed config, where extensions' run profiles are
     /// merged in; step names and shapes are already checked by serde.
+    pub fn validate_sdk_container(&self) -> Result<()> {
+        self.sdk.iter().try_for_each(SdkConfig::reject_live_devices)
+    }
+
     pub fn validate_rubicon(&self) -> Result<()> {
         let mut used = BTreeMap::new();
         for (bus, b) in self.rubicon.iter().flat_map(|r| &r.analyzer) {
@@ -7613,6 +7674,7 @@ impl Config {
             }
         }
 
+        merged_config.reject_live_devices()?;
         Ok(merged_config)
     }
 
@@ -9506,7 +9568,98 @@ provision_profiles:
       live_devices: true
 "#,
         );
-        assert_eq!(merged.unwrap(), ["-v", "/dev:/dev"]);
+        // The /dev bind alone leaves block and USB devices unopenable: docker's
+        // device cgroup denies them without `--privileged`.
+        assert_eq!(merged.unwrap(), ["--privileged", "-v", "/dev:/dev"]);
+    }
+
+    #[test]
+    fn live_devices_true_keeps_an_explicit_privileged_setting() {
+        let merged = merged_profile_args(
+            r#"
+provision_profiles:
+  flash:
+    container:
+      privileged: false
+      live_devices: true
+"#,
+        );
+        assert_eq!(merged.unwrap(), ["--privileged=false", "-v", "/dev:/dev"]);
+    }
+
+    /// Every spelling docker reads as a mount onto `/dev` is one mount, so
+    /// `live_devices` owns it: `true` leaves a single mount, `false` none.
+    const DEV_MOUNT_SPELLINGS: [&str; 4] = [
+        "-v /dev:/dev/",
+        "-v //dev:/./dev",
+        "--mount type=bind,source=/dev,target=/dev",
+        "--mount=type=bind,source=/dev,destination=/dev/",
+    ];
+
+    #[test]
+    fn live_devices_true_replaces_every_spelling_of_a_dev_mount() {
+        for spelling in DEV_MOUNT_SPELLINGS {
+            let yaml = format!(
+                "sdk:\n  container_args: [\"{spelling}\"]\nprovision_profiles:\n  flash:\n    container:\n      live_devices: true\n"
+            );
+            assert_eq!(
+                merged_profile_args(&yaml).unwrap(),
+                ["--privileged", "-v", "/dev:/dev"],
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_devices_false_strips_every_spelling_of_a_dev_mount() {
+        for spelling in DEV_MOUNT_SPELLINGS {
+            let yaml = format!(
+                "sdk:\n  container_args: [\"--init\", \"{spelling}\"]\nprovision_profiles:\n  flash:\n    container:\n      live_devices: false\n"
+            );
+            assert_eq!(
+                merged_profile_args(&yaml).unwrap(),
+                ["--init"],
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_devices_is_rejected_under_sdk_container() {
+        let config = Config::load_from_str("sdk:\n  container:\n    live_devices: true\n").unwrap();
+        let err = config.validate_sdk_container().unwrap_err().to_string();
+        assert!(err.contains("sdk.container.live_devices"), "{err}");
+        assert!(err.contains("provision_profiles"), "{err}");
+    }
+
+    #[test]
+    fn live_devices_false_is_rejected_under_sdk_container_too() {
+        let config =
+            Config::load_from_str("sdk:\n  container:\n    live_devices: false\n").unwrap();
+        assert!(config.validate_sdk_container().is_err());
+    }
+
+    #[test]
+    fn an_sdk_container_without_live_devices_is_accepted() {
+        let config = Config::load_from_str("sdk:\n  container:\n    privileged: true\n").unwrap();
+        config.validate_sdk_container().unwrap();
+    }
+
+    #[test]
+    fn a_target_override_cannot_set_live_devices_on_the_sdk_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("avocado.yaml");
+        std::fs::write(
+            &path,
+            "sdk:\n  image: i\n  qemux86-64:\n    container:\n      live_devices: true\n",
+        )
+        .unwrap();
+        let config = Config::load(path.to_str().unwrap()).unwrap();
+        let err = config
+            .get_merged_sdk_config("qemux86-64", path.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("provision_profiles"), "{err}");
     }
 
     #[test]
@@ -9523,7 +9676,7 @@ provision_profiles:
 "#,
         )
         .unwrap();
-        assert_eq!(merged, ["-v", "/dev:/dev"]);
+        assert_eq!(merged, ["--privileged", "-v", "/dev:/dev"]);
     }
 
     #[test]

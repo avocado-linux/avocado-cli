@@ -35,16 +35,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **`live_devices` in a provision profile's `container` block.** Set to
-  `true`, it bind-mounts the host's `/dev` into the provisioning container,
-  so the container sees devices that appear or re-enumerate after it starts,
-  such as a board leaving USB recovery mode and coming back as a
-  mass-storage device. It applies the same way to `avocado provision` and to
+  `true`, it bind-mounts the host's `/dev` into the provisioning container
+  and adds `--privileged` unless the profile sets `privileged`, because
+  Docker denies opening block and USB devices otherwise. The container
+  sees devices that appear or re-enumerate after it starts, such as a board
+  leaving USB recovery mode and coming back as a mass-storage device. It applies the same way to `avocado provision` and to
   `avocado provision --bundle` replay. It is off by default. Set to `false`,
-  it strips a hand-written `/dev:/dev` bind from the profile's or the SDK's
-  `container_args`. Under hub USB scoping (`AVOCADO_USB_VIEW` set) any mount
-  onto the container's `/dev`, from `live_devices` or written by hand, is
-  dropped with a warning. A `--privileged` container still sees the host's
-  devices as they were when it started.
+  it strips a hand-written `/dev` bind (`-v` or `--mount`, any spelling of
+  the path) from the profile's or the SDK's `container_args`. `sdk.container`
+  rejects the key. Under hub USB scoping (`AVOCADO_USB_VIEW` set) a profile
+  that sets `live_devices: true` is refused before the container starts, and
+  a hand-written mount onto the container's `/dev` is dropped with a warning.
+  A `--privileged` container alone still sees the host's devices as they were
+  when it started.
 
 ## [1.2.0] - 2026-11-19
 
