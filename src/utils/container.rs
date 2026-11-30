@@ -5083,6 +5083,103 @@ mod tests {
         assert_eq!(resplit, ["-e", "J=a b"]);
     }
 
+    fn resplit(args: &[String]) -> Vec<String> {
+        args.iter()
+            .flat_map(|a| SdkContainer::parse_container_arg(a))
+            .collect()
+    }
+
+    /// Pins what `strip_env_args` does to each env spelling, compared as the
+    /// argv docker receives, so the shared argv matcher keeps it.
+    #[test]
+    fn strip_env_args_table() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["-e K=1"], &[]),
+            (&["-e K"], &[]),
+            (&["-e", "K"], &[]),
+            (&["-ie K=1"], &["-i"]),
+            (&["-ieK=1"], &["-i"]),
+            (&["-dite K=1"], &["-d", "-i", "-t"]),
+            (&["-e K=1 --privileged"], &["--privileged"]),
+            (&["-e", "K=1", "-e", "J=2"], &["-e", "J=2"]),
+            (&["-e K=1 -e \"J=a b\""], &["-e", "J=a b"]),
+            (&["--env-file f -e K=1"], &["--env-file", "f"]),
+            (&["--env K=1", "--env=J=2"], &["--env=J=2"]),
+        ];
+        for (input, want) in cases {
+            let got = strip_env_args(&strs(input), &["K"]);
+            assert_eq!(resplit(&got), *want, "{input:?}");
+        }
+        // Nothing to strip: the entries come back exactly as written.
+        for input in [
+            &["-e J=1"][..],
+            &["-v K=1"],
+            &["-vK=1"],
+            &["--privileged -e"],
+            &["-ve K=1"],
+            &[""],
+            &[],
+        ] {
+            let args = strs(input);
+            assert_eq!(strip_env_args(&args, &["K"]), args, "{input:?}");
+        }
+    }
+
+    fn hub_scoped(args: &[&str], tokenized: bool) -> Vec<String> {
+        suppress_live_device_view(strs(args), true, tokenized, None).0
+    }
+
+    /// Pins what a hub-scoped run does to a `/dev` mount in each spelling.
+    #[test]
+    fn suppress_live_device_view_table() {
+        let raw: &[(&[&str], &[&str])] = &[
+            (&["-v /dev:/dev"], &[]),
+            (&["-v", "/dev:/dev"], &[]),
+            (&["-v=/dev:/dev"], &[]),
+            (&["-v/dev:/dev"], &[]),
+            (&["--volume /dev:/dev"], &[]),
+            (&["--volume=/dev:/dev"], &[]),
+            (&["-v /host:/dev/"], &[]),
+            (&["-v /dev:/x"], &["-v /dev:/x"]),
+            (&["-v /dev"], &["-v /dev"]),
+            (&["--mount type=bind,source=/dev,target=/dev"], &[]),
+            (&["--mount=type=bind,source=/dev,destination=/dev/"], &[]),
+            (&["--mount \"type=bind,TARGET=/dev\""], &[]),
+            (
+                &["--mount type=bind,source=/dev,target=/x"],
+                &["--mount type=bind,source=/dev,target=/x"],
+            ),
+            (&["-v /dev:/dev -e \"X=a b\""], &["-e \"X=a b\""]),
+            (
+                &["--privileged -v /dev:/dev --cap-add SYS_ADMIN"],
+                &["--privileged --cap-add SYS_ADMIN"],
+            ),
+            (&["-v /dev:/dev", "-v /home:/home"], &["-v /home:/home"]),
+            (&["-e A=1", "-v", "/dev:/dev"], &["-e A=1"]),
+            (&["-v"], &["-v"]),
+            (&[""], &[""]),
+            (&[], &[]),
+        ];
+        for (input, want) in raw {
+            assert_eq!(hub_scoped(input, false), *want, "{input:?}");
+        }
+        let tokenized: &[(&[&str], &[&str])] = &[
+            (&["-v", "/dev:/dev"], &[]),
+            (&["-v=/dev:/dev"], &[]),
+            (&["--volume=/dev:/dev", "--privileged"], &["--privileged"]),
+            (
+                &["--mount", "type=bind,target=/dev", "-e", "A=1"],
+                &["-e", "A=1"],
+            ),
+            (&["-v", "/a b:/dev"], &[]),
+            (&["-e", "X=a b"], &["-e", "X=a b"]),
+            (&["-v", "/dev:/x"], &["-v", "/dev:/x"]),
+        ];
+        for (input, want) in tokenized {
+            assert_eq!(hub_scoped(input, true), *want, "{input:?}");
+        }
+    }
+
     /// Every container start site must check the avocado-vm workspace mount
     /// first. If Avocado.app starts QEMU, or the share is unmounted, the
     /// mount made at `avocado vm start` is missing, and a step that skips the

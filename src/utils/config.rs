@@ -8224,6 +8224,53 @@ pub fn find_active_compile_sections(
 
 #[cfg(test)]
 mod tests {
+    /// `ContainerConfig::with_args` for a block that owns `/dev` (`live_devices`
+    /// set to false adds nothing and strips every mount onto `/dev`).
+    fn dev_filter(entries: &[&str]) -> Vec<String> {
+        let block = super::ContainerConfig {
+            live_devices: Some(false),
+            ..Default::default()
+        };
+        let args = entries.iter().map(|s| s.to_string()).collect();
+        super::ContainerConfig::with_args(&Some(args), &Some(block)).unwrap()
+    }
+
+    /// Pins what the `container_args` merge does to a `/dev` mount in each
+    /// spelling, so the shared argv matcher keeps it.
+    #[test]
+    fn with_args_dev_mount_table() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["-v /dev:/dev"], &[]),
+            (&["-v", "/dev:/dev"], &[]),
+            (&["-v=/dev:/dev"], &[]),
+            (&["-v/dev:/dev"], &[]),
+            (&["--volume /dev:/dev"], &[]),
+            (&["--volume=/dev:/dev"], &[]),
+            (&["-v /host:/dev/"], &[]),
+            (&["-v /dev:/x"], &["-v /dev:/x"]),
+            (&["-v /dev"], &["-v /dev"]),
+            (&["--mount type=bind,source=/dev,target=/dev"], &[]),
+            (&["--mount=type=bind,source=/dev,destination=/dev/"], &[]),
+            (&["--mount \"type=bind,TARGET=/dev\""], &[]),
+            (
+                &["--mount type=bind,source=/dev,target=/x"],
+                &["--mount type=bind,source=/dev,target=/x"],
+            ),
+            (&["-v /dev:/dev -e \"X=a b\""], &["-e \"X=a b\""]),
+            (
+                &["--privileged -v /dev:/dev --cap-add SYS_ADMIN"],
+                &["--privileged --cap-add SYS_ADMIN"],
+            ),
+            (&["-v /dev:/dev", "-v /home:/home"], &["-v /home:/home"]),
+            (&["-e A=1", "-v", "/dev:/dev"], &["-e A=1"]),
+            (&["-v"], &["-v"]),
+            (&[""], &[""]),
+            (&[], &[]),
+        ];
+        for (input, want) in cases {
+            assert_eq!(dev_filter(input), *want, "{input:?}");
+        }
+    }
 
     /// `avocado.yaml` is `--config`'s own default and carries no directory
     /// component, so `Path::parent()` answers `Some("")` rather than `None`
