@@ -3548,6 +3548,13 @@ fn ext_var_files_script(ext_var_files: &[(String, String)]) -> String {
         .iter()
         .map(|(ext_name, pattern)| {
             let (clean_pattern, dest) = ext_var_files_paths(pattern);
+            let not_found = if clean_pattern.contains(['*', '?', '[']) {
+                format!(
+                    "extension '{ext_name}' var_files pattern is not a directory or file in the sysroot (globs other than a trailing /** or /* are not supported): {pattern}"
+                )
+            } else {
+                format!("extension '{ext_name}' var_files source not found: {clean_pattern}")
+            };
             format!(
                 r#"
 if [ -d "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}" ]; then
@@ -3559,7 +3566,7 @@ elif [ -f "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}" ]; then
     mkdir -p "$(dirname "$VAR_DIR/{dest}")"
     cp -f "$AVOCADO_EXT_SYSROOTS/{ext_name}/{clean_pattern}" "$VAR_DIR/{dest}"
 else
-    echo "WARNING: extension '{ext_name}' var_files source not found: {clean_pattern}"
+    echo "WARNING: {not_found}"
 fi"#
             )
         })
@@ -3750,9 +3757,7 @@ if ! {{ {copied}; }}; then
     :
 elif {tree}; then
     {top}
-    (cd "{source}" && find . -mindepth 1 -print0) | while IFS= read -r -d '' path; do
-        printf '%s\0' "{prefix}${{path#./}}"
-    done
+    (cd "{source}" && find . -mindepth 1 -exec sh -c 'for p; do printf "%s\0" "$0${{p#./}}"; done' "{prefix}" {{}} +)
 else
     {top}
 fi >> "$var_files_list.tmp""#
@@ -4368,6 +4373,26 @@ extensions:
         run_var_files_build(root, &ext, &runtime);
         assert!(!root.join("var/etc/c.txt").exists());
         assert!(root.join("var/etc/d.txt").exists());
+    }
+
+    /// A pattern with a glob the copy does not support says so, and does not
+    /// claim a missing source.
+    #[cfg(unix)]
+    #[test]
+    fn var_files_unsupported_glob_says_globs_are_not_supported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("sysroots/app/var/lib")).unwrap();
+        std::fs::write(root.join("sysroots/app/var/lib/a.conf"), "a").unwrap();
+
+        let out = run_var_files_build(root, &[("app", "var/lib/*.conf")], &[]);
+        assert!(
+            out.contains(
+                "WARNING: extension 'app' var_files pattern is not a directory or file in the sysroot (globs other than a trailing /** or /* are not supported): var/lib/*.conf"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("source not found"), "{out}");
     }
 
     /// A runtime source that ends in `/.` with `dest: /` copies its content
