@@ -982,10 +982,14 @@ fn carried_feed(meta: &BundleMeta) -> Option<(&str, &str)> {
 
 /// The `sdk install` child's env: the caller's `--env` values, which it needs
 /// for `{{ env.K }}` in the avocado.yaml it reads in its own process, then the
-/// feed the bundle carries.
+/// feed the bundle carries, then offline mode when this process is offline
+/// (the child re-reads it from `AVOCADO_OFFLINE`, not from our flag).
 fn sdk_install_env(meta: &BundleMeta) -> HashMap<String, String> {
     let mut env = crate::utils::interpolation::env::flag_overrides();
     env.extend(carried_feed(meta).map(|(k, v)| (k.to_string(), v.to_string())));
+    if crate::utils::offline::is_offline() {
+        env.insert("AVOCADO_OFFLINE".to_string(), "1".to_string());
+    }
     env
 }
 
@@ -994,6 +998,9 @@ fn sdk_install_env(meta: &BundleMeta) -> HashMap<String, String> {
 /// whose `mount` is not currently a directory on disk. `mount` is already an
 /// absolute host path by construction (`resolve_relative()` in `feeds.rs`),
 /// so no further path resolution happens here.
+///
+/// A directory holding an earlier replay's stub also counts as missing, so a
+/// retry still warns and still names the feed in a later failure.
 ///
 /// A path occupied by something other than a directory (a plain file, a
 /// broken symlink) matches `!dir.is_dir()` too and is included here - it is
@@ -1006,9 +1013,20 @@ fn missing_path_feed_dirs(
         .iter()
         .filter(|f| {
             f.kind == crate::utils::feeds::FeedKind::Path
-                && f.mount.as_deref().is_some_and(|d| !d.is_dir())
+                && f.mount
+                    .as_deref()
+                    .is_some_and(|d| !d.is_dir() || is_stub_feed(d))
         })
         .collect()
+}
+
+/// Whether `dir` holds the stub this module writes, judged by its
+/// `repodata/repomd.xml` matching the embedded one byte for byte. A retry in
+/// the same work directory finds the earlier replay's stub this way; any other
+/// `repomd.xml` is a real feed and is never touched.
+fn is_stub_feed(dir: &Path) -> bool {
+    std::fs::read(dir.join("repodata").join(EMPTY_REPODATA[0].0))
+        .is_ok_and(|b| b == EMPTY_REPODATA[0].1)
 }
 
 /// An empty, valid repodata set (`repomd.xml` plus empty `primary`,
@@ -1068,10 +1086,15 @@ fn lexically_clean(path: &Path) -> PathBuf {
 /// replay (often root on a hub) create directories on a shared path and hide
 /// a config mistake from other projects pointing at it.
 ///
-/// A directory that already exists is left completely untouched: no write,
-/// no warning. That is also the correct behavior on a hub reusing one work
-/// directory across repeated replays of the same project - only the first
-/// replay stubs and warns, later ones stay silent.
+/// The stub is created at the lexically cleaned path, and no directory on the
+/// way from `cwd` to it may be a symlink ([`refuse_symlinks_under`]):
+/// `create_dir_all` follows symlinks, so a `feeds -> /elsewhere` link would
+/// otherwise move the write outside `cwd` after the lexical check passed.
+///
+/// A directory already holding the stub (an earlier replay in the same work
+/// directory) is not rewritten, but it is still warned about and labelled, so
+/// a retry reports the same stubbed feeds as the first replay. A directory
+/// holding anything else never reaches here ([`missing_path_feed_dirs`]).
 ///
 /// Returns one `repos.<name> (<path>)` label per feed it stubbed.
 fn stub_missing_path_feeds(
@@ -1081,7 +1104,10 @@ fn stub_missing_path_feeds(
     let root = lexically_clean(cwd);
     for f in missing {
         let Some(dir) = &f.mount else { continue };
-        if !lexically_clean(dir).starts_with(&root) {
+        let Ok(rel) = lexically_clean(dir)
+            .strip_prefix(&root)
+            .map(Path::to_path_buf)
+        else {
             bail!(
                 "repos.{}: path feed {} is outside the replay directory {}; refusing to \
                  create it there. Packing projects should keep `path:` feeds inside the \
@@ -1090,27 +1116,39 @@ fn stub_missing_path_feeds(
                 dir.display(),
                 cwd.display()
             );
+        };
+        let rel = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if !rel.is_empty() {
+            refuse_symlinks_under(&root, &rel)
+                .with_context(|| format!("repos.{}: path feed {}", f.name, dir.display()))?;
         }
     }
     let mut stubbed = Vec::new();
     for f in missing {
-        let Some(dir) = &f.mount else { continue };
+        let Some(mount) = &f.mount else { continue };
+        let dir = lexically_clean(mount);
         let repodata = dir.join("repodata");
-        std::fs::create_dir_all(&repodata).with_context(|| {
-            format!(
-                "repos.{}: could not create stub feed directory {}",
-                f.name,
-                repodata.display()
-            )
-        })?;
-        for (name, bytes) in EMPTY_REPODATA {
-            std::fs::write(repodata.join(name), bytes).with_context(|| {
+        if !is_stub_feed(&dir) {
+            std::fs::create_dir_all(&repodata).with_context(|| {
                 format!(
-                    "repos.{}: could not write stub repodata under {}",
+                    "repos.{}: could not create stub feed directory {}",
                     f.name,
                     repodata.display()
                 )
             })?;
+            for (name, bytes) in EMPTY_REPODATA {
+                std::fs::write(repodata.join(name), bytes).with_context(|| {
+                    format!(
+                        "repos.{}: could not write stub repodata under {}",
+                        f.name,
+                        repodata.display()
+                    )
+                })?;
+            }
         }
         crate::utils::output::print_warning(
             &format!(
@@ -1641,6 +1679,26 @@ mod tests {
         crate::utils::interpolation::env::set_flag_overrides(HashMap::new());
         assert_eq!(env["BOARD_REV"], "b2");
         assert_eq!(env["AVOCADO_REPO_URL"], "http://feed:8086");
+    }
+
+    #[test]
+    #[serial_test::serial(offline)]
+    fn the_sdk_install_child_is_told_offline_explicitly_only_when_offline() {
+        let meta: BundleMeta = serde_json::from_value(serde_json::json!({
+            "format": FORMAT, "target": "t", "runtime": "r", "sdk_host_arch": "x86_64",
+            "env": {}, "avocado_yaml": "", "avocado_lock": "", "provision_script": "",
+            "clear": [], "files": [], "small_files": [], "created_at": "", "cli_version": ""
+        }))
+        .unwrap();
+        crate::utils::offline::set_offline(true);
+        let offline = sdk_install_env(&meta);
+        crate::utils::offline::set_offline(false);
+        let online = sdk_install_env(&meta);
+        assert_eq!(
+            offline.get("AVOCADO_OFFLINE").map(String::as_str),
+            Some("1")
+        );
+        assert!(!online.contains_key("AVOCADO_OFFLINE"), "{online:?}");
     }
 
     #[test]
@@ -2547,6 +2605,76 @@ provision:
         let missing = missing_path_feed_dirs(&feed_set.feeds);
         stub_missing_path_feeds(&missing, tmp.path()).unwrap();
         assert!(tmp.path().join("feeds/local/repodata/repomd.xml").is_file());
+    }
+
+    #[test]
+    fn a_stub_left_by_an_earlier_replay_is_still_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let feed_set = resolve_one_path_feed(tmp.path(), "./missing-feed");
+        let first =
+            stub_missing_path_feeds(&missing_path_feed_dirs(&feed_set.feeds), tmp.path()).unwrap();
+        assert_eq!(first.len(), 1, "{first:?}");
+
+        // Same work directory, second replay: the stub is on disk now.
+        let missing = missing_path_feed_dirs(&feed_set.feeds);
+        assert_eq!(missing.len(), 1, "the stub must still count as missing");
+        let second = stub_missing_path_feeds(&missing, tmp.path()).unwrap();
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn a_feed_with_its_own_repodata_is_not_taken_for_a_stub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repodata = tmp.path().join("real-feed/repodata");
+        std::fs::create_dir_all(&repodata).unwrap();
+        std::fs::write(repodata.join("repomd.xml"), "<repomd>real</repomd>").unwrap();
+        let feed_set = resolve_one_path_feed(tmp.path(), "./real-feed");
+        assert!(missing_path_feed_dirs(&feed_set.feeds).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_feed_through_a_symlinked_directory_is_refused_and_not_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("replay");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, cwd.join("feeds")).unwrap();
+
+        let feed_set = resolve_one_path_feed(&cwd, "./feeds/local");
+        let missing = missing_path_feed_dirs(&feed_set.feeds);
+        assert_eq!(missing.len(), 1, "{feed_set:?}");
+        let err = stub_missing_path_feeds(&missing, &cwd).expect_err("symlinked parent");
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert!(
+            !elsewhere.join("local").exists(),
+            "nothing may be created through the symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotdot_after_a_symlink_is_stubbed_at_the_cleaned_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("replay");
+        let outer = tmp.path().join("outer");
+        let target = outer.join("target");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, cwd.join("link")).unwrap();
+
+        // On disk `link/..` is `outer`; lexically it is `replay`.
+        let feed_set = resolve_one_path_feed(&cwd, "./link/../feeds");
+        let missing = missing_path_feed_dirs(&feed_set.feeds);
+        assert_eq!(missing.len(), 1, "{feed_set:?}");
+        stub_missing_path_feeds(&missing, &cwd).unwrap();
+
+        assert!(cwd.join("feeds/repodata/repomd.xml").is_file());
+        assert!(
+            !outer.join("feeds").exists(),
+            "the stub must not land where the symlink leads"
+        );
     }
 
     #[test]

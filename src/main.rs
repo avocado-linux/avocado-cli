@@ -5860,16 +5860,13 @@ enum HitlCommands {
 
 /// Set the process-wide offline mode from `--offline` or `AVOCADO_OFFLINE`.
 ///
-/// When resolved offline, also sets `AVOCADO_OFFLINE` in this process's own
-/// environment so that every child process spawned afterward (which inherits
-/// the full environment by default) sees offline mode too. Never unset when
-/// not offline - the user may have set the env var for an unrelated reason.
+/// The process environment is left alone: a child that needs offline mode
+/// (the replay's `sdk install`, in `provision_bundle::sdk_install_env`) is
+/// handed `AVOCADO_OFFLINE` explicitly. Only the lookups in `snapshot`,
+/// `feeds` and `config` read offline mode, and the other self re-execs (the
+/// VM supervisor, the builtin container-tool shim) reach none of them.
 fn apply_offline(cli: &Cli) {
-    let offline = utils::offline::resolve(cli.offline);
-    utils::offline::set_offline(offline);
-    if offline {
-        std::env::set_var("AVOCADO_OFFLINE", "1");
-    }
+    utils::offline::set_offline(utils::offline::resolve(cli.offline));
 }
 
 /// Whether to spawn the background GitHub release check. `--offline` must not
@@ -5921,14 +5918,14 @@ mod tests {
 
     #[test]
     #[serial_test::serial(offline)]
-    fn offline_flag_sets_avocado_offline_env() {
+    fn offline_flag_does_not_widen_the_process_environment() {
         std::env::remove_var("AVOCADO_OFFLINE");
         let parsed =
             on_big_stack(|| Cli::try_parse_from(["avocado", "--offline", "feed", "index", "d"]));
         let cli = parsed.expect("parses");
         apply_offline(&cli);
-        assert_eq!(std::env::var("AVOCADO_OFFLINE").as_deref(), Ok("1"));
-        std::env::remove_var("AVOCADO_OFFLINE");
+        assert!(utils::offline::is_offline());
+        assert!(std::env::var("AVOCADO_OFFLINE").is_err());
         utils::offline::set_offline(false);
     }
 
