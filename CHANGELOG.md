@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **`provision --bundle` stubs a missing `path:` feed.** A replay on a machine
+  that lacks a `path:` feed directory writes an empty, valid repo there and
+  prints a warning, instead of failing on the missing `repodata/repomd.xml`.
+  The stub needs no `createrepo_c` on the host, is refused when the feed
+  resolves outside the replay directory or through a symlink, and is reported
+  again, not rewritten, when a replay is retried in the same directory. It
+  helps only when the SDK needs nothing from that feed: a lock that pins
+  locally built SDK packages from the `path:` feed still fails, now with an
+  error naming the stubbed feeds.
+
+### Fixed
+- **`--offline` reaches the replay's `sdk install`.** `provision --bundle`
+  passes `AVOCADO_OFFLINE=1` to the `sdk install` child it runs when the
+  replay is offline, so that child makes no snapshot or feed request either.
+  The variable is set for that child only, not in avocado's own environment.
+- **`provision --bundle` adds `--privileged` when priming Docker.** Replay
+  derives the provisioning container args the way `runtime provision` does,
+  so a bundled runtime whose extensions declare `docker_images` gets
+  `--privileged` and can start `dockerd`. An explicit `--privileged=false`
+  from the profile is kept.
+
 ## [1.2.0] - 2026-11-19
 
 ### Added
