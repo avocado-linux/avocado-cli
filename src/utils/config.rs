@@ -880,8 +880,6 @@ impl KernelConfig {
 pub struct KernelSelection {
     /// The runtime's kernel block, `None` when it declares none.
     pub config: Option<KernelConfig>,
-    /// A non-fatal note for the caller to print once.
-    pub warning: Option<String>,
 }
 
 /// A kernel reference on a runtime: either a name pointing at a top-level
@@ -4625,10 +4623,7 @@ impl Config {
                     anyhow::anyhow!("runtime '{runtime_name}': {msg}")
                 }
             })?;
-        Ok(KernelSelection {
-            config,
-            warning: None,
-        })
+        Ok(KernelSelection { config })
     }
 
     /// The top-level `kernel.package` that `merged_runtime` leaves uninstalled.
@@ -14743,7 +14738,6 @@ kernel:
         let kc = sel.config.unwrap();
         assert_eq!(kc.package.as_deref(), Some("kernel-image"));
         assert_eq!(kc.version.as_deref(), Some("6.8.*"));
-        assert!(sel.warning.is_none());
     }
 
     #[test]
@@ -14751,7 +14745,6 @@ kernel:
         let rt: serde_yaml::Value = serde_yaml::from_str("packages: {}").unwrap();
         let sel = Config::runtime_kernel_selection("dev", &rt, None).unwrap();
         assert!(sel.config.is_none());
-        assert!(sel.warning.is_none());
     }
 
     #[test]

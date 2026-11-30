@@ -705,9 +705,6 @@ impl RuntimeInstallCommand {
             if let Some(ref merged_val) = merged_runtime {
                 let selection =
                     Config::runtime_kernel_selection(runtime, merged_val, config.kernel.as_ref())?;
-                if let Some(warning) = &selection.warning {
-                    print_warning_above(warning);
-                }
                 if let Some(kernel_config) = selection.config {
                     if let Some(ref kernel_package) = kernel_config.package {
                         let kernel_version = kernel_config.version.as_deref().unwrap_or("*");
