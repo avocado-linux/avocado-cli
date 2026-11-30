@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`connect clean` keeps comments after the connect-config extension.**
+  Removing `avocado-ext-connect-config` no longer deletes the blank lines and
+  comments that follow its block, such as a comment above the next extension
+  or a section header after the last one.
+
 ## [1.2.0] - 2026-11-19
 
 ### Added
