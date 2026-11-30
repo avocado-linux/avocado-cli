@@ -1263,7 +1263,9 @@ fn multiline_scalar_lines(lines: &[&str]) -> Vec<bool> {
             }
         } else if let Some(quote @ ('"' | '\'')) = value.chars().next() {
             let mut open = !quote_closes(&value[1..], quote);
-            while open && i < lines.len() {
+            // A continuation line of a quoted value is always indented, so a
+            // line at column 0 ends the value even if no quote closed it.
+            while open && i < lines.len() && !is_top_level_line(lines[i]) {
                 in_scalar[i] = !lines[i].trim().is_empty();
                 open = !quote_closes(lines[i], quote);
                 i += 1;
@@ -1273,24 +1275,73 @@ fn multiline_scalar_lines(lines: &[&str]) -> Vec<bool> {
     in_scalar
 }
 
+fn is_top_level_line(line: &str) -> bool {
+    !line.trim().is_empty() && leading_spaces(line) == 0
+}
+
 /// Return the value part of a `key: value` or `- value` line, if any.
+///
+/// The value comes after any anchor (`&anchor`) or tag (`!tag`), without an
+/// inline comment.
 fn scalar_value(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
+    let code = without_inline_comment(line.trim());
+    if code.is_empty() {
         return None;
     }
-    if let Some(item) = trimmed.strip_prefix("- ") {
+    if let Some(item) = code.strip_prefix("- ") {
         if !item.contains(": ") && !item.ends_with(':') {
-            return Some(item.trim());
+            return Some(skip_properties(item.trim()));
         }
     }
-    let pos = trimmed.find(": ")?;
-    Some(trimmed[pos + 2..].trim())
+    let pos = code.find(": ")?;
+    Some(skip_properties(code[pos + 2..].trim()))
+}
+
+/// Return `text` without an inline comment.
+///
+/// A comment starts at a `#` at the start of `text` or after whitespace,
+/// outside a quoted scalar. A quote opens a scalar only at the start of a
+/// token, so a quote inside a comment or a plain value opens nothing. A
+/// quoted scalar that does not close on this line hides any later `#`.
+fn without_inline_comment(text: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut prev = ' ';
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match quote {
+            Some('"') if c == '\\' => {
+                chars.next();
+            }
+            Some(q) if c == q => {
+                if q == '\'' && matches!(chars.peek(), Some((_, '\''))) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            Some(_) => {}
+            None if c == '#' && prev.is_whitespace() => return text[..i].trim_end(),
+            None if (c == '"' || c == '\'') && prev.is_whitespace() => quote = Some(c),
+            None => {}
+        }
+        prev = c;
+    }
+    text
+}
+
+/// Skip the anchor (`&anchor`) and tag (`!tag`) in front of a value.
+fn skip_properties(mut value: &str) -> &str {
+    while value.starts_with(['&', '!']) {
+        value = value
+            .find(char::is_whitespace)
+            .map_or("", |end| value[end..].trim_start());
+    }
+    value
 }
 
 /// True for a block scalar header such as `|`, `>-` or `|2 # comment`.
 fn is_block_scalar_header(value: &str) -> bool {
-    let header = value.split(" #").next().unwrap_or("").trim_end();
+    let header = without_inline_comment(value);
     let mut chars = header.chars();
     matches!(chars.next(), Some('|' | '>'))
         && chars.all(|c| c.is_ascii_digit() || c == '+' || c == '-')
@@ -2556,6 +2607,99 @@ runtimes:
                 true, true, false
             ]
         );
+    }
+
+    #[test]
+    fn test_multiline_scalar_lines_ignores_quote_in_inline_comment() {
+        let lines = [
+            "a:",
+            "  - app # alias: \"app-v2",
+            "b: x",
+            "c: \"open",
+            "d: y",
+        ];
+        assert_eq!(
+            multiline_scalar_lines(&lines),
+            [false, false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn test_multiline_scalar_lines_block_scalar_with_anchor_or_tag() {
+        let lines = [
+            "a: &c |",
+            "  echo \"Status: \"$S",
+            "b: !!str >-",
+            "  # data",
+            "c: x",
+        ];
+        assert_eq!(
+            multiline_scalar_lines(&lines),
+            [false, true, false, true, false]
+        );
+    }
+
+    const QUOTE_IN_COMMENT: &str = "extensions:\n  app:\n    packages:\n      - app # alias: \"app-v2\n\nconnect:\n  org: a\n  project: b\n  server_key: c\n\nruntimes:\n  dev: {}\n";
+    const ANCHORED_BLOCK_SCALAR: &str = "sdk:\n  compile: &c |\n    echo \"Status: \"$S\n\nconnect:\n  org: a\n  project: b\n  server_key: c\n\nruntimes:\n  dev: {}\n";
+
+    #[test]
+    fn test_remove_connect_fields_quote_in_inline_comment_above() {
+        let (result, changed) = remove_connect_fields_in_yaml(QUOTE_IN_COMMENT);
+        assert!(changed);
+        assert_eq!(
+            result,
+            "extensions:\n  app:\n    packages:\n      - app # alias: \"app-v2\n\nruntimes:\n  dev: {}\n"
+        );
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&result).unwrap();
+        assert!(parsed["runtimes"]["dev"].is_mapping());
+    }
+
+    #[test]
+    fn test_remove_connect_fields_anchored_block_scalar_above() {
+        let (result, changed) = remove_connect_fields_in_yaml(ANCHORED_BLOCK_SCALAR);
+        assert!(changed);
+        assert_eq!(
+            result,
+            "sdk:\n  compile: &c |\n    echo \"Status: \"$S\n\nruntimes:\n  dev: {}\n"
+        );
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&result).unwrap();
+        assert!(parsed["runtimes"]["dev"].is_mapping());
+    }
+
+    #[test]
+    fn test_set_connect_fields_quote_in_inline_comment_above() {
+        let result = set_connect_fields_in_yaml(QUOTE_IN_COMMENT, "o", "p", "k");
+        assert_eq!(
+            result,
+            QUOTE_IN_COMMENT
+                .replace("org: a", "org: o")
+                .replace("project: b", "project: p")
+                .replace("server_key: c", "server_key: k")
+        );
+    }
+
+    #[test]
+    fn test_set_connect_fields_anchored_block_scalar_above() {
+        let result = set_connect_fields_in_yaml(ANCHORED_BLOCK_SCALAR, "o", "p", "k");
+        assert_eq!(
+            result,
+            ANCHORED_BLOCK_SCALAR
+                .replace("org: a", "org: o")
+                .replace("project: b", "project: p")
+                .replace("server_key: c", "server_key: k")
+        );
+    }
+
+    #[test]
+    fn test_set_connect_fields_replaces_block_scalar_with_anchor_or_tag() {
+        let config = "connect:\n  org: a\n  server_key: &k |\n    # data line\n    abc\n  project: !!str >-\n    old\nruntimes: {}\n";
+        let result = set_connect_fields_in_yaml(config, "o", "p", "k2");
+        assert_eq!(
+            result,
+            "connect:\n  org: o\n  server_key: &k k2\n  project: !!str p\nruntimes: {}\n"
+        );
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&result).unwrap();
+        assert_eq!(parsed["connect"]["server_key"].as_str(), Some("k2"));
     }
 
     #[test]
