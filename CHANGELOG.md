@@ -32,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Removing `avocado-ext-connect-config` no longer deletes the blank lines and
   comments that follow its block, such as a comment above the next extension
   or a section header after the last one.
+- **`provision --bundle` gives the container the same device env as
+  `avocado provision`.** Replay binds a read-only copy of the host mount
+  table and exports it where `avocado provision` does. `AVOCADO_USB_PASSTHROUGH`
+  defaults to `0` under Docker Desktop and `1` elsewhere, and a `--env` value
+  you pass wins; it was always `1`. `AVOCADO_AGENT_SOCK` is also set when the
+  run is routed through the avocado-vm, not only when the socket exists on
+  the host.
 
 ### Added
 - **`live_devices` in a provision profile's `container` block.** Set to
@@ -44,8 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it strips a hand-written `/dev` bind (`-v` or `--mount`, any spelling of
   the path) from the profile's or the SDK's `container_args`. `sdk.container`
   rejects the key. Under hub USB scoping (`AVOCADO_USB_VIEW` set) a profile
-  that sets `live_devices: true` is refused before the container starts, and
-  a hand-written mount onto the container's `/dev` is dropped with a warning.
+  that sets `live_devices: true` is refused before the container starts, in
+  `avocado provision` and in replay. A hand-written mount onto the container's
+  `/dev` is kept, as it was before hub scoping.
   A `--privileged` container alone still sees the host's devices as they were
   when it started.
 
