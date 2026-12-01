@@ -401,6 +401,10 @@
           "type": "boolean",
           "description": "Run the container privileged."
         },
+        "live_devices": {
+          "type": "boolean",
+          "description": "Bind the host's /dev live into the container, so a device that appears or changes identity after the container starts (a board re-enumerating out of USB recovery, its later mass-storage export) is still visible. Off by default. Only accepted in a provision profile, not under 'sdk.container'. Adds '--privileged' unless 'privileged' is set, since Docker denies opening block and USB devices otherwise. false removes a '/dev:/dev' mount set in 'container_args', written as '-v' or '--mount'. A hub-scoped run (AVOCADO_USB_VIEW set) refuses a profile that sets it."
+        },
         "network_mode": {
           "type": "string",
           "description": "Network the container joins.",
@@ -778,7 +782,11 @@
           "$ref": "#/definitions/containerArgs"
         },
         "container": {
-          "$ref": "#/definitions/containerConfig"
+          "$ref": "#/definitions/containerConfig",
+          "properties": {
+            "live_devices": false
+          },
+          "description": "Container settings for every SDK container. 'live_devices' is not accepted here; set it on a provision profile."
         },
         "disable_weak_dependencies": {
           "title": "Disable weak dependencies",

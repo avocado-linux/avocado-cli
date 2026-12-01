@@ -1554,34 +1554,38 @@ fn take_git_config_args_with(
 /// form [`docker_env_flag`] reads, including a bare `-e K` that would pass the
 /// host's value. Raw args may hold a flag and its operand in one string, so
 /// they are split as `build_container_command` splits them. With no match the
-/// args come back unchanged; otherwise as split tokens, a token with a space
-/// re-quoted so the later split keeps it whole.
+/// args come back unchanged; otherwise as split tokens, each quoted by `atom`
+/// so the later split keeps it whole.
 pub(crate) fn strip_env_args(args: &[String], keys: &[&str]) -> Vec<String> {
-    let tokens = split_env_tokens(args);
-    let mut kept = Vec::with_capacity(tokens.len());
-    let mut i = 0;
-    while i < tokens.len() {
-        if let Some((used, operand)) = docker_env_flag(&tokens, i) {
-            let key = operand.split_once('=').map_or(operand, |(k, _)| k);
-            if keys.contains(&key) {
-                i += used;
-                continue;
-            }
+    use crate::utils::config::{entry_tokens, flag_at};
+    let tokens = entry_tokens(args, false, 'e');
+    let mut gone = vec![false; tokens.len()];
+    let mut k = 0;
+    while k < tokens.len() {
+        let flag = flag_at(&tokens, k);
+        let hit = matches!(flag.name, "-e" | "--env")
+            && flag.value.is_some_and(|operand| {
+                keys.contains(&operand.split_once('=').map_or(operand, |(key, _)| key))
+            });
+        if hit {
+            let end = (k + flag.span(true)).min(tokens.len());
+            gone[k..end].fill(true);
+            k = end;
+        } else {
+            k += 1;
         }
-        kept.push(tokens[i].clone());
-        i += 1;
     }
-    if kept.len() == tokens.len() {
+    if !gone.contains(&true) {
         return args.to_vec();
     }
-    kept.into_iter()
-        .map(|t| {
-            if t.contains(' ') {
-                format!("\"{t}\"")
-            } else {
-                t
-            }
-        })
+    // One argument per remaining token, whatever entry it came from: callers
+    // that never re-split the args need that shape, which `rebuild_entries`
+    // does not give for the entries it leaves as written.
+    tokens
+        .iter()
+        .zip(&gone)
+        .filter(|(_, g)| !**g)
+        .map(|((_, t), _)| crate::utils::config::atom(t))
         .collect()
 }
 
@@ -1613,18 +1617,7 @@ fn split_env_tokens(args: &[String]) -> Vec<String> {
 /// (`-d`, `-i`) and the env flag with the rest of the token (`-eK=V` or a bare
 /// `-e`). `None` when the token is not such a cluster.
 fn unpack_env_cluster(tok: &str) -> Option<(Vec<String>, String)> {
-    const BOOL_SHORT: &str = "dPqit";
-    let rest = tok
-        .strip_prefix('-')
-        .filter(|r| !r.starts_with('-') && !r.is_empty())?;
-    let at = rest.find('e')?;
-    let flags = &rest[..at];
-    (!flags.is_empty() && flags.chars().all(|c| BOOL_SHORT.contains(c))).then(|| {
-        (
-            flags.chars().map(|c| format!("-{c}")).collect(),
-            format!("-{}", &rest[at..]),
-        )
-    })
+    crate::utils::config::unpack_cluster(tok, 'e')
 }
 
 /// What raw container args set in the container's environment: each env flag
@@ -4950,6 +4943,56 @@ mod tests {
         assert_eq!(resplit, ["-e", "J=a b"]);
     }
 
+    fn resplit(args: &[String]) -> Vec<String> {
+        args.iter()
+            .flat_map(|a| SdkContainer::parse_container_arg(a))
+            .collect()
+    }
+
+    /// A kept value holding a double quote or backslash must survive the
+    /// re-split; a plain `"` wrap only protected values with a space.
+    #[test]
+    fn strip_env_args_requotes_a_kept_value_with_a_quote() {
+        let args = strs(&["-e K=1 -e \"J=a\\\"b\""]);
+        assert_eq!(resplit(&strip_env_args(&args, &["K"])), ["-e", "J=a\"b"]);
+    }
+
+    /// Pins what `strip_env_args` does to each env spelling, compared as the
+    /// argv docker receives, so the shared argv matcher keeps it.
+    #[test]
+    fn strip_env_args_table() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["-e K=1"], &[]),
+            (&["-e K"], &[]),
+            (&["-e", "K"], &[]),
+            (&["-ite K=1"], &["-i -t"]),
+            (&["-dieK=1"], &["-d -i"]),
+            (&["-dite K=1"], &["-d -i -t"]),
+            (&["-e K=1 --privileged"], &["--privileged"]),
+            (&["-e", "K=1", "-e", "J=2"], &["-e", "J=2"]),
+            (&["-e K=1 -e \"J=a b\""], &["-e", "J=a b"]),
+            (&["--env-file f -e K=1"], &["--env-file", "f"]),
+            (&["--env K=1", "--env=J=2"], &["--env=J=2"]),
+        ];
+        for (input, want) in cases {
+            let got = strip_env_args(&strs(input), &["K"]);
+            assert_eq!(resplit(&got).join(" "), want.join(" "), "{input:?}");
+        }
+        // Nothing to strip: the entries come back exactly as written.
+        for input in [
+            &["-e J=1"][..],
+            &["-v K=1"],
+            &["-vK=1"],
+            &["--privileged -e"],
+            &["-ve K=1"],
+            &[""],
+            &[],
+        ] {
+            let args = strs(input);
+            assert_eq!(strip_env_args(&args, &["K"]), args, "{input:?}");
+        }
+    }
+
     /// Every container start site must check the avocado-vm workspace mount
     /// first. If Avocado.app starts QEMU, or the share is unmounted, the
     /// mount made at `avocado vm start` is missing, and a step that skips the
@@ -5067,6 +5110,52 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    fn strs(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A hub job keeps a hand-written `/dev` bind from `container_args`, as it
+    /// did before USB scoping existed; only `live_devices: true` is refused.
+    #[test]
+    #[serial_test::serial]
+    fn a_hub_scoped_run_keeps_a_hand_written_dev_bind() {
+        use crate::utils::volume::VolumeState;
+        let _restore = RestoreEnv(vec![(
+            "AVOCADO_USB_VIEW",
+            std::env::var_os("AVOCADO_USB_VIEW"),
+        )]);
+        let view = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(view.path().join("dev")).unwrap();
+        std::fs::create_dir_all(view.path().join("sys")).unwrap();
+        std::env::set_var("AVOCADO_USB_VIEW", view.path());
+        let src = tempfile::tempdir().unwrap();
+        let container = SdkContainer::new().with_src_dir(Some(src.path().to_path_buf()));
+        let volume_state = VolumeState::new(std::env::current_dir().unwrap(), "docker".to_string());
+        let config = RunConfig {
+            container_image: "test-image".to_string(),
+            target: "qemuarm64".to_string(),
+            container_args: Some(vec!["--privileged".to_string(), "-v /dev:/dev".to_string()]),
+            ..Default::default()
+        };
+        let cmd = container
+            .build_container_command(
+                &config,
+                &["true".to_string()],
+                &HashMap::new(),
+                &volume_state,
+            )
+            .unwrap();
+        assert!(
+            cmd.windows(2).any(|w| w[0] == "-v" && w[1] == "/dev:/dev"),
+            "{cmd:?}"
+        );
+        let view_dev = format!("{}/dev:/dev/bus/usb", view.path().display());
+        assert!(
+            cmd.contains(&view_dev),
+            "the USB view is still mounted: {cmd:?}"
+        );
     }
 
     /// Regression: `source_date_epoch` was plumbed into extension images only.
