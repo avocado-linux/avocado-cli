@@ -619,6 +619,148 @@ mod tests {
         assert_eq!(targets["signed"]["version"], 1_800_000_007);
     }
 
+    /// Runtime id inside the fixture manifest. Must equal the id avocadoctl's
+    /// `TestRepo` serves so the interop test and the harness agree.
+    const FIXTURE_RUNTIME_ID: &str = "2f0f6a1e-6e2a-4c0e-9b86-1d8a3c5e7a10";
+
+    /// 2026-11-30T12:00:00Z
+    const FIXTURE_TIME: i64 = 1_796_040_000;
+
+    /// `generate_root_json` stamps `now + 365d` as the expiry, so its bytes
+    /// change on every run. Pin the expiry to the fixed generation time and
+    /// re-sign, so the fixture is reproducible.
+    fn fixed_root_json(signer: &crate::utils::update_signing::TufSigner, now: i64) -> String {
+        let root = crate::utils::update_signing::generate_root_json(signer).unwrap();
+        let mut root: serde_json::Value = serde_json::from_str(&root).unwrap();
+        let expires = gen_time(now) + chrono::Duration::days(365);
+        root["signed"]["expires"] = expires
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            .into();
+        let canonical = serde_jcs::to_string(&root["signed"]).unwrap();
+        let sig = (signer.sign_fn)(canonical.as_bytes()).unwrap();
+        root["signatures"][0]["sig"] = hex_encode(&sig).into();
+        serde_json::to_string_pretty(&root).unwrap()
+    }
+
+    /// Every file of the fixture repository, keyed by its path under the
+    /// repository directory.
+    fn fixture_files() -> Vec<(String, Vec<u8>)> {
+        // `test_signer()` draws a random seed; the fixture needs fixed keys.
+        let fixed = |byte: u8| {
+            let kp = KeyPair::from_seed(Seed::from([byte; 32]));
+            tuf_signer_from_parts(kp.sk, kp.pk)
+        };
+        let signer = fixed(7);
+        let content_signer = fixed(99);
+
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "manifest_version": 2,
+            "id": FIXTURE_RUNTIME_ID,
+            "built_at": "2026-01-01T00:00:00Z",
+            "runtime": { "name": "harness", "version": "1.0.0" },
+            "extensions": []
+        }))
+        .unwrap();
+        let targets = vec![TargetFileInfo {
+            name: "manifest.json".to_string(),
+            sha256: sha256_hex(&manifest),
+            size: manifest.len() as u64,
+        }];
+        let repo = generate_repo_metadata_at(
+            &targets,
+            TEST_UUID,
+            &signer,
+            &content_signer,
+            gen_time(FIXTURE_TIME),
+        )
+        .unwrap();
+
+        vec![
+            (
+                "root.json".to_string(),
+                fixed_root_json(&signer, FIXTURE_TIME).into_bytes(),
+            ),
+            (
+                "metadata/timestamp.json".to_string(),
+                repo.timestamp_json.into_bytes(),
+            ),
+            (
+                "metadata/snapshot.json".to_string(),
+                repo.snapshot_json.into_bytes(),
+            ),
+            (
+                "metadata/targets.json".to_string(),
+                repo.targets_json.into_bytes(),
+            ),
+            (
+                format!("metadata/delegations/runtime-{TEST_UUID}.json"),
+                repo.delegated_targets_json.into_bytes(),
+            ),
+            ("targets/manifest.json".to_string(), manifest),
+            (
+                "clock.txt".to_string(),
+                format!("{}\n", FIXTURE_TIME + 86_400).into_bytes(),
+            ),
+        ]
+    }
+
+    /// Writes the repository avocadoctl's interop test reads. The directory
+    /// is `$AVOCADO_WRITE_UPDATE_FIXTURE` when set, a temporary one otherwise;
+    /// the files are read back from disk and checked against each other.
+    #[test]
+    fn interop_fixture_generates_a_linked_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = match std::env::var_os("AVOCADO_WRITE_UPDATE_FIXTURE") {
+            Some(d) => std::path::PathBuf::from(d),
+            None => tmp.path().to_path_buf(),
+        };
+        for (path, bytes) in fixture_files() {
+            let full = dir.join(&path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, bytes).unwrap();
+        }
+
+        let read = |p: &str| std::fs::read(dir.join(p)).unwrap();
+        let json = |p: &str| serde_json::from_slice::<serde_json::Value>(&read(p)).unwrap();
+        let delegation_file = format!("metadata/delegations/runtime-{TEST_UUID}.json");
+        let delegation_key = format!("delegations/runtime-{TEST_UUID}.json");
+
+        let timestamp = json("metadata/timestamp.json");
+        let snapshot = json("metadata/snapshot.json");
+        let snap_entry = &timestamp["signed"]["meta"]["snapshot.json"];
+        let snapshot_bytes = read("metadata/snapshot.json");
+        assert_eq!(snap_entry["hashes"]["sha256"], sha256_hex(&snapshot_bytes));
+        assert_eq!(snap_entry["length"], snapshot_bytes.len());
+        assert_eq!(snap_entry["version"], snapshot["signed"]["version"]);
+
+        for (meta_key, file) in [
+            ("targets.json", "metadata/targets.json"),
+            (delegation_key.as_str(), delegation_file.as_str()),
+        ] {
+            let bytes = read(file);
+            let entry = &snapshot["signed"]["meta"][meta_key];
+            assert_eq!(entry["hashes"]["sha256"], sha256_hex(&bytes), "{file}");
+            assert_eq!(entry["length"], bytes.len(), "{file}");
+            assert_eq!(entry["version"], json(file)["signed"]["version"], "{file}");
+        }
+
+        let manifest = read("targets/manifest.json");
+        let entry = &json(&delegation_file)["signed"]["targets"]["manifest.json"];
+        assert_eq!(entry["hashes"]["sha256"], sha256_hex(&manifest));
+        assert_eq!(entry["length"], manifest.len());
+
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(manifest["manifest_version"], 2);
+        assert_eq!(manifest["extensions"], serde_json::json!([]));
+        assert!(manifest.get("os_bundle").is_none());
+
+        let clock = String::from_utf8(read("clock.txt")).unwrap();
+        assert_eq!(clock.trim().parse::<i64>().unwrap(), FIXTURE_TIME + 86_400);
+
+        // Same bytes on a second generation: the fixture is reproducible.
+        assert_eq!(fixture_files(), fixture_files());
+    }
+
     #[test]
     fn test_generate_repo_metadata_valid_json() {
         let signer = test_signer();
