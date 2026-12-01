@@ -5859,6 +5859,12 @@ enum HitlCommands {
 }
 
 /// Set the process-wide offline mode from `--offline` or `AVOCADO_OFFLINE`.
+///
+/// The process environment is left alone: a child that needs offline mode
+/// (the replay's `sdk install`, in `provision_bundle::sdk_install_env`) is
+/// handed `AVOCADO_OFFLINE` explicitly. Only the lookups in `snapshot`,
+/// `feeds` and `config` read offline mode, and the other self re-execs (the
+/// VM supervisor, the builtin container-tool shim) reach none of them.
 fn apply_offline(cli: &Cli) {
     utils::offline::set_offline(utils::offline::resolve(cli.offline));
 }
@@ -5908,6 +5914,30 @@ mod tests {
         std::env::remove_var("AVOCADO_OFFLINE");
         utils::offline::set_offline(false);
         assert_eq!(seen, cases.map(|(_, _, want)| Some(want)).to_vec());
+    }
+
+    #[test]
+    #[serial_test::serial(offline)]
+    fn offline_flag_does_not_widen_the_process_environment() {
+        std::env::remove_var("AVOCADO_OFFLINE");
+        let parsed =
+            on_big_stack(|| Cli::try_parse_from(["avocado", "--offline", "feed", "index", "d"]));
+        let cli = parsed.expect("parses");
+        apply_offline(&cli);
+        assert!(utils::offline::is_offline());
+        assert!(std::env::var("AVOCADO_OFFLINE").is_err());
+        utils::offline::set_offline(false);
+    }
+
+    #[test]
+    #[serial_test::serial(offline)]
+    fn no_offline_flag_leaves_avocado_offline_unset() {
+        std::env::remove_var("AVOCADO_OFFLINE");
+        let parsed = on_big_stack(|| Cli::try_parse_from(["avocado", "feed", "index", "d"]));
+        let cli = parsed.expect("parses");
+        apply_offline(&cli);
+        assert!(std::env::var("AVOCADO_OFFLINE").is_err());
+        utils::offline::set_offline(false);
     }
 
     #[test]
