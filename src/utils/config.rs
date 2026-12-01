@@ -4882,13 +4882,13 @@ impl Config {
         self.runtimes = Some(map);
     }
 
-    /// Check Rubicon run profiles and the provision profiles' references to
-    /// them. Runs on the composed config, where extensions' run profiles are
-    /// merged in; step names and shapes are already checked by serde.
     pub fn validate_sdk_container(&self) -> Result<()> {
         self.sdk.iter().try_for_each(SdkConfig::reject_live_devices)
     }
 
+    /// Check Rubicon run profiles and the provision profiles' references to
+    /// them. Runs on the composed config, where extensions' run profiles are
+    /// merged in; step names and shapes are already checked by serde.
     pub fn validate_rubicon(&self) -> Result<()> {
         let mut used = BTreeMap::new();
         for (bus, b) in self.rubicon.iter().flat_map(|r| &r.analyzer) {
