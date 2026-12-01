@@ -684,64 +684,6 @@ fn usb_view_args_for(dir: Option<&str>) -> Result<Vec<String>> {
     ])
 }
 
-/// Takes any mount onto the container's `/dev` (a profile's live device view,
-/// or a hand-written bind) out of a hub-scoped run's container args: beside
-/// the job's USB view it would hand the job every board on the hub. Returns
-/// the args and, when something was taken, the warning to print. `profile` is
-/// `None` when the run names no provision profile. `tokenized` says each entry
-/// is already one argv token; otherwise entries are raw `container_args`
-/// strings.
-fn suppress_live_device_view(
-    args: Vec<String>,
-    hub_scoped: bool,
-    tokenized: bool,
-    profile: Option<&str>,
-) -> (Vec<String>, Option<String>) {
-    if !hub_scoped {
-        return (args, None);
-    }
-    // Entries may hold several arguments, or one flag's value may sit in the
-    // next entry, so walk the tokens as docker gets them. Splitting an
-    // already-split token would read a value containing spaces as flags.
-    let tokens = crate::utils::config::entry_tokens(&args, tokenized, 'v');
-    // Any mount onto the container's /dev covers the hub's narrower view,
-    // whatever it mounts there.
-    let volume_onto_dev = |v: &str| {
-        v.split(':')
-            .nth(1)
-            .is_some_and(crate::utils::config::path_is_dev)
-    };
-    let mount_onto_dev = crate::utils::config::mount_spec_onto_dev;
-    let mut gone = vec![false; tokens.len()];
-    let mut k = 0;
-    while k < tokens.len() {
-        let flag = crate::utils::config::flag_at(&tokens, k);
-        let hit = match flag.name {
-            "-v" | "--volume" => flag.value.is_some_and(volume_onto_dev),
-            "--mount" => flag.value.is_some_and(mount_onto_dev),
-            _ => false,
-        };
-        if hit {
-            let end = (k + flag.span(true)).min(tokens.len());
-            gone[k..end].fill(true);
-            k = end;
-        } else {
-            k += 1;
-        }
-    }
-    if !gone.contains(&true) {
-        return (args, None);
-    }
-    let kept = crate::utils::config::rebuild_entries(&args, &tokens, &gone, tokenized);
-    let warning = match profile {
-        Some(name) => format!(
-            "live-device-view suppressed for profile '{name}': running under hub USB scoping"
-        ),
-        None => "live-device-view suppressed: running under hub USB scoping".to_string(),
-    };
-    (kept, Some(warning))
-}
-
 /// Add security options to container command based on host security module.
 /// - SELinux (Fedora/RHEL): adds --security-opt label=disable
 /// - AppArmor (Ubuntu/Debian): adds --security-opt apparmor=unconfined
@@ -3099,20 +3041,8 @@ impl SdkContainer {
         }
 
         // Add additional container arguments if provided
-        let usb_view = usb_view_args()?;
-        let (extra_args, suppressed) = suppress_live_device_view(
-            extra_args,
-            !usb_view.is_empty(),
-            true,
-            env_vars
-                .get("AVOCADO_PROVISION_PROFILE")
-                .map(String::as_str),
-        );
-        if let Some(warning) = suppressed {
-            crate::utils::output::print_warning(&warning, OutputLevel::Normal);
-        }
         container_cmd.extend(extra_args);
-        container_cmd.extend(usb_view);
+        container_cmd.extend(usb_view_args()?);
 
         // Add the container image
         container_cmd.push(config.container_image.to_string());
@@ -3662,19 +3592,7 @@ impl SdkContainer {
         if let Some(ref args) = config.container_args {
             extra_args.extend(args.clone());
         }
-        let usb_view = usb_view_args()?;
-        let (mut extra_args, suppressed) = suppress_live_device_view(
-            extra_args,
-            !usb_view.is_empty(),
-            false,
-            env_vars
-                .get("AVOCADO_PROVISION_PROFILE")
-                .map(String::as_str),
-        );
-        if let Some(warning) = suppressed {
-            crate::utils::output::print_warning(&warning, OutputLevel::Normal);
-        }
-        extra_args.extend(usb_view);
+        extra_args.extend(usb_view_args()?);
 
         Ok((full_command, env_vars, extra_args))
     }
@@ -5039,21 +4957,6 @@ mod tests {
         assert_eq!(resplit(&strip_env_args(&args, &["K"])), ["-e", "J=a\"b"]);
     }
 
-    /// A `/dev` bind written inside a short-flag cluster is still a bind.
-    #[test]
-    fn a_hub_scoped_run_drops_a_dev_bind_inside_a_short_flag_cluster() {
-        for (input, want) in [
-            (&["-itv /dev:/dev"][..], &["-i -t"][..]),
-            (&["-diiv", "/dev:/dev"], &["-d -i -i"]),
-            (&["-itv/dev:/dev"], &["-i -t"]),
-            (&["-itv=/dev:/dev"], &["-i -t"]),
-            (&["-itv /dev:/x"], &["-itv /dev:/x"]),
-        ] {
-            assert_eq!(hub_scoped(input, false), want, "{input:?}");
-        }
-        assert_eq!(hub_scoped(&["-itv", "/dev:/dev"], true).join(" "), "-i -t");
-    }
-
     /// Pins what `strip_env_args` does to each env spelling, compared as the
     /// argv docker receives, so the shared argv matcher keeps it.
     #[test]
@@ -5087,61 +4990,6 @@ mod tests {
         ] {
             let args = strs(input);
             assert_eq!(strip_env_args(&args, &["K"]), args, "{input:?}");
-        }
-    }
-
-    fn hub_scoped(args: &[&str], tokenized: bool) -> Vec<String> {
-        suppress_live_device_view(strs(args), true, tokenized, None).0
-    }
-
-    /// Pins what a hub-scoped run does to a `/dev` mount in each spelling.
-    #[test]
-    fn suppress_live_device_view_table() {
-        let raw: &[(&[&str], &[&str])] = &[
-            (&["-v /dev:/dev"], &[]),
-            (&["-v", "/dev:/dev"], &[]),
-            (&["-v=/dev:/dev"], &[]),
-            (&["-v/dev:/dev"], &[]),
-            (&["--volume /dev:/dev"], &[]),
-            (&["--volume=/dev:/dev"], &[]),
-            (&["-v /host:/dev/"], &[]),
-            (&["-v /dev:/x"], &["-v /dev:/x"]),
-            (&["-v /dev"], &["-v /dev"]),
-            (&["--mount type=bind,source=/dev,target=/dev"], &[]),
-            (&["--mount=type=bind,source=/dev,destination=/dev/"], &[]),
-            (&["--mount \"type=bind,TARGET=/dev\""], &[]),
-            (
-                &["--mount type=bind,source=/dev,target=/x"],
-                &["--mount type=bind,source=/dev,target=/x"],
-            ),
-            (&["-v /dev:/dev -e \"X=a b\""], &["-e \"X=a b\""]),
-            (
-                &["--privileged -v /dev:/dev --cap-add SYS_ADMIN"],
-                &["--privileged --cap-add SYS_ADMIN"],
-            ),
-            (&["-v /dev:/dev", "-v /home:/home"], &["-v /home:/home"]),
-            (&["-e A=1", "-v", "/dev:/dev"], &["-e A=1"]),
-            (&["-v"], &["-v"]),
-            (&[""], &[""]),
-            (&[], &[]),
-        ];
-        for (input, want) in raw {
-            assert_eq!(hub_scoped(input, false), *want, "{input:?}");
-        }
-        let tokenized: &[(&[&str], &[&str])] = &[
-            (&["-v", "/dev:/dev"], &[]),
-            (&["-v=/dev:/dev"], &[]),
-            (&["--volume=/dev:/dev", "--privileged"], &["--privileged"]),
-            (
-                &["--mount", "type=bind,target=/dev", "-e", "A=1"],
-                &["-e", "A=1"],
-            ),
-            (&["-v", "/a b:/dev"], &[]),
-            (&["-e", "X=a b"], &["-e", "X=a b"]),
-            (&["-v", "/dev:/x"], &["-v", "/dev:/x"]),
-        ];
-        for (input, want) in tokenized {
-            assert_eq!(hub_scoped(input, true), *want, "{input:?}");
         }
     }
 
@@ -5268,123 +5116,45 @@ mod tests {
         args.iter().map(|s| s.to_string()).collect()
     }
 
+    /// A hub job keeps a hand-written `/dev` bind from `container_args`, as it
+    /// did before USB scoping existed; only `live_devices: true` is refused.
     #[test]
-    fn a_hub_scoped_run_drops_the_host_dev_bind_and_names_the_profile() {
-        let (args, warning) = suppress_live_device_view(
-            strs(&["--privileged", "-v", "/dev:/dev", "-e", "X=1"]),
-            true,
-            true,
-            Some("usb-flash"),
+    #[serial_test::serial]
+    fn a_hub_scoped_run_keeps_a_hand_written_dev_bind() {
+        use crate::utils::volume::VolumeState;
+        let _restore = RestoreEnv(vec![(
+            "AVOCADO_USB_VIEW",
+            std::env::var_os("AVOCADO_USB_VIEW"),
+        )]);
+        let view = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(view.path().join("dev")).unwrap();
+        std::fs::create_dir_all(view.path().join("sys")).unwrap();
+        std::env::set_var("AVOCADO_USB_VIEW", view.path());
+        let src = tempfile::tempdir().unwrap();
+        let container = SdkContainer::new().with_src_dir(Some(src.path().to_path_buf()));
+        let volume_state = VolumeState::new(std::env::current_dir().unwrap(), "docker".to_string());
+        let config = RunConfig {
+            container_image: "test-image".to_string(),
+            target: "qemuarm64".to_string(),
+            container_args: Some(vec!["--privileged".to_string(), "-v /dev:/dev".to_string()]),
+            ..Default::default()
+        };
+        let cmd = container
+            .build_container_command(
+                &config,
+                &["true".to_string()],
+                &HashMap::new(),
+                &volume_state,
+            )
+            .unwrap();
+        assert!(
+            cmd.windows(2).any(|w| w[0] == "-v" && w[1] == "/dev:/dev"),
+            "{cmd:?}"
         );
-        assert_eq!(args, strs(&["--privileged", "-e", "X=1"]));
-        assert_eq!(
-            warning.as_deref(),
-            Some("live-device-view suppressed for profile 'usb-flash': running under hub USB scoping")
-        );
-    }
-
-    #[test]
-    fn a_hub_scoped_run_drops_every_spelling_of_the_host_dev_bind() {
-        for spelling in [
-            strs(&["--volume", "/dev:/dev"]),
-            strs(&["--volume=/dev:/dev"]),
-            strs(&["-v/dev:/dev"]),
-            strs(&["-v=/dev:/dev"]),
-            strs(&["-v /dev:/dev"]),
-            strs(&["-v", "/dev:/dev:rw"]),
-        ] {
-            let (args, warning) =
-                suppress_live_device_view(spelling.clone(), true, false, Some("p"));
-            assert!(args.is_empty(), "{spelling:?} left {args:?}");
-            assert!(warning.is_some(), "{spelling:?} gave no warning");
-        }
-    }
-
-    #[test]
-    fn a_hub_scoped_run_keeps_the_rest_of_an_entry_holding_the_dev_bind() {
-        let (args, _) =
-            suppress_live_device_view(strs(&["-v /dev:/dev -e \"X=a b\""]), true, false, Some("p"));
-        assert_eq!(args, strs(&["-e \"X=a b\""]));
-    }
-
-    #[test]
-    fn a_hub_scoped_run_without_the_dev_bind_is_left_alone() {
-        let input = strs(&[
-            "--privileged",
-            "-v",
-            "/dev/bus/usb:/dev/bus/usb",
-            "-v",
-            "/srv/dev:/dev2",
-            "-e X=\"a b\"",
-        ]);
-        let (args, warning) = suppress_live_device_view(input.clone(), true, false, Some("p"));
-        assert_eq!(args, input);
-        assert_eq!(warning, None);
-    }
-
-    #[test]
-    fn an_unscoped_run_keeps_the_dev_bind() {
-        let input = strs(&["-v", "/dev:/dev", "--volume=/dev:/dev"]);
-        let (args, warning) = suppress_live_device_view(input.clone(), false, false, Some("p"));
-        assert_eq!(args, input);
-        assert_eq!(warning, None);
-    }
-
-    #[test]
-    fn a_hub_scoped_local_run_does_not_resplit_a_token_holding_spaces() {
-        // The local path hands over argv tokens already split, so a value that
-        // merely mentions a /dev bind is one argument, not a bind.
-        let input = strs(&["-e", "DOCKER_OPTS=--rm -v /dev:/dev"]);
-        let (args, warning) = suppress_live_device_view(input.clone(), true, true, Some("p"));
-        assert_eq!(args, input);
-        assert_eq!(warning, None);
-    }
-
-    #[test]
-    fn a_hub_scoped_run_drops_any_bind_onto_the_container_dev() {
-        for spelling in [
-            strs(&["-v", "/dev/:/dev"]),
-            strs(&["-v", "/dev:/dev/"]),
-            strs(&["-v", "/host/dev:/dev"]),
-            strs(&["-v", "/dev:/./dev"]),
-            strs(&["-v", "/dev://dev"]),
-            strs(&["-v", "/dev:/dev/."]),
-            strs(&["--mount", "type=bind,source=/dev,target=/dev"]),
-            strs(&["--mount=type=bind,src=/dev,dst=/dev,readonly"]),
-            strs(&["--mount", "destination=/dev/,source=/dev,type=bind"]),
-            strs(&["-v", "/dev:/dev/bus/.."]),
-            strs(&["-v", "/dev:/x/../dev"]),
-            strs(&["--mount", "type=bind,source=/dev,Target=/tmp/../dev"]),
-            strs(&["--mount", "type=bind,source=/dev,\"dst=/dev\""]),
-        ] {
-            let (args, warning) =
-                suppress_live_device_view(spelling.clone(), true, true, Some("p"));
-            assert!(args.is_empty(), "{spelling:?} left {args:?}");
-            assert!(warning.is_some(), "{spelling:?} gave no warning");
-        }
-    }
-
-    #[test]
-    fn a_hub_scoped_run_keeps_a_mount_below_the_container_dev() {
-        let input = strs(&[
-            "--mount",
-            "type=bind,source=/dev/bus/usb,target=/dev/bus/usb",
-            "-v",
-            "/dev/dri:/dev/dri",
-        ]);
-        let (args, warning) = suppress_live_device_view(input.clone(), true, true, Some("p"));
-        assert_eq!(args, input);
-        assert_eq!(warning, None);
-    }
-
-    #[test]
-    fn a_hub_scoped_run_with_no_profile_name_still_warns() {
-        let (args, warning) =
-            suppress_live_device_view(strs(&["-v", "/dev:/dev"]), true, false, None);
-        assert!(args.is_empty());
-        assert_eq!(
-            warning.as_deref(),
-            Some("live-device-view suppressed: running under hub USB scoping")
+        let view_dev = format!("{}/dev:/dev/bus/usb", view.path().display());
+        assert!(
+            cmd.contains(&view_dev),
+            "the USB view is still mounted: {cmd:?}"
         );
     }
 
