@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a bundled runtime whose extensions declare `docker_images` gets
   `--privileged` and can start `dockerd`. An explicit `--privileged=false`
   from the profile is kept.
+- **`connect clean` keeps comments after the connect-config extension.**
+  Removing `avocado-ext-connect-config` no longer deletes the blank lines and
+  comments that follow its block, such as a comment above the next extension
+  or a section header after the last one.
 
 ## [1.2.0] - 2026-11-19
 
