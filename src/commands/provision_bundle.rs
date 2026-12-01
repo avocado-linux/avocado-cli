@@ -400,6 +400,7 @@ fn replay_container_args(
     meta: &BundleMeta,
     profile: Option<&str>,
     host_mounts_bind: Option<String>,
+    usb_view: Option<&str>,
 ) -> Result<Option<Vec<String>>> {
     let merged_runtime = composed
         .config
@@ -422,16 +423,13 @@ fn replay_container_args(
         &meta.target,
     )
     .is_empty();
-    crate::commands::runtime::provision::refuse_live_devices_under_hub_scoping(
-        &composed.config,
-        profile,
-    )?;
-    let mut args = crate::commands::runtime::provision::provision_container_args(
+    let mut args = crate::commands::runtime::provision::checked_provision_container_args(
         &composed.config,
         profile,
         None,
         primes_docker,
-    );
+        usb_view,
+    )?;
     if let Some(bind) = host_mounts_bind {
         args.get_or_insert_with(Vec::new)
             .extend(["-v".to_string(), bind]);
@@ -1565,6 +1563,7 @@ echo "[INFO] Restored the bundle into $AVOCADO_PREFIX"
                     &meta,
                     self.profile.as_deref(),
                     host_mounts.as_ref().map(|copy| copy.bind_arg()),
+                    std::env::var("AVOCADO_USB_VIEW").ok().as_deref(),
                 )?,
                 // The restored includes are what the hook runs on: no live
                 // extension sources mounted over them, read-write.
@@ -1857,7 +1856,7 @@ extensions:
             "test-runtime",
             "x86_64",
         );
-        let args = replay_container_args(&composed, &meta, None, None)
+        let args = replay_container_args(&composed, &meta, None, None, None)
             .unwrap()
             .unwrap_or_default();
         assert!(args.contains(&"--privileged".to_string()), "{args:?}");
@@ -1885,7 +1884,7 @@ extensions:
             "test-runtime",
             "x86_64",
         );
-        let args = replay_container_args(&composed, &meta, None, None)
+        let args = replay_container_args(&composed, &meta, None, None, None)
             .unwrap()
             .unwrap_or_default();
         assert!(
@@ -1923,7 +1922,7 @@ provision_profiles:
             "test-runtime",
             "x86_64",
         );
-        let args = replay_container_args(&composed, &meta, Some("safe"), None)
+        let args = replay_container_args(&composed, &meta, Some("safe"), None, None)
             .unwrap()
             .unwrap_or_default();
         assert_eq!(
@@ -2871,6 +2870,30 @@ provision_profiles:
     container_args: ["--rm"]
 "#;
 
+    /// The replay path refuses a profile that needs the host's whole `/dev`
+    /// when the hub scopes the run to a USB view, and only then.
+    #[test]
+    fn replay_refuses_live_devices_under_hub_scoping() {
+        let (_tmp, composed, meta) = composed_and_meta(LIVE_DEVICES_YAML, "test-runtime", "x86_64");
+        let err = replay_container_args(
+            &composed,
+            &meta,
+            Some("usb-flash"),
+            None,
+            Some("/run/hub-view"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("usb-flash"), "{err}");
+        assert!(err.contains("AVOCADO_USB_VIEW"), "{err}");
+        for (profile, view) in [
+            (Some("usb-flash"), None),
+            (Some("plain"), Some("/run/hub-view")),
+        ] {
+            replay_container_args(&composed, &meta, profile, None, view).unwrap();
+        }
+    }
+
     /// Live and `--bundle` replay assemble a profile's container args through
     /// the same path, so `live_devices` reaches both identically. The replay
     /// side is replay's own assembly over a real composed config.
@@ -2883,7 +2906,8 @@ provision_profiles:
             None,
             false,
         );
-        let replay = replay_container_args(&composed, &meta, Some("usb-flash"), None).unwrap();
+        let replay =
+            replay_container_args(&composed, &meta, Some("usb-flash"), None, None).unwrap();
         assert_eq!(live, replay);
         assert_eq!(
             live.unwrap(),
@@ -2900,7 +2924,7 @@ provision_profiles:
             None,
             false,
         );
-        let replay = replay_container_args(&composed, &meta, Some("plain"), None).unwrap();
+        let replay = replay_container_args(&composed, &meta, Some("plain"), None, None).unwrap();
         assert_eq!(live, replay);
         assert_eq!(live.unwrap(), ["--network=host", "--rm"]);
     }
@@ -2922,11 +2946,16 @@ runtimes:
             "test-runtime",
             "x86_64",
         );
-        let args =
-            replay_container_args(&composed, &meta, None, Some("/tmp/copy:/x:ro".to_string()))
-                .unwrap();
+        let args = replay_container_args(
+            &composed,
+            &meta,
+            None,
+            Some("/tmp/copy:/x:ro".to_string()),
+            None,
+        )
+        .unwrap();
         assert_eq!(args.unwrap(), ["--rm", "-v", "/tmp/copy:/x:ro"]);
-        let unbound = replay_container_args(&composed, &meta, None, None).unwrap();
+        let unbound = replay_container_args(&composed, &meta, None, None, None).unwrap();
         assert_eq!(unbound.unwrap(), ["--rm"]);
     }
 

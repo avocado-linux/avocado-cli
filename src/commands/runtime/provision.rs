@@ -605,7 +605,6 @@ impl RuntimeProvisionCommand {
             print_info("Executing provision script.", OutputLevel::Normal);
         }
 
-        refuse_live_devices_under_hub_scoping(config, self.config.provision_profile.as_deref())?;
         let mut run_config = RunConfig {
             container_image: container_image.to_string(),
             target: target_arch.clone(),
@@ -615,7 +614,7 @@ impl RuntimeProvisionCommand {
             interactive: !self.config.force,
             env_vars,
             container_args: {
-                let mut args = provision_container_args(
+                let mut args = checked_provision_container_args(
                     config,
                     self.config.provision_profile.as_deref(),
                     self.config.container_args.as_ref(),
@@ -626,7 +625,8 @@ impl RuntimeProvisionCommand {
                         &target_arch,
                     )
                     .is_empty(),
-                );
+                    std::env::var("AVOCADO_USB_VIEW").ok().as_deref(),
+                )?;
                 if let Some(copy) = &host_mounts {
                     args.get_or_insert_with(Vec::new)
                         .extend(["-v".to_string(), copy.bind_arg()]);
@@ -1456,15 +1456,23 @@ pub(crate) fn provision_container_args(
 /// hub's view hides the block device a board re-enumerates as, so the flash
 /// would start and fail partway, possibly leaving the board half-flashed.
 /// Refused before the container starts.
-pub(crate) fn refuse_live_devices_under_hub_scoping(
+/// `provision_container_args` behind the hub-scoping refusal, so neither the
+/// live path nor bundle replay can build a provision container's args without
+/// it. `usb_view` is `AVOCADO_USB_VIEW`.
+pub(crate) fn checked_provision_container_args(
     config: &crate::utils::config::Config,
     profile: Option<&str>,
-) -> Result<()> {
-    refuse_live_devices_under_hub_scoping_for(
+    cli_args: Option<&Vec<String>>,
+    primes_docker: bool,
+    usb_view: Option<&str>,
+) -> Result<Option<Vec<String>>> {
+    refuse_live_devices_under_hub_scoping_for(config, profile, usb_view)?;
+    Ok(provision_container_args(
         config,
         profile,
-        std::env::var("AVOCADO_USB_VIEW").ok().as_deref(),
-    )
+        cli_args,
+        primes_docker,
+    ))
 }
 
 fn refuse_live_devices_under_hub_scoping_for(
@@ -1685,6 +1693,26 @@ provision_profiles:
         assert!(err.contains("usb-flash"), "{err}");
         assert!(err.contains("live_devices"), "{err}");
         assert!(err.contains("AVOCADO_USB_VIEW"), "{err}");
+    }
+
+    #[test]
+    fn live_provision_container_args_refuse_live_devices_under_hub_scoping() {
+        let config = Config::load_from_str(LIVE_DEVICES_CONFIG).unwrap();
+        let err = checked_provision_container_args(
+            &config,
+            Some("usb-flash"),
+            None,
+            false,
+            Some("/run/hub-view"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("usb-flash"), "{err}");
+        assert!(err.contains("AVOCADO_USB_VIEW"), "{err}");
+        let args = checked_provision_container_args(&config, Some("usb-flash"), None, false, None)
+            .unwrap()
+            .unwrap();
+        assert!(args.contains(&"--privileged".to_string()), "{args:?}");
     }
 
     #[test]
