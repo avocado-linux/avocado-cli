@@ -17,6 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   helps only when the SDK needs nothing from that feed: a lock that pins
   locally built SDK packages from the `path:` feed still fails, now with an
   error naming the stubbed feeds.
+- **Update metadata versions follow the build host's generation time.** Every
+  TUF metadata `version` is the time `avocado build` signs, so a later build
+  always carries a greater version. A device that sets `versions = "enforce"`
+  refuses an older build (a deliberate downgrade) and a build from a host whose
+  clock is behind; installing an older build means re-signing it.
+- **The runtime manifest records the OS bundle digest.** It gains
+  `os_bundle.bundle_json_sha256`, and the build warns when `bundle.json` is
+  missing so the field cannot be written. avocadoctl refuses to stream a
+  runtime without that field, so until a release carries this change, a runtime
+  built by an earlier CLI cannot stream to a device running that avocadoctl.
 
 ### Fixed
 - **`--offline` reaches the replay's `sdk install`.** `provision --bundle`
