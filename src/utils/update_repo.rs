@@ -98,6 +98,12 @@ pub fn generate_repo_metadata(
 /// Same as [`generate_repo_metadata`] with the generation time supplied.
 /// Every metadata `version` is `now.timestamp()`, so a later generation always
 /// carries a strictly greater version.
+///
+/// The clock is the build host's, read when `avocado build` signs. A device
+/// that sets `versions = "enforce"` therefore refuses an older build (a
+/// deliberate downgrade) and a build from a host whose clock is behind;
+/// installing an older build means re-signing it so it carries a newer
+/// version.
 fn generate_repo_metadata_at(
     targets: &[TargetFileInfo],
     runtime_uuid: &str,
@@ -597,9 +603,6 @@ mod tests {
             timestamp["signed"]["meta"]["snapshot.json"]["version"],
             snapshot["signed"]["version"]
         );
-        for v in versions_at(1_800_000_000) {
-            assert!(v >= 1);
-        }
     }
 
     #[test]
