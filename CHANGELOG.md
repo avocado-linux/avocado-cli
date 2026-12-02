@@ -71,11 +71,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`runtime install` warns when a top-level `kernel.package` is ignored.** It applies to a runtime with no `kernel:` entry, where the package was silently not installed.
 - **`enable_services` errors give the right fix.** A unit from the rootfs,
   such as `systemd-networkd.service`, still fails the build. The error now
-  says it is a rootfs unit and gives the overlay link to ship, for each
-  `WantedBy=` target of the rootfs unit. A unit with no `WantedBy=` or
-  `RequiredBy=` now gets the drop-in path that can add one, and the error no
-  longer claims an `[Install]` section the unit does not have. The schema
-  text for `enable_services` now says what the build can enable.
+  says that rootfs units are not supported yet. As a workaround, it gives
+  the overlay link to ship for each `WantedBy=` and `RequiredBy=` target of
+  the rootfs unit, and warns that nothing checks that the rootfs provides
+  the unit. A unit with no `WantedBy=` or `RequiredBy=` now gets the drop-in
+  path that can add one, and the error no longer claims an `[Install]`
+  section the unit does not have. The schema text for `enable_services` now
+  says only what the build supports.
+- **`enable_services` finds more units and reads `[Install]` as systemd
+  does.** Unit and drop-in paths that go through absolute symlinks now
+  resolve inside the sysroot, not in the build container. An empty
+  `WantedBy=` or `RequiredBy=` clears the targets set before it, and a key
+  with whitespace before it or around the `=` is read.
 
 ## [1.2.0] - 2026-11-19
 
