@@ -875,6 +875,13 @@ impl KernelConfig {
     }
 }
 
+/// Result of [`Config::runtime_kernel_selection`].
+#[derive(Debug, Clone)]
+pub struct KernelSelection {
+    /// The runtime's kernel block, `None` when it declares none.
+    pub config: Option<KernelConfig>,
+}
+
 /// A kernel reference on a runtime: either a name pointing at a top-level
 /// `kernel.<name>` definition, or an inline anonymous override.
 ///
@@ -968,6 +975,11 @@ pub struct RuntimeConfig {
 #[serde(deny_unknown_fields)]
 pub struct ContainerConfig {
     pub privileged: Option<bool>,
+    /// Bind the host's `/dev` live, so a device that appears or changes
+    /// identity after the container starts (a board re-enumerating out of
+    /// USB recovery, its later mass-storage export) is still visible.
+    /// `--privileged` alone only copies `/dev` as it was at container start.
+    pub live_devices: Option<bool>,
     pub network_mode: Option<String>,
     pub volumes: Option<Vec<String>>,
     pub devices: Option<Vec<String>>,
@@ -984,7 +996,13 @@ impl ContainerConfig {
             Some(true) => args.push("--privileged".to_string()),
             // Spelled out, so it overrides an earlier `--privileged` in a merge.
             Some(false) => args.push("--privileged=false".to_string()),
+            // A `/dev` bind shows the device nodes, but docker's device cgroup
+            // still denies opening block and USB devices without this.
+            None if self.live_devices == Some(true) => args.push("--privileged".to_string()),
             None => {}
+        }
+        if self.live_devices == Some(true) {
+            args.extend(["-v".to_string(), "/dev:/dev".to_string()]);
         }
         if let Some(network) = &self.network_mode {
             args.push(format!("--network={network}"));
@@ -1017,81 +1035,87 @@ impl ContainerConfig {
             return args.clone();
         };
         let args = args.clone().unwrap_or_default();
-        // Walk every argument of every entry, as the entries are split for
-        // docker, so a value in the next entry still pairs with its flag.
-        let tokens: Vec<(usize, String)> = args
-            .iter()
-            .enumerate()
-            .flat_map(|(i, entry)| {
-                crate::utils::container::SdkContainer::parse_container_arg(entry)
-                    .into_iter()
-                    .map(move |token| (i, token))
-            })
-            .collect();
-        let mut replaced = vec![false; tokens.len()];
+        let tokens = entry_tokens(&args, false, 'v');
+        let mut gone = vec![false; tokens.len()];
         let mut k = 0;
         while k < tokens.len() {
-            let token = tokens[k].1.as_str();
-            let (flag, inline) = match token.split_once('=') {
-                Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
-                _ if token.starts_with("-v") && token.len() > 2 => ("-v", Some(&token[2..])),
-                _ => (token, None),
-            };
-            let value = inline.or(tokens.get(k + 1).map(|(_, t)| t.as_str()));
-            let (hit, valued) = match flag {
+            let flag = flag_at(&tokens, k);
+            let value = flag.value;
+            let (hit, valued) = match flag.name {
                 "--privileged" => (block.privileged.is_some(), false),
                 "--network" | "--net" => (block.network_mode.is_some(), true),
                 "-v" | "--volume" => (value.is_some_and(|v| block.mounts_on(v)), true),
+                "--mount" => (
+                    value.is_some_and(|v| block.live_devices.is_some() && mount_spec_onto_dev(v)),
+                    true,
+                ),
                 _ => (false, false),
             };
-            let width = if valued && inline.is_none() { 2 } else { 1 };
+            let end = (k + flag.span(valued)).min(tokens.len());
             if hit {
-                let end = (k + width).min(tokens.len());
-                replaced[k..end].fill(true);
-            }
-            k += if hit { width } else { 1 };
-        }
-        // An entry nothing was taken from stays exactly as written.
-        let mut kept = Vec::new();
-        for (i, entry) in args.iter().enumerate() {
-            let mine = || {
-                tokens
-                    .iter()
-                    .zip(&replaced)
-                    .filter(move |((at, _), _)| *at == i)
-            };
-            if mine().all(|(_, gone)| !gone) {
-                kept.push(entry.clone());
-                continue;
-            }
-            let rest: Vec<String> = mine()
-                .filter(|(_, gone)| !**gone)
-                .map(|((_, token), _)| atom(token))
-                .collect();
-            if !rest.is_empty() {
-                kept.push(rest.join(" "));
+                gone[k..end].fill(true);
+                k = end;
+            } else {
+                k += 1;
             }
         }
+        let mut kept = rebuild_entries(&args, &tokens, &gone, false);
         kept.extend(block.to_args());
         Some(kept)
     }
 
-    /// Whether one of the block's volumes mounts where `volume` does.
+    /// Whether one of the block's volumes, or its `live_devices`, mounts
+    /// where `volume` does.
     fn mounts_on(&self, volume: &str) -> bool {
         let target = |v: &str| v.split(':').nth(1).map(str::to_string);
         target(volume).is_some_and(|t| {
-            self.volumes
-                .iter()
-                .flatten()
-                .any(|v| target(v).as_ref() == Some(&t))
+            // Either setting of `live_devices` owns the `/dev` mount, so
+            // `false` can strip a hand-written one without adding its own.
+            (self.live_devices.is_some() && path_is_dev(&t))
+                || self
+                    .volumes
+                    .iter()
+                    .flatten()
+                    .any(|v| target(v).as_ref() == Some(&t))
         })
     }
+}
+
+/// Whether a mount target is the container's `/dev`. Docker cleans the target
+/// path, so compare it cleaned: `/dev/`, `//dev`, `/./dev` and `/x/../dev` are
+/// all `/dev`.
+pub(crate) fn path_is_dev(target: &str) -> bool {
+    let mut parts = Vec::new();
+    for c in target.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    parts == ["dev"]
+}
+
+/// Whether a `--mount` spec mounts onto the container's `/dev`. Docker reads
+/// the spec as CSV with case-insensitive keys.
+pub(crate) fn mount_spec_onto_dev(spec: &str) -> bool {
+    spec.split(',').any(|field| {
+        let field = field.trim_matches('"');
+        field.split_once('=').is_some_and(|(key, t)| {
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "target" | "dst" | "destination"
+            ) && path_is_dev(t)
+        })
+    })
 }
 
 /// One argument as a `container_args` entry. The entries are split on spaces
 /// outside double quotes, and a bare `"` toggles quoting, so a value with
 /// either is quoted, its quotes and backslashes escaped as in a shell.
-fn atom(value: &str) -> String {
+pub(crate) fn atom(value: &str) -> String {
     if !value.contains(|c: char| c.is_whitespace() || c == '"') {
         return value.to_string();
     }
@@ -1099,7 +1123,152 @@ fn atom(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// Split a short-flag cluster that ends in the value flag `-<letter>` into its
+/// boolean flags and that flag with the rest of the token: `-itv` into `-i`,
+/// `-t` and `-v`, `-ieK=V` into `-i` and `-eK=V`. Only the boolean short flags
+/// docker takes without a value may precede the letter; any other letter
+/// (`-p`, `-w`) takes the rest of the token as its own operand, so such a token
+/// is not a cluster. `None` when the token is not one.
+pub(crate) fn unpack_cluster(tok: &str, letter: char) -> Option<(Vec<String>, String)> {
+    const BOOL_SHORT: &str = "dPqit";
+    let rest = tok
+        .strip_prefix('-')
+        .filter(|r| !r.starts_with('-') && !r.is_empty())?;
+    let at = rest.find(letter)?;
+    let flags = &rest[..at];
+    (!flags.is_empty() && flags.chars().all(|c| BOOL_SHORT.contains(c))).then(|| {
+        (
+            flags.chars().map(|c| format!("-{c}")).collect(),
+            format!("-{}", &rest[at..]),
+        )
+    })
+}
+
+/// Every argument of every `container_args` entry as docker gets them, each
+/// tagged with its entry's index, so a flag's value in the next entry still
+/// pairs with it. `tokenized` says each entry is already one argument, which
+/// is not split again (it may hold spaces). Short-flag clusters ending in
+/// `cluster` are unpacked, so `-itv /dev:/dev` reads as `-i -t -v /dev:/dev`.
+pub(crate) fn entry_tokens(
+    args: &[String],
+    tokenized: bool,
+    cluster: char,
+) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (i, entry) in args.iter().enumerate() {
+        let split = if tokenized {
+            vec![entry.clone()]
+        } else {
+            crate::utils::container::SdkContainer::parse_container_arg(entry)
+        };
+        for token in split {
+            match unpack_cluster(&token, cluster) {
+                Some((flags, last)) => out.extend(flags.into_iter().chain([last]).map(|t| (i, t))),
+                None => out.push((i, token)),
+            }
+        }
+    }
+    out
+}
+
+/// A flag read from the token at some index, and its operand.
+pub(crate) struct Flag<'a> {
+    pub name: &'a str,
+    /// The attached operand (`--name=V`, `-vV`, `-v=V`), else the next token.
+    pub value: Option<&'a str>,
+    inline: bool,
+}
+
+impl Flag<'_> {
+    /// Tokens the flag takes up, given whether it takes an operand.
+    pub fn span(&self, valued: bool) -> usize {
+        if valued && !self.inline {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Read the flag at `tokens[k]`: `--name=V`, the value flags `-v` and `-e`
+/// with an attached operand, or a bare token whose operand is the next one.
+pub(crate) fn flag_at(tokens: &[(usize, String)], k: usize) -> Flag<'_> {
+    let token = tokens[k].1.as_str();
+    if token.starts_with("--") {
+        if let Some((name, value)) = token.split_once('=') {
+            return Flag {
+                name,
+                value: Some(value),
+                inline: true,
+            };
+        }
+    } else {
+        for name in ["-v", "-e"] {
+            if let Some(value) = token.strip_prefix(name).filter(|v| !v.is_empty()) {
+                return Flag {
+                    name,
+                    value: Some(value.strip_prefix('=').unwrap_or(value)),
+                    inline: true,
+                };
+            }
+        }
+    }
+    Flag {
+        name: token,
+        value: tokens.get(k + 1).map(|(_, t)| t.as_str()),
+        inline: false,
+    }
+}
+
+/// The entries left once the tokens marked `gone` are removed. An entry
+/// nothing was taken from stays exactly as written; one that lost some is
+/// rebuilt from the rest, each quoted by [`atom`] (or, when `tokenized`, one
+/// entry per remaining token), and dropped when nothing is left.
+pub(crate) fn rebuild_entries(
+    args: &[String],
+    tokens: &[(usize, String)],
+    gone: &[bool],
+    tokenized: bool,
+) -> Vec<String> {
+    let mut kept = Vec::new();
+    for (i, entry) in args.iter().enumerate() {
+        let mine = || tokens.iter().zip(gone).filter(move |((at, _), _)| *at == i);
+        if mine().all(|(_, g)| !*g) {
+            kept.push(entry.clone());
+            continue;
+        }
+        let rest = mine().filter(|(_, g)| !**g).map(|((_, t), _)| t);
+        if tokenized {
+            kept.extend(rest.cloned());
+        } else {
+            let rest: Vec<String> = rest.map(|t| atom(t)).collect();
+            if !rest.is_empty() {
+                kept.push(rest.join(" "));
+            }
+        }
+    }
+    kept
+}
+
 impl SdkConfig {
+    /// `live_devices` binds the host's `/dev` into the container, which only
+    /// a provision profile may ask for: under `sdk.container` it would reach
+    /// every `install`, `build` and `sdk run` container.
+    pub(crate) fn reject_live_devices(&self) -> Result<()> {
+        if self
+            .container
+            .as_ref()
+            .is_some_and(|c| c.live_devices.is_some())
+        {
+            anyhow::bail!(
+                "sdk.container.live_devices is not allowed: it binds the host's /dev into the \
+                 container and applies only to provisioning. Set it under \
+                 provision_profiles.<name>.container instead"
+            );
+        }
+        Ok(())
+    }
+
     /// `container_args` followed by the `container` block.
     pub fn all_container_args(&self) -> Option<Vec<String>> {
         ContainerConfig::with_args(&self.container_args, &self.container)
@@ -2778,6 +2947,7 @@ impl Config {
         // up plaintext from config asking for encryption.
         config.validate_runtime_refs()?;
         config.validate_rubicon()?;
+        config.validate_sdk_container()?;
 
         // Promote config-file repo TLS settings (distro.repo.ca / tls_verify) to the process
         // env so the container env-builders pick them up the same as the env-var form.
@@ -4427,6 +4597,55 @@ impl Config {
         Ok(Some(kernel_config))
     }
 
+    /// [`Self::get_kernel_config_from_runtime`] for a named runtime: every
+    /// error carries the runtime name so a failure reads the same wherever
+    /// the lookup runs. Callers propagate it rather than treating an invalid
+    /// kernel block as an absent one.
+    pub fn runtime_kernel_selection(
+        runtime_name: &str,
+        merged_runtime: &serde_yaml::Value,
+        top_level_kernels: Option<&HashMap<String, KernelConfig>>,
+    ) -> Result<KernelSelection> {
+        let config = Self::get_kernel_config_from_runtime(merged_runtime, top_level_kernels)
+            .map_err(|e| {
+                // `{e:#}` keeps the cause chain: a parse failure is wrapped in
+                // a context, and `to_string` would print only the context.
+                let msg = format!("{e:#}");
+                // A block with neither `package` nor `compile` installs no
+                // kernel image, so say how to fix it. Matched on the
+                // validate() text, which is kept stable for this purpose.
+                if msg.contains("either 'package' or 'compile' must be set") {
+                    anyhow::anyhow!(
+                        "runtime '{runtime_name}': {msg}; add `package:` (for example \
+                         `package: kernel-image`) or `compile:`"
+                    )
+                } else {
+                    anyhow::anyhow!("runtime '{runtime_name}': {msg}")
+                }
+            })?;
+        Ok(KernelSelection { config })
+    }
+
+    /// The top-level `kernel.package` that `merged_runtime` leaves uninstalled.
+    ///
+    /// A runtime installs a kernel image only through its own `kernel:` entry;
+    /// the top-level block is reached by reference, never inherited. A runtime
+    /// with no entry silently skips the package while the top-level version
+    /// still pins kernel-versioned packages, so callers warn with this name.
+    /// `merged_runtime` is the target-merged value, so a `kernel:` inside a
+    /// `target-<t>:` block counts as set.
+    pub fn ignored_top_level_kernel_package(
+        &self,
+        merged_runtime: &serde_yaml::Value,
+    ) -> Option<String> {
+        let package = self.kernel_default()?.package.as_ref()?;
+        match merged_runtime.get("kernel") {
+            None => Some(package.clone()),
+            Some(v) if v.is_null() => Some(package.clone()),
+            Some(_) => None,
+        }
+    }
+
     /// Get all runtime names defined in the configuration
     ///
     /// Returns a sorted list of runtime names from the `runtimes` section.
@@ -4717,6 +4936,10 @@ impl Config {
         let mut map = self.runtimes.take().unwrap_or_default();
         map.insert("default".to_string(), synth);
         self.runtimes = Some(map);
+    }
+
+    pub fn validate_sdk_container(&self) -> Result<()> {
+        self.sdk.iter().try_for_each(SdkConfig::reject_live_devices)
     }
 
     /// Check Rubicon run profiles and the provision profiles' references to
@@ -7600,6 +7823,7 @@ impl Config {
             }
         }
 
+        merged_config.reject_live_devices()?;
         Ok(merged_config)
     }
 
@@ -8147,8 +8371,133 @@ pub fn find_active_compile_sections(
     Ok(active_sections)
 }
 
+/// Find the `sdk.compile` section names that `find_active_compile_sections`
+/// does not select for the same arguments, and that no active extension's
+/// target-merged `packages` names either, sorted.
+///
+/// `avocado build` only runs the active sections, so these are the ones a user
+/// may have written expecting them to run.
+pub fn find_unreferenced_compile_sections(
+    config: &Config,
+    parsed: &serde_yaml::Value,
+    active_extensions: &std::collections::HashSet<String>,
+    target: &str,
+    config_path: &str,
+    requested_runtime: Option<&str>,
+) -> Result<Vec<String>> {
+    let Some(declared) = parsed
+        .get("sdk")
+        .and_then(|s| s.get("compile"))
+        .and_then(|c| c.as_mapping())
+    else {
+        return Ok(Vec::new());
+    };
+
+    let mut active: std::collections::HashSet<String> = find_active_compile_sections(
+        config,
+        parsed,
+        active_extensions,
+        target,
+        config_path,
+        requested_runtime,
+    )?
+    .into_iter()
+    .collect();
+
+    // `find_active_compile_sections` reads each extension's raw `packages`,
+    // but ext build runs the compile sections of the target-merged extension.
+    // A reference only a target override carries would be reported as unused
+    // and then run, so count what the merged extension names too. A failed
+    // merge adds nothing: this helper only warns.
+    for ext_name in active_extensions {
+        let merged = config
+            .get_merged_ext_config(ext_name, target, config_path)
+            .ok()
+            .flatten();
+        let packages = merged
+            .as_ref()
+            .and_then(|m| m.get("packages"))
+            .and_then(|p| p.as_mapping());
+        for (_name, spec) in packages.into_iter().flatten() {
+            if let Some(section) = spec.get("compile").and_then(|c| c.as_str()) {
+                active.insert(section.to_string());
+            }
+        }
+    }
+
+    let mut unreferenced: Vec<String> = declared
+        .keys()
+        .filter_map(|k| k.as_str())
+        .filter(|name| !active.contains(*name))
+        .map(String::from)
+        .collect();
+    unreferenced.sort();
+    Ok(unreferenced)
+}
+
 #[cfg(test)]
 mod tests {
+    /// `ContainerConfig::with_args` for a block that owns `/dev` (`live_devices`
+    /// set to false adds nothing and strips every mount onto `/dev`).
+    fn dev_filter(entries: &[&str]) -> Vec<String> {
+        let block = super::ContainerConfig {
+            live_devices: Some(false),
+            ..Default::default()
+        };
+        let args = entries.iter().map(|s| s.to_string()).collect();
+        super::ContainerConfig::with_args(&Some(args), &Some(block)).unwrap()
+    }
+
+    /// A `/dev` bind written inside a short-flag cluster is still a bind, so
+    /// `live_devices` owns it too.
+    #[test]
+    fn with_args_strips_a_dev_mount_inside_a_short_flag_cluster() {
+        for (input, want) in [
+            (&["-itv /dev:/dev"][..], &["-i -t"][..]),
+            (&["-diiv", "/dev:/dev"], &["-d -i -i"]),
+            (&["-itv/dev:/dev"], &["-i -t"]),
+            (&["-itv /dev:/x"], &["-itv /dev:/x"]),
+        ] {
+            assert_eq!(dev_filter(input), want, "{input:?}");
+        }
+    }
+
+    /// Pins what the `container_args` merge does to a `/dev` mount in each
+    /// spelling, so the shared argv matcher keeps it.
+    #[test]
+    fn with_args_dev_mount_table() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["-v /dev:/dev"], &[]),
+            (&["-v", "/dev:/dev"], &[]),
+            (&["-v=/dev:/dev"], &[]),
+            (&["-v/dev:/dev"], &[]),
+            (&["--volume /dev:/dev"], &[]),
+            (&["--volume=/dev:/dev"], &[]),
+            (&["-v /host:/dev/"], &[]),
+            (&["-v /dev:/x"], &["-v /dev:/x"]),
+            (&["-v /dev"], &["-v /dev"]),
+            (&["--mount type=bind,source=/dev,target=/dev"], &[]),
+            (&["--mount=type=bind,source=/dev,destination=/dev/"], &[]),
+            (&["--mount \"type=bind,TARGET=/dev\""], &[]),
+            (
+                &["--mount type=bind,source=/dev,target=/x"],
+                &["--mount type=bind,source=/dev,target=/x"],
+            ),
+            (&["-v /dev:/dev -e \"X=a b\""], &["-e \"X=a b\""]),
+            (
+                &["--privileged -v /dev:/dev --cap-add SYS_ADMIN"],
+                &["--privileged --cap-add SYS_ADMIN"],
+            ),
+            (&["-v /dev:/dev", "-v /home:/home"], &["-v /home:/home"]),
+            (&["-e A=1", "-v", "/dev:/dev"], &["-e A=1"]),
+            (&["-v"], &["-v"]),
+            (&[""], &[""]),
+            (&[], &[]),
+        ];
+        for (input, want) in cases {
+            assert_eq!(dev_filter(input), *want, "{input:?}");
+        }
+    }
 
     /// `avocado.yaml` is `--config`'s own default and carries no directory
     /// component, so `Path::parent()` answers `Some("")` rather than `None`
@@ -8842,6 +9191,140 @@ extensions:
             .unwrap()
     }
 
+    fn unreferenced_compile_sections_for(
+        config_content: &str,
+        active_extensions: &[&str],
+    ) -> Vec<String> {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(config_content.as_bytes()).unwrap();
+        temp_file.flush().unwrap();
+        let path = temp_file.path().to_string_lossy().to_string();
+        let config = Config::load(temp_file.path()).unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(config_content).unwrap();
+        let exts = active_extensions.iter().map(|e| e.to_string()).collect();
+        find_unreferenced_compile_sections(&config, &parsed, &exts, "qemux86-64", &path, None)
+            .unwrap()
+    }
+
+    #[test]
+    fn unreferenced_compile_sections_section_used_by_an_active_extension_is_not_listed() {
+        let config = r#"
+extensions:
+  app:
+    version: "1.0.0"
+    packages:
+      app-lib:
+        compile: app-lib
+sdk:
+  image: "docker.io/avocadolinux/sdk:edge"
+  compile:
+    app-lib:
+      compile: app-lib.sh
+"#;
+        assert!(unreferenced_compile_sections_for(config, &["app"]).is_empty());
+    }
+
+    #[test]
+    fn unreferenced_compile_sections_section_used_by_an_extension_target_override_is_not_listed() {
+        // Ext build reads the target-merged extension, so a compile reference
+        // that only the target override carries still runs.
+        let config = r#"
+extensions:
+  app:
+    version: "1.0.0"
+    qemux86-64:
+      packages:
+        app-lib:
+          compile: app-lib
+          install: app-lib-install.sh
+sdk:
+  image: "docker.io/avocadolinux/sdk:edge"
+  compile:
+    app-lib:
+      compile: app-lib.sh
+    unused:
+      compile: unused.sh
+"#;
+        assert_eq!(
+            unreferenced_compile_sections_for(config, &["app"]),
+            vec!["unused".to_string()]
+        );
+    }
+
+    #[test]
+    fn unreferenced_compile_sections_section_used_by_a_runtime_kernel_compile_is_not_listed() {
+        let config = r#"
+runtimes:
+  dev:
+    kernel:
+      compile: kernel
+      install: kernel-install.sh
+sdk:
+  image: "docker.io/avocadolinux/sdk:edge"
+  compile:
+    kernel:
+      compile: kernel-compile.sh
+"#;
+        assert!(unreferenced_compile_sections_for(config, &[]).is_empty());
+    }
+
+    #[test]
+    fn unreferenced_compile_sections_section_used_by_a_runtime_package_compile_is_not_listed() {
+        let config = r#"
+runtimes:
+  dev:
+    packages:
+      uboot:
+        compile: uboot
+        install: uboot-install.sh
+sdk:
+  image: "docker.io/avocadolinux/sdk:edge"
+  compile:
+    uboot:
+      compile: uboot-compile.sh
+"#;
+        assert!(unreferenced_compile_sections_for(config, &[]).is_empty());
+    }
+
+    #[test]
+    fn unreferenced_compile_sections_unused_section_is_listed() {
+        let config = r#"
+runtimes:
+  dev:
+    kernel:
+      compile: kernel
+      install: kernel-install.sh
+sdk:
+  image: "docker.io/avocadolinux/sdk:edge"
+  compile:
+    zeta:
+      compile: zeta.sh
+    kernel:
+      compile: kernel-compile.sh
+    alpha:
+      compile: alpha.sh
+"#;
+        assert_eq!(
+            unreferenced_compile_sections_for(config, &[]),
+            vec!["alpha".to_string(), "zeta".to_string()]
+        );
+    }
+
+    #[test]
+    fn unreferenced_compile_sections_no_sdk_compile_is_empty() {
+        let config = r#"
+runtimes:
+  dev:
+    extensions: [app]
+extensions:
+  app:
+    version: "1.0.0"
+sdk:
+  image: "docker.io/avocadolinux/sdk:edge"
+"#;
+        assert!(unreferenced_compile_sections_for(config, &["app"]).is_empty());
+    }
+
     /// `install -r prod -t qemux86-64`, where only `dev` builds for that
     /// target, is an error rather than every extension in the file.
     #[test]
@@ -9462,6 +9945,164 @@ provision_profiles:
             .merge_provision_container_args(Some("safe"), None)
             .unwrap();
         assert_eq!(merged, ["--privileged=false"]);
+    }
+
+    fn merged_profile_args(yaml: &str) -> Option<Vec<String>> {
+        Config::load_from_str(yaml)
+            .unwrap()
+            .merge_provision_container_args(Some("flash"), None)
+    }
+
+    #[test]
+    fn a_profile_without_live_devices_gains_no_dev_mount() {
+        let merged = merged_profile_args(
+            r#"
+provision_profiles:
+  flash:
+    container:
+      network_mode: host
+"#,
+        );
+        assert_eq!(merged.unwrap(), ["--network=host"]);
+    }
+
+    #[test]
+    fn live_devices_true_binds_the_host_dev_directory() {
+        let merged = merged_profile_args(
+            r#"
+provision_profiles:
+  flash:
+    container:
+      live_devices: true
+"#,
+        );
+        // The /dev bind alone leaves block and USB devices unopenable: docker's
+        // device cgroup denies them without `--privileged`.
+        assert_eq!(merged.unwrap(), ["--privileged", "-v", "/dev:/dev"]);
+    }
+
+    #[test]
+    fn live_devices_true_keeps_an_explicit_privileged_setting() {
+        let merged = merged_profile_args(
+            r#"
+provision_profiles:
+  flash:
+    container:
+      privileged: false
+      live_devices: true
+"#,
+        );
+        assert_eq!(merged.unwrap(), ["--privileged=false", "-v", "/dev:/dev"]);
+    }
+
+    /// Every spelling docker reads as a mount onto `/dev` is one mount, so
+    /// `live_devices` owns it: `true` leaves a single mount, `false` none.
+    const DEV_MOUNT_SPELLINGS: [&str; 4] = [
+        "-v /dev:/dev/",
+        "-v //dev:/./dev",
+        "--mount type=bind,source=/dev,target=/dev",
+        "--mount=type=bind,source=/dev,destination=/dev/",
+    ];
+
+    #[test]
+    fn live_devices_true_replaces_every_spelling_of_a_dev_mount() {
+        for spelling in DEV_MOUNT_SPELLINGS {
+            let yaml = format!(
+                "sdk:\n  container_args: [\"{spelling}\"]\nprovision_profiles:\n  flash:\n    container:\n      live_devices: true\n"
+            );
+            assert_eq!(
+                merged_profile_args(&yaml).unwrap(),
+                ["--privileged", "-v", "/dev:/dev"],
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_devices_false_strips_every_spelling_of_a_dev_mount() {
+        for spelling in DEV_MOUNT_SPELLINGS {
+            let yaml = format!(
+                "sdk:\n  container_args: [\"--init\", \"{spelling}\"]\nprovision_profiles:\n  flash:\n    container:\n      live_devices: false\n"
+            );
+            assert_eq!(
+                merged_profile_args(&yaml).unwrap(),
+                ["--init"],
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_devices_is_rejected_under_sdk_container() {
+        let config = Config::load_from_str("sdk:\n  container:\n    live_devices: true\n").unwrap();
+        let err = config.validate_sdk_container().unwrap_err().to_string();
+        assert!(err.contains("sdk.container.live_devices"), "{err}");
+        assert!(err.contains("provision_profiles"), "{err}");
+    }
+
+    #[test]
+    fn live_devices_false_is_rejected_under_sdk_container_too() {
+        let config =
+            Config::load_from_str("sdk:\n  container:\n    live_devices: false\n").unwrap();
+        assert!(config.validate_sdk_container().is_err());
+    }
+
+    #[test]
+    fn an_sdk_container_without_live_devices_is_accepted() {
+        let config = Config::load_from_str("sdk:\n  container:\n    privileged: true\n").unwrap();
+        config.validate_sdk_container().unwrap();
+    }
+
+    #[test]
+    fn a_target_override_cannot_set_live_devices_on_the_sdk_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("avocado.yaml");
+        std::fs::write(
+            &path,
+            "sdk:\n  image: i\n  qemux86-64:\n    container:\n      live_devices: true\n",
+        )
+        .unwrap();
+        let config = Config::load(path.to_str().unwrap()).unwrap();
+        let err = config
+            .get_merged_sdk_config("qemux86-64", path.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("provision_profiles"), "{err}");
+    }
+
+    #[test]
+    fn live_devices_true_beside_a_container_args_dev_mount_leaves_one_mount() {
+        let merged = merged_profile_args(
+            r#"
+sdk:
+  container_args: ["-v /dev:/dev"]
+provision_profiles:
+  flash:
+    container_args: ["--volume", "/dev:/dev"]
+    container:
+      live_devices: true
+"#,
+        )
+        .unwrap();
+        assert_eq!(merged, ["--privileged", "-v", "/dev:/dev"]);
+    }
+
+    #[test]
+    fn live_devices_false_strips_a_container_args_dev_mount_and_emits_nothing() {
+        let merged = merged_profile_args(
+            r#"
+sdk:
+  container_args: ["--init", "-v /dev:/dev", "-v /dev/bus/usb:/dev/bus/usb"]
+provision_profiles:
+  flash:
+    container_args: ["--volume=/dev:/dev"]
+    container:
+      live_devices: false
+"#,
+        )
+        .unwrap();
+        // Only the whole-/dev mount goes; a narrower mount under it stays.
+        assert_eq!(merged, ["--init", "-v /dev/bus/usb:/dev/bus/usb"]);
     }
 
     #[test]
@@ -13957,6 +14598,218 @@ packages:
     }
 
     #[test]
+    fn characterize_kernel_version_only_block_fails_validation() {
+        let yaml: serde_yaml::Value = serde_yaml::from_str(
+            r#"
+kernel:
+  version: '6.8.*'
+"#,
+        )
+        .unwrap();
+
+        let err = Config::get_kernel_config_from_runtime(&yaml, None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("either 'package' or 'compile' must be set"),
+            "unexpected error: {err}"
+        );
+    }
+
+    fn runtime_with_kernel(kernel_yaml: &str) -> serde_yaml::Value {
+        serde_yaml::from_str(&format!("kernel:\n{kernel_yaml}")).unwrap()
+    }
+
+    fn config_with_top_level_kernel(extra: &str) -> Config {
+        Config::load_from_yaml_str(&format!(
+            "kernel:\n  package: kernel-image\n  version: '6.8.*'\n{extra}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn ignored_top_level_kernel_package_runtime_without_kernel_returns_the_package() {
+        let config = config_with_top_level_kernel("runtimes:\n  dev: {}\n");
+        let merged: serde_yaml::Value = serde_yaml::from_str("packages: {}").unwrap();
+        assert_eq!(
+            config.ignored_top_level_kernel_package(&merged).as_deref(),
+            Some("kernel-image")
+        );
+    }
+
+    #[test]
+    fn ignored_top_level_kernel_package_null_kernel_returns_the_package() {
+        let config = config_with_top_level_kernel("runtimes:\n  dev: {}\n");
+        let merged: serde_yaml::Value = serde_yaml::from_str("kernel: null").unwrap();
+        assert_eq!(
+            config.ignored_top_level_kernel_package(&merged).as_deref(),
+            Some("kernel-image")
+        );
+    }
+
+    #[test]
+    fn ignored_top_level_kernel_package_named_reference_returns_none() {
+        let config = config_with_top_level_kernel("runtimes:\n  dev:\n    kernel: default\n");
+        let merged: serde_yaml::Value = serde_yaml::from_str("kernel: default").unwrap();
+        assert_eq!(config.ignored_top_level_kernel_package(&merged), None);
+    }
+
+    #[test]
+    fn ignored_top_level_kernel_package_inline_block_returns_none() {
+        let config = config_with_top_level_kernel("runtimes:\n  dev: {}\n");
+        let merged = runtime_with_kernel("  package: other-kernel\n");
+        assert_eq!(config.ignored_top_level_kernel_package(&merged), None);
+    }
+
+    #[test]
+    fn ignored_top_level_kernel_package_kernel_in_a_target_block_returns_none() {
+        let yaml = "kernel:\n  package: kernel-image\nruntimes:\n  dev:\n    packages:\n      avocado-runtime: '*'\n    target-qemux86-64:\n      kernel:\n        package: other-kernel\n";
+        let config = Config::load_from_yaml_str(yaml).unwrap();
+        let file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
+        std::fs::write(file.path(), yaml).unwrap();
+        let path = file.path().to_str().unwrap();
+
+        let on_target = config
+            .get_merged_runtime_config("dev", "qemux86-64", path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.ignored_top_level_kernel_package(&on_target), None);
+
+        // Another target has no kernel entry, so the package is ignored there.
+        let off_target = config
+            .get_merged_runtime_config("dev", "qemuarm64", path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            config
+                .ignored_top_level_kernel_package(&off_target)
+                .as_deref(),
+            Some("kernel-image")
+        );
+    }
+
+    #[test]
+    fn ignored_top_level_kernel_package_no_top_level_package_returns_none() {
+        let config =
+            Config::load_from_yaml_str("kernel:\n  version: '6.8.*'\nruntimes:\n  dev: {}\n")
+                .unwrap();
+        let merged: serde_yaml::Value = serde_yaml::from_str("packages: {}").unwrap();
+        assert_eq!(config.ignored_top_level_kernel_package(&merged), None);
+
+        let no_kernel = Config::load_from_yaml_str("runtimes:\n  dev: {}\n").unwrap();
+        assert_eq!(no_kernel.ignored_top_level_kernel_package(&merged), None);
+    }
+
+    #[test]
+    fn ignored_top_level_kernel_package_implicit_default_runtime_returns_none() {
+        let config = config_with_top_level_kernel("default_target: qemux86-64\n");
+        let synthesized = config
+            .runtimes
+            .as_ref()
+            .and_then(|m| m.get("default"))
+            .expect("implicit default runtime");
+        let merged = serde_yaml::to_value(synthesized).unwrap();
+        assert_eq!(config.ignored_top_level_kernel_package(&merged), None);
+    }
+
+    #[test]
+    fn runtime_kernel_selection_package_and_compile_is_an_error_naming_the_runtime() {
+        let rt = runtime_with_kernel("  package: kernel-image\n  compile: k\n  install: i.sh\n");
+        let err = Config::runtime_kernel_selection("dev", &rt, None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "runtime 'dev': Validation error: kernel config: 'package' and 'compile' are mutually exclusive"
+        );
+    }
+
+    #[test]
+    fn runtime_kernel_selection_compile_without_install_is_an_error() {
+        let rt = runtime_with_kernel("  compile: k\n");
+        let err = Config::runtime_kernel_selection("dev", &rt, None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "runtime 'dev': Validation error: kernel config: 'compile' requires 'install' to be set"
+        );
+    }
+
+    #[test]
+    fn runtime_kernel_selection_package_block_is_selected() {
+        let rt = runtime_with_kernel("  package: kernel-image\n  version: '6.8.*'\n");
+        let sel = Config::runtime_kernel_selection("dev", &rt, None).unwrap();
+        let kc = sel.config.unwrap();
+        assert_eq!(kc.package.as_deref(), Some("kernel-image"));
+        assert_eq!(kc.version.as_deref(), Some("6.8.*"));
+    }
+
+    #[test]
+    fn runtime_kernel_selection_absent_block_is_none() {
+        let rt: serde_yaml::Value = serde_yaml::from_str("packages: {}").unwrap();
+        let sel = Config::runtime_kernel_selection("dev", &rt, None).unwrap();
+        assert!(sel.config.is_none());
+    }
+
+    #[test]
+    fn runtime_kernel_selection_version_only_block_is_an_error_naming_package() {
+        let rt = runtime_with_kernel("  version: '6.8.*'\n");
+        let err = Config::runtime_kernel_selection("dev", &rt, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("runtime 'dev': "),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("either 'package' or 'compile' must be set"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("add `package:` (for example `package: kernel-image`) or `compile:`"),
+            "unexpected error: {msg}"
+        );
+    }
+    #[test]
+    fn runtime_kernel_selection_parse_error_keeps_the_serde_reason() {
+        let rt = runtime_with_kernel("  package: [kernel-image, other]\n");
+        let err = Config::runtime_kernel_selection("dev", &rt, None).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.starts_with("runtime 'dev': "),
+            "unexpected error: {msg}"
+        );
+        let cause = msg
+            .split_once("Failed to parse kernel configuration: ")
+            .map(|(_, cause)| cause)
+            .unwrap_or_default();
+        assert!(!cause.is_empty(), "the parse cause is missing: {msg}");
+    }
+
+    #[test]
+    fn characterize_kernel_version_only_block_still_pins() {
+        let yaml = r#"
+runtimes:
+  dev:
+    kernel:
+      version: '6.8.*'
+"#;
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        let spec = config.effective_kernel_spec(Some("dev")).unwrap().unwrap();
+        assert!(spec.matches("6.8.12"));
+        assert!(!spec.matches("6.18.35"));
+    }
+
+    #[test]
+    fn characterize_kernel_top_level_package_ignored_by_explicit_runtime() {
+        let yaml = r#"
+kernel:
+  package: kernel-image
+  version: '6.8.*'
+runtimes:
+  dev: {}
+"#;
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        assert!(config.resolve_runtime_kernel("dev").is_none());
+        assert!(config.effective_kernel_spec(Some("dev")).unwrap().is_some());
+    }
+
+    #[test]
     fn test_kernel_config_deserialization_in_runtime() {
         let config_content = r#"
 runtimes:
@@ -15800,6 +16653,7 @@ runtimes:
     // --- Implicit default-runtime synthesis tests (Phase 1d) ---
 
     #[test]
+    #[serial_test::serial] // resolve_runtime reads AVOCADO_RUNTIME, which other tests set
     fn test_synthesize_implicit_default_runtime_when_zero_runtimes_and_singletons_present() {
         let yaml = r#"
 default_target: qemux86-64

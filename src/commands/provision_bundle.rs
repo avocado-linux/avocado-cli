@@ -44,8 +44,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::commands::runtime::provision::{
+    host_mounts_export_applies, insert_provision_host_mounts_env,
+};
 use crate::utils::config::{ComposedConfig, Config, ProvisionRubicon, RubiconStep};
-use crate::utils::container::{RunConfig, SdkContainer};
+use crate::utils::container::{is_docker_desktop, is_vm_routing_active, RunConfig, SdkContainer};
 use crate::utils::output::{print_info, print_success, OutputLevel};
 
 pub const FORMAT: u32 = 2;
@@ -374,6 +377,64 @@ set +f
         small_tar = SMALL_TAR,
         stage = stage_dir(runtime, target),
     )
+}
+
+/// The provisioning-script container's args for a bundle replay.
+///
+/// Derived the same way the live `runtime provision` call site derives
+/// `primes_docker`: resolve the bundled runtime's own merged entry, collect
+/// its extension names, then check whether any of them declare a
+/// `docker_images` to prime. A missing runtime entry is an inconsistent
+/// bundle (this is the bundle's own avocado.yaml, naming the runtime it was
+/// packed for), so it is an error naming the runtime, not a silent "primes
+/// no Docker" default - unlike the live path's `unwrap_or_default()`, which
+/// is fine there because the live path already has a valid, loaded project.
+///
+/// `provision_container_args` also runs `strip_cli_owned_provision_env`, as
+/// `runtime provision` does: container args come after the generated `-e`
+/// flags and would win, so a bundled profile setting a CLI-owned env var
+/// (such as `AVOCADO_PROVISION_HOST_MOUNTS`) must not reach the container.
+/// Then the read-only bind of the host mount table copy, when one was taken.
+fn replay_container_args(
+    composed: &ComposedConfig,
+    meta: &BundleMeta,
+    profile: Option<&str>,
+    host_mounts_bind: Option<String>,
+    usb_view: Option<&str>,
+) -> Result<Option<Vec<String>>> {
+    let merged_runtime = composed
+        .config
+        .get_merged_runtime_config(&meta.runtime, &meta.target, &composed.config_path)?
+        .with_context(|| {
+            format!(
+                "bundle's own avocado.yaml has no runtime '{}' - the bundle is inconsistent",
+                meta.runtime
+            )
+        })?;
+    let ext_names = crate::commands::runtime::var_image::runtime_extension_names(
+        composed,
+        &merged_runtime,
+        &meta.target,
+    )?;
+    let primes_docker = !crate::commands::runtime::var_image::docker_images(
+        &composed.config,
+        &composed.merged_value,
+        &ext_names,
+        &meta.target,
+    )
+    .is_empty();
+    let mut args = crate::commands::runtime::provision::checked_provision_container_args(
+        &composed.config,
+        profile,
+        None,
+        primes_docker,
+        usb_view,
+    )?;
+    if let Some(bind) = host_mounts_bind {
+        args.get_or_insert_with(Vec::new)
+            .extend(["-v".to_string(), bind]);
+    }
+    Ok(args)
 }
 
 /// A replay runs no signing service (the key stays on the packing host), so
@@ -928,11 +989,202 @@ fn carried_feed(meta: &BundleMeta) -> Option<(&str, &str)> {
 
 /// The `sdk install` child's env: the caller's `--env` values, which it needs
 /// for `{{ env.K }}` in the avocado.yaml it reads in its own process, then the
-/// feed the bundle carries.
+/// feed the bundle carries, then offline mode when this process is offline
+/// (the child re-reads it from `AVOCADO_OFFLINE`, not from our flag).
 fn sdk_install_env(meta: &BundleMeta) -> HashMap<String, String> {
     let mut env = crate::utils::interpolation::env::flag_overrides();
     env.extend(carried_feed(meta).map(|(k, v)| (k.to_string(), v.to_string())));
+    if crate::utils::offline::is_offline() {
+        env.insert("AVOCADO_OFFLINE".to_string(), "1".to_string());
+    }
     env
+}
+
+/// `path:` feed directories a bundle replay's machine does not have: every
+/// resolved feed whose `kind` is [`crate::utils::feeds::FeedKind::Path`] and
+/// whose `mount` is not currently a directory on disk. `mount` is already an
+/// absolute host path by construction (`resolve_relative()` in `feeds.rs`),
+/// so no further path resolution happens here.
+///
+/// A directory holding an earlier replay's stub also counts as missing, so a
+/// retry still warns and still names the feed in a later failure.
+///
+/// A path occupied by something other than a directory (a plain file, a
+/// broken symlink) matches `!dir.is_dir()` too and is included here - it is
+/// not a true "missing feed", and [`stub_missing_path_feeds`] fails loudly on
+/// it rather than papering over the obstruction.
+fn missing_path_feed_dirs(
+    feeds: &[crate::utils::feeds::ResolvedFeed],
+) -> Vec<&crate::utils::feeds::ResolvedFeed> {
+    feeds
+        .iter()
+        .filter(|f| {
+            f.kind == crate::utils::feeds::FeedKind::Path
+                && f.mount
+                    .as_deref()
+                    .is_some_and(|d| !d.is_dir() || is_stub_feed(d))
+        })
+        .collect()
+}
+
+/// Whether `dir` holds the stub this module writes, judged by its
+/// `repodata/repomd.xml` matching the embedded one byte for byte. A retry in
+/// the same work directory finds the earlier replay's stub this way; any other
+/// `repomd.xml` is a real feed and is never touched.
+fn is_stub_feed(dir: &Path) -> bool {
+    std::fs::read(dir.join("repodata").join(EMPTY_REPODATA[0].0))
+        .is_ok_and(|b| b == EMPTY_REPODATA[0].1)
+}
+
+/// An empty, valid repodata set (`repomd.xml` plus empty `primary`,
+/// `filelists` and `other`), written byte for byte into a stubbed feed so the
+/// replay needs no `createrepo_c` on the host. Generated once with
+/// `createrepo_c --simple-md-filenames --general-compress-type gz
+/// --no-database --revision 0 --set-timestamp-to-revision` over an empty
+/// directory, which makes the bytes deterministic.
+const EMPTY_REPODATA: [(&str, &[u8]); 4] = [
+    (
+        "repomd.xml",
+        include_bytes!("provision_bundle/empty_repodata/repomd.xml"),
+    ),
+    (
+        "primary.xml.gz",
+        include_bytes!("provision_bundle/empty_repodata/primary.xml.gz"),
+    ),
+    (
+        "filelists.xml.gz",
+        include_bytes!("provision_bundle/empty_repodata/filelists.xml.gz"),
+    ),
+    (
+        "other.xml.gz",
+        include_bytes!("provision_bundle/empty_repodata/other.xml.gz"),
+    ),
+];
+
+/// `path` with `.` and `..` components resolved without touching the disk
+/// (the directory may not exist yet, so `canonicalize` is not an option).
+fn lexically_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(c);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Stub an empty feed at each of `missing`'s directories, so `sdk install`'s
+/// dnf run sees a valid (if empty) repo instead of hard-failing on a `path:`
+/// feed directory this replaying machine never had. A package genuinely
+/// needed from it still fails loudly later, through dnf's own resolution -
+/// `feeds.rs`'s own materialization check is untouched for every other
+/// caller.
+///
+/// A feed whose directory resolves outside `cwd` is refused, and nothing is
+/// created for any feed in that case: the bundle does not rewrite
+/// `repos.*.path`, so an absolute or `../` path would otherwise make the
+/// replay (often root on a hub) create directories on a shared path and hide
+/// a config mistake from other projects pointing at it.
+///
+/// The stub is created at the lexically cleaned path, and no directory on the
+/// way from `cwd` to it may be a symlink ([`refuse_symlinks_under`]):
+/// `create_dir_all` follows symlinks, so a `feeds -> /elsewhere` link would
+/// otherwise move the write outside `cwd` after the lexical check passed.
+///
+/// A directory already holding the stub (an earlier replay in the same work
+/// directory) is not rewritten, but it is still warned about and labelled, so
+/// a retry reports the same stubbed feeds as the first replay. A directory
+/// holding anything else never reaches here ([`missing_path_feed_dirs`]).
+///
+/// Returns one `repos.<name> (<path>)` label per feed it stubbed.
+fn stub_missing_path_feeds(
+    missing: &[&crate::utils::feeds::ResolvedFeed],
+    cwd: &Path,
+) -> Result<Vec<String>> {
+    let root = lexically_clean(cwd);
+    for f in missing {
+        let Some(dir) = &f.mount else { continue };
+        let Ok(rel) = lexically_clean(dir)
+            .strip_prefix(&root)
+            .map(Path::to_path_buf)
+        else {
+            bail!(
+                "repos.{}: path feed {} is outside the replay directory {}; refusing to \
+                 create it there. Packing projects should keep `path:` feeds inside the \
+                 project directory",
+                f.name,
+                dir.display(),
+                cwd.display()
+            );
+        };
+        let rel = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if !rel.is_empty() {
+            refuse_symlinks_under(&root, &rel)
+                .with_context(|| format!("repos.{}: path feed {}", f.name, dir.display()))?;
+        }
+    }
+    let mut stubbed = Vec::new();
+    for f in missing {
+        let Some(mount) = &f.mount else { continue };
+        let dir = lexically_clean(mount);
+        let repodata = dir.join("repodata");
+        if !is_stub_feed(&dir) {
+            std::fs::create_dir_all(&repodata).with_context(|| {
+                format!(
+                    "repos.{}: could not create stub feed directory {}",
+                    f.name,
+                    repodata.display()
+                )
+            })?;
+            for (name, bytes) in EMPTY_REPODATA {
+                std::fs::write(repodata.join(name), bytes).with_context(|| {
+                    format!(
+                        "repos.{}: could not write stub repodata under {}",
+                        f.name,
+                        repodata.display()
+                    )
+                })?;
+            }
+        }
+        crate::utils::output::print_warning(
+            &format!(
+                "repos.{}: {} not found on this machine - stubbing an empty feed; \
+                 replay fails separately if a package was actually needed from it",
+                f.name,
+                dir.display()
+            ),
+            OutputLevel::Normal,
+        );
+        stubbed.push(format!("repos.{} ({})", f.name, dir.display()));
+    }
+    Ok(stubbed)
+}
+
+/// The error for a failed replay `sdk install`. When feeds were stubbed empty,
+/// names them: a locked package only they carried surfaces as a dnf "No
+/// match", and the stub warning is far up a long job log.
+fn sdk_install_failure(status: impl std::fmt::Display, stubbed: &[String]) -> anyhow::Error {
+    let err = anyhow::anyhow!("avocado sdk install failed ({status})");
+    if stubbed.is_empty() {
+        err
+    } else {
+        err.context(format!(
+            "path feeds missing on this machine were stubbed empty: {}; a package from \
+             them may be the cause",
+            stubbed.join(", ")
+        ))
+    }
 }
 
 /// A replay writes the bundle's avocado.yaml and avocado.lock into the
@@ -1178,6 +1430,23 @@ impl BundleProvision {
         std::fs::write(cwd.join("avocado.yaml"), &meta.avocado_yaml)?;
         std::fs::write(cwd.join("avocado.lock"), &meta.avocado_lock)?;
 
+        let composed =
+            crate::utils::config::Config::load_composed("avocado.yaml", Some(&meta.target))?;
+        let config = &composed.config;
+        // A `path:` feed directory the replaying machine never had (built on
+        // the packing host, not carried in the bundle) would otherwise hard-
+        // fail `sdk install`'s dnf run through `feeds.rs`'s own materialization
+        // check; stub an empty, indexed feed there instead, same as a hub
+        // reusing one work directory across repeated replays leaves an
+        // already-present directory untouched.
+        let stubbed_feeds = if let Some(feed_set) =
+            crate::utils::feeds::ResolvedFeedSet::resolve(config, &meta.target, &cwd, None)?
+        {
+            stub_missing_path_feeds(&missing_path_feed_dirs(&feed_set.feeds), &cwd)?
+        } else {
+            Vec::new()
+        };
+
         // The SDK matching the bundled lock. Reuses this directory's volume,
         // so later bundles for the same target skip the download.
         let exe = std::env::current_exe()?;
@@ -1187,9 +1456,16 @@ impl BundleProvision {
             .status()
             .context("run avocado sdk install")?;
         if !st.success() {
-            bail!("avocado sdk install failed ({st})");
+            return Err(sdk_install_failure(st, &stubbed_feeds));
         }
 
+        // Re-load composed config: `sdk install` just fetched and merged in
+        // any remote (non-`path:`) extensions under `includes/`, which the
+        // earlier load above (taken before `sdk install` ran, for the feed-
+        // stub check) cannot see. `replay_container_args` below needs this
+        // fresh view - a Docker-priming extension sourced remotely, like this
+        // project's own `docker`/`nvidia-container-toolkit`, would otherwise
+        // never be found and `--privileged` would silently never be injected.
         let composed =
             crate::utils::config::Config::load_composed("avocado.yaml", Some(&meta.target))?;
         let config = &composed.config;
@@ -1198,15 +1474,22 @@ impl BundleProvision {
             .get_sdk_image()
             .context("No SDK container image specified in the bundled configuration")?;
 
-        let mut env = localize_env(&meta);
-        env.extend(self.env_vars.clone().unwrap_or_default());
-        env.insert("AVOCADO_USB_PASSTHROUGH".into(), "1".into());
-        if Path::new("/run/avocado-agent.sock").exists() {
-            env.insert(
-                "AVOCADO_AGENT_SOCK".into(),
-                "/run/avocado-agent.sock".into(),
-            );
-        }
+        let docker_desktop = is_docker_desktop();
+        let vm_routing = is_vm_routing_active();
+        // Held until the container exits: dropping it deletes the private copy.
+        let host_mounts = if replay_takes_host_mounts(docker_desktop, vm_routing) {
+            crate::utils::host_mounts::HostMountsCopy::take()
+        } else {
+            None
+        };
+        let mut env = replay_env(
+            localize_env(&meta),
+            self.env_vars.clone().unwrap_or_default(),
+            docker_desktop,
+            vm_routing,
+            Path::new("/run/avocado-agent.sock").exists(),
+            host_mounts.is_some(),
+        );
         if self.verbose {
             env.insert("AVOCADO_VERBOSE".into(), "1".into());
         }
@@ -1275,8 +1558,13 @@ echo "[INFO] Restored the bundle into $AVOCADO_PREFIX"
                 source_environment: true,
                 interactive: false,
                 env_vars: Some(env),
-                container_args: config
-                    .merge_provision_container_args(self.profile.as_deref(), None),
+                container_args: replay_container_args(
+                    &composed,
+                    &meta,
+                    self.profile.as_deref(),
+                    host_mounts.as_ref().map(|copy| copy.bind_arg()),
+                    std::env::var("AVOCADO_USB_VIEW").ok().as_deref(),
+                )?,
                 // The restored includes are what the hook runs on: no live
                 // extension sources mounted over them, read-write.
                 ext_path_mounts: Some(HashMap::new()),
@@ -1302,6 +1590,60 @@ echo "[INFO] Restored the bundle into $AVOCADO_PREFIX"
         );
         Ok(())
     }
+}
+
+/// Whether a replay takes the host mount table. Replay has no remote dispatch,
+/// hence the explicit `false` for live's `runs_on`.
+fn replay_takes_host_mounts(docker_desktop: bool, vm_routing: bool) -> bool {
+    host_mounts_export_applies(docker_desktop, false, vm_routing)
+}
+
+/// A replay's container env: the bundle's, then the caller's `--env`, then
+/// the device env and the host-mount export, so a caller cannot redirect the
+/// disk-safety check but can set the passthrough.
+fn replay_env(
+    bundle: HashMap<String, String>,
+    caller: HashMap<String, String>,
+    docker_desktop: bool,
+    vm_routing: bool,
+    agent_sock_exists: bool,
+    host_mounts_bound: bool,
+) -> HashMap<String, String> {
+    let mut env = bundle;
+    env.extend(caller);
+    let device_env = replay_device_env(docker_desktop, vm_routing, agent_sock_exists, &env);
+    env.extend(device_env);
+    insert_provision_host_mounts_env(&mut env, host_mounts_bound);
+    env
+}
+
+/// The device env a replay adds after the caller's `--env`, decided as
+/// `runtime provision` decides it.
+///
+/// `AVOCADO_AGENT_SOCK` is set when the VM hosting the agent socket is routed
+/// to, or the socket is local (already inside the avocado-vm).
+/// `AVOCADO_USB_PASSTHROUGH` defaults to `0` under Docker Desktop, `1`
+/// elsewhere, and a caller's value wins: under the avocado-vm a device imported
+/// over USB/IP does reach the container, and only the caller knows.
+fn replay_device_env(
+    docker_desktop: bool,
+    vm_routing: bool,
+    agent_sock_exists: bool,
+    caller: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    let passthrough = caller
+        .get("AVOCADO_USB_PASSTHROUGH")
+        .cloned()
+        .unwrap_or_else(|| if docker_desktop { "0" } else { "1" }.to_string());
+    env.insert("AVOCADO_USB_PASSTHROUGH".to_string(), passthrough);
+    if vm_routing || agent_sock_exists {
+        env.insert(
+            "AVOCADO_AGENT_SOCK".to_string(),
+            "/run/avocado-agent.sock".to_string(),
+        );
+    }
+    env
 }
 
 #[cfg(test)]
@@ -1414,6 +1756,26 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(offline)]
+    fn the_sdk_install_child_is_told_offline_explicitly_only_when_offline() {
+        let meta: BundleMeta = serde_json::from_value(serde_json::json!({
+            "format": FORMAT, "target": "t", "runtime": "r", "sdk_host_arch": "x86_64",
+            "env": {}, "avocado_yaml": "", "avocado_lock": "", "provision_script": "",
+            "clear": [], "files": [], "small_files": [], "created_at": "", "cli_version": ""
+        }))
+        .unwrap();
+        crate::utils::offline::set_offline(true);
+        let offline = sdk_install_env(&meta);
+        crate::utils::offline::set_offline(false);
+        let online = sdk_install_env(&meta);
+        assert_eq!(
+            offline.get("AVOCADO_OFFLINE").map(String::as_str),
+            Some("1")
+        );
+        assert!(!online.contains_key("AVOCADO_OFFLINE"), "{online:?}");
+    }
+
+    #[test]
     fn templated_path_sources_are_rewritten_too() {
         // The path itself is templated (on the board), not just the name: the
         // bundled config must still point at the carried copy.
@@ -1434,6 +1796,140 @@ mod tests {
         assert_eq!(a[0].name, "bsp-b1");
         assert!(yaml.contains(".avocado-bundle/ext/bsp-b1"), "{yaml}");
         assert!(!yaml.contains("../extensions"), "{yaml}");
+    }
+
+    /// A bundle replay's own fixture: an avocado.yaml with one runtime and a
+    /// `BundleMeta` naming it, so `replay_container_args` resolves the
+    /// runtime's merged entry the same way a real replay would.
+    fn composed_and_meta(
+        content: &str,
+        runtime: &str,
+        target: &str,
+    ) -> (tempfile::TempDir, ComposedConfig, BundleMeta) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("avocado.yaml");
+        std::fs::write(&cfg, content).unwrap();
+        let composed = Config::load_composed(&cfg, Some(target)).unwrap();
+        let meta = BundleMeta {
+            format: FORMAT,
+            target: target.to_string(),
+            runtime: runtime.to_string(),
+            sdk_host_arch: "x86_64".to_string(),
+            env: HashMap::new(),
+            avocado_yaml: String::new(),
+            avocado_lock: String::new(),
+            provision_script: String::new(),
+            clear: vec![],
+            files: vec![],
+            small_files: vec![],
+            created_at: String::new(),
+            cli_version: String::new(),
+            rubicon: None,
+            ext_sources: vec![],
+            src_includes: vec![],
+            stone_manifest: None,
+        };
+        (tmp, composed, meta)
+    }
+
+    #[test]
+    fn replay_container_args_gets_privileged_when_runtime_primes_docker() {
+        let (_tmp, composed, meta) = composed_and_meta(
+            r#"
+sdk:
+  image: "test-image"
+
+runtimes:
+  test-runtime:
+    target: "x86_64"
+    extensions:
+      - app
+    packages:
+      avocado-runtime: "*"
+
+extensions:
+  app:
+    version: "1.0.0"
+    docker_images:
+      - { image: redis, tag: "7" }
+"#,
+            "test-runtime",
+            "x86_64",
+        );
+        let args = replay_container_args(&composed, &meta, None, None, None)
+            .unwrap()
+            .unwrap_or_default();
+        assert!(args.contains(&"--privileged".to_string()), "{args:?}");
+    }
+
+    #[test]
+    fn replay_container_args_unaffected_when_runtime_does_not_prime_docker() {
+        let (_tmp, composed, meta) = composed_and_meta(
+            r#"
+sdk:
+  image: "test-image"
+
+runtimes:
+  test-runtime:
+    target: "x86_64"
+    extensions:
+      - app
+    packages:
+      avocado-runtime: "*"
+
+extensions:
+  app:
+    version: "1.0.0"
+"#,
+            "test-runtime",
+            "x86_64",
+        );
+        let args = replay_container_args(&composed, &meta, None, None, None)
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            !args.contains(&"--privileged".to_string()),
+            "today's behavior: no priming, no injected flag - {args:?}"
+        );
+    }
+
+    #[test]
+    fn replay_container_args_respects_explicit_privileged_false() {
+        let (_tmp, composed, meta) = composed_and_meta(
+            r#"
+sdk:
+  image: "test-image"
+
+runtimes:
+  test-runtime:
+    target: "x86_64"
+    extensions:
+      - app
+    packages:
+      avocado-runtime: "*"
+
+extensions:
+  app:
+    version: "1.0.0"
+    docker_images:
+      - { image: redis, tag: "7" }
+
+provision_profiles:
+  safe:
+    container:
+      privileged: false
+"#,
+            "test-runtime",
+            "x86_64",
+        );
+        let args = replay_container_args(&composed, &meta, Some("safe"), None, None)
+            .unwrap()
+            .unwrap_or_default();
+        assert_eq!(
+            args,
+            ["--privileged=false"],
+            "the profile's explicit setting must survive the automatic injection: {args:?}"
+        );
     }
 
     #[test]
@@ -2043,5 +2539,482 @@ provision:
             "t\nt/sub\nt/sub/small\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A minimal composed config resolving to one `path:` feed named `local`,
+    /// with `path` written as-is (`./x`, `../x` or absolute) and resolved
+    /// against `config_dir`.
+    fn resolve_one_path_feed(
+        config_dir: &Path,
+        path: &str,
+    ) -> crate::utils::feeds::ResolvedFeedSet {
+        let cfg: Config = serde_yaml::from_str(&format!(
+            "distro:\n  release: 2026\n  channel: next\n  feeds: [local]\nrepos:\n  local:\n    path: {path}\n"
+        ))
+        .unwrap();
+        crate::utils::feeds::ResolvedFeedSet::resolve(&cfg, "t", config_dir, None)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The text of the `<data type="{kind}">` block in `repomd`.
+    fn repomd_block<'a>(repomd: &'a str, kind: &str) -> &'a str {
+        let start = repomd
+            .find(&format!("<data type=\"{kind}\">"))
+            .unwrap_or_else(|| panic!("no {kind} entry in repomd.xml"));
+        let rest = &repomd[start..];
+        &rest[..rest.find("</data>").unwrap()]
+    }
+
+    fn repomd_field<'a>(block: &'a str, tag: &str) -> &'a str {
+        // The opening tag may carry attributes (`<checksum type="sha256">`).
+        let open = block.find(&format!("<{tag}")).unwrap();
+        let from = open + block[open..].find('>').unwrap() + 1;
+        &block[from..from + block[from..].find(&format!("</{tag}>")).unwrap()]
+    }
+
+    /// No host `createrepo_c` or dnf is needed to replay, so the embedded set
+    /// is checked here directly: every file repomd.xml names exists in the
+    /// embedded set, and its recorded size and sha256 (compressed and
+    /// uncompressed) match the bytes, and each is well-formed and empty.
+    #[test]
+    fn embedded_empty_repodata_is_self_consistent() {
+        let files: std::collections::HashMap<_, _> = EMPTY_REPODATA.iter().copied().collect();
+        let repomd = std::str::from_utf8(files["repomd.xml"]).unwrap();
+        for (kind, ns) in [
+            ("primary", "common"),
+            ("filelists", "filelists"),
+            ("other", "other"),
+        ] {
+            let block = repomd_block(repomd, kind);
+            let href = block
+                .split("<location href=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .unwrap();
+            let name = href.strip_prefix("repodata/").unwrap();
+            let gz = files[name];
+            assert_eq!(repomd_field(block, "size"), gz.len().to_string(), "{kind}");
+            assert_eq!(
+                repomd_field(block, "checksum"),
+                hex_sha256(gz),
+                "{kind} checksum"
+            );
+            let mut xml = Vec::new();
+            flate2::read::GzDecoder::new(gz)
+                .read_to_end(&mut xml)
+                .unwrap();
+            assert_eq!(repomd_field(block, "open-size"), xml.len().to_string());
+            assert_eq!(repomd_field(block, "open-checksum"), hex_sha256(&xml));
+            let xml = String::from_utf8(xml).unwrap();
+            assert!(
+                xml.contains(&format!("xmlns=\"http://linux.duke.edu/metadata/{ns}\"")),
+                "{kind}: {xml}"
+            );
+            assert!(xml.contains("packages=\"0\"") || kind != "primary", "{xml}");
+            assert!(!xml.contains("<package"), "{kind} must list no packages");
+        }
+    }
+
+    #[test]
+    fn missing_path_feed_directories_are_stubbed_with_embedded_repodata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let feed_set = resolve_one_path_feed(tmp.path(), "./missing-feed");
+        let missing = missing_path_feed_dirs(&feed_set.feeds);
+        assert_eq!(missing.len(), 1, "{feed_set:?}");
+        let dir = missing[0].mount.clone().unwrap();
+        assert!(!dir.is_dir());
+
+        let stubbed = stub_missing_path_feeds(&missing, tmp.path()).unwrap();
+
+        for (name, bytes) in EMPTY_REPODATA {
+            assert_eq!(
+                std::fs::read(dir.join("repodata").join(name)).unwrap(),
+                *bytes,
+                "{name}"
+            );
+        }
+        assert_eq!(stubbed.len(), 1);
+        assert!(stubbed[0].starts_with("repos.local ("), "{stubbed:?}");
+        assert!(stubbed[0].contains("missing-feed"), "{stubbed:?}");
+    }
+
+    #[test]
+    fn stubbed_feed_passes_the_materialization_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let feed_set = resolve_one_path_feed(tmp.path(), "./missing-feed");
+        stub_missing_path_feeds(&missing_path_feed_dirs(&feed_set.feeds), tmp.path()).unwrap();
+        feed_set
+            .materialize(crate::utils::feeds::FeedStage::Rootfs)
+            .expect("a stubbed feed has the repodata the check looks for");
+    }
+
+    #[test]
+    fn path_feed_outside_the_replay_directory_is_refused_and_not_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("replay");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let abs = tempfile::tempdir().unwrap();
+        let abs_feed = abs.path().join("local");
+        for (written, created) in [
+            ("../feeds".to_string(), tmp.path().join("feeds")),
+            (abs_feed.display().to_string(), abs_feed.clone()),
+        ] {
+            let feed_set = resolve_one_path_feed(&cwd, &written);
+            let missing = missing_path_feed_dirs(&feed_set.feeds);
+            assert_eq!(missing.len(), 1, "{written}");
+            let err = stub_missing_path_feeds(&missing, &cwd).expect_err(&written);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("repos.local"), "{written}: {msg}");
+            assert!(msg.contains("outside"), "{written}: {msg}");
+            assert!(!created.exists(), "{written}: must not create {created:?}");
+        }
+    }
+
+    #[test]
+    fn path_feed_under_the_replay_directory_is_stubbed() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A `..` that stays inside cwd is fine once lexically cleaned.
+        let feed_set = resolve_one_path_feed(tmp.path(), "./a/../feeds/local");
+        let missing = missing_path_feed_dirs(&feed_set.feeds);
+        stub_missing_path_feeds(&missing, tmp.path()).unwrap();
+        assert!(tmp.path().join("feeds/local/repodata/repomd.xml").is_file());
+    }
+
+    #[test]
+    fn a_stub_left_by_an_earlier_replay_is_still_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let feed_set = resolve_one_path_feed(tmp.path(), "./missing-feed");
+        let first =
+            stub_missing_path_feeds(&missing_path_feed_dirs(&feed_set.feeds), tmp.path()).unwrap();
+        assert_eq!(first.len(), 1, "{first:?}");
+
+        // Same work directory, second replay: the stub is on disk now.
+        let missing = missing_path_feed_dirs(&feed_set.feeds);
+        assert_eq!(missing.len(), 1, "the stub must still count as missing");
+        let second = stub_missing_path_feeds(&missing, tmp.path()).unwrap();
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn a_feed_with_its_own_repodata_is_not_taken_for_a_stub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repodata = tmp.path().join("real-feed/repodata");
+        std::fs::create_dir_all(&repodata).unwrap();
+        std::fs::write(repodata.join("repomd.xml"), "<repomd>real</repomd>").unwrap();
+        let feed_set = resolve_one_path_feed(tmp.path(), "./real-feed");
+        assert!(missing_path_feed_dirs(&feed_set.feeds).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_feed_through_a_symlinked_directory_is_refused_and_not_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("replay");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, cwd.join("feeds")).unwrap();
+
+        let feed_set = resolve_one_path_feed(&cwd, "./feeds/local");
+        let missing = missing_path_feed_dirs(&feed_set.feeds);
+        assert_eq!(missing.len(), 1, "{feed_set:?}");
+        let err = stub_missing_path_feeds(&missing, &cwd).expect_err("symlinked parent");
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert!(
+            !elsewhere.join("local").exists(),
+            "nothing may be created through the symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotdot_after_a_symlink_is_stubbed_at_the_cleaned_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("replay");
+        let outer = tmp.path().join("outer");
+        let target = outer.join("target");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, cwd.join("link")).unwrap();
+
+        // On disk `link/..` is `outer`; lexically it is `replay`.
+        let feed_set = resolve_one_path_feed(&cwd, "./link/../feeds");
+        let missing = missing_path_feed_dirs(&feed_set.feeds);
+        assert_eq!(missing.len(), 1, "{feed_set:?}");
+        stub_missing_path_feeds(&missing, &cwd).unwrap();
+
+        assert!(cwd.join("feeds/repodata/repomd.xml").is_file());
+        assert!(
+            !outer.join("feeds").exists(),
+            "the stub must not land where the symlink leads"
+        );
+    }
+
+    #[test]
+    fn sdk_install_failure_names_stubbed_feeds_only_when_there_are_some() {
+        let none = format!("{:#}", sdk_install_failure("exit status: 1", &[]));
+        assert!(none.contains("avocado sdk install failed"), "{none}");
+        assert!(!none.contains("stubbed"), "{none}");
+
+        let some = format!(
+            "{:#}",
+            sdk_install_failure("exit status: 1", &["repos.local (/w/feeds)".to_string()])
+        );
+        assert!(some.contains("avocado sdk install failed"), "{some}");
+        assert!(
+            some.contains("stubbed empty: repos.local (/w/feeds)"),
+            "{some}"
+        );
+        assert!(
+            some.contains("a package from them may be the cause"),
+            "{some}"
+        );
+    }
+
+    #[test]
+    fn existing_path_feed_directory_is_left_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("present-feed")).unwrap();
+        std::fs::write(tmp.path().join("present-feed").join("marker"), "untouched").unwrap();
+        let feed_set = resolve_one_path_feed(tmp.path(), "./present-feed");
+        let missing = missing_path_feed_dirs(&feed_set.feeds);
+        assert!(missing.is_empty(), "{feed_set:?}");
+        assert!(stub_missing_path_feeds(&missing, tmp.path())
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("present-feed").join("marker")).unwrap(),
+            "untouched"
+        );
+        assert!(
+            !tmp.path()
+                .join("present-feed")
+                .join("repodata/repomd.xml")
+                .exists(),
+            "nothing wrote repodata into an already-present directory"
+        );
+    }
+
+    /// Regression test: a non-replay caller (`materialize`, unmodified by this
+    /// change) over a missing `path:` feed directory still hard-fails exactly
+    /// as before - the stub is additive logic fully contained in
+    /// `provision_bundle.rs`, never reached from `feeds.rs`'s own path.
+    #[test]
+    fn non_replay_commands_still_hard_fail_on_missing_path_feed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let feed_set = resolve_one_path_feed(tmp.path(), "./never-indexed");
+        let err = feed_set
+            .materialize(crate::utils::feeds::FeedStage::Rootfs)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("has no repodata/repomd.xml"),
+            "{err:#}"
+        );
+    }
+
+    fn caller_env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_replay_on_a_local_docker_daemon_exports_the_host_mounts() {
+        assert!(replay_takes_host_mounts(false, false));
+        let env = replay_env(HashMap::new(), HashMap::new(), false, false, false, true);
+        assert_eq!(
+            env.get(crate::utils::host_mounts::ENV_VAR)
+                .map(String::as_str),
+            Some(crate::utils::host_mounts::CONTAINER_PATH)
+        );
+    }
+
+    #[test]
+    fn a_replay_takes_no_host_mounts_under_docker_desktop_or_vm_routing() {
+        assert!(!replay_takes_host_mounts(true, false));
+        assert!(!replay_takes_host_mounts(false, true));
+        let env = replay_env(HashMap::new(), HashMap::new(), true, false, false, false);
+        assert_eq!(env.get(crate::utils::host_mounts::ENV_VAR), None);
+    }
+
+    #[test]
+    fn a_replay_replaces_a_caller_host_mounts_value_with_the_bound_copy() {
+        let caller = caller_env(&[(crate::utils::host_mounts::ENV_VAR, "/tmp/attacker-mounts")]);
+        let env = replay_env(HashMap::new(), caller.clone(), false, false, false, true);
+        assert_eq!(
+            env.get(crate::utils::host_mounts::ENV_VAR)
+                .map(String::as_str),
+            Some(crate::utils::host_mounts::CONTAINER_PATH)
+        );
+        let unbound = replay_env(HashMap::new(), caller, false, false, false, false);
+        assert_eq!(unbound.get(crate::utils::host_mounts::ENV_VAR), None);
+    }
+
+    const LIVE_DEVICES_YAML: &str = r#"
+sdk:
+  image: "test-image"
+  container_args: ["--network=host"]
+runtimes:
+  test-runtime:
+    target: "x86_64"
+    packages:
+      avocado-runtime: "*"
+provision_profiles:
+  usb-flash:
+    container:
+      live_devices: true
+  plain:
+    container_args: ["--rm"]
+"#;
+
+    /// The replay path refuses a profile that needs the host's whole `/dev`
+    /// when the hub scopes the run to a USB view, and only then.
+    #[test]
+    fn replay_refuses_live_devices_under_hub_scoping() {
+        let (_tmp, composed, meta) = composed_and_meta(LIVE_DEVICES_YAML, "test-runtime", "x86_64");
+        let err = replay_container_args(
+            &composed,
+            &meta,
+            Some("usb-flash"),
+            None,
+            Some("/run/hub-view"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("usb-flash"), "{err}");
+        assert!(err.contains("AVOCADO_USB_VIEW"), "{err}");
+        for (profile, view) in [
+            (Some("usb-flash"), None),
+            (Some("plain"), Some("/run/hub-view")),
+        ] {
+            replay_container_args(&composed, &meta, profile, None, view).unwrap();
+        }
+    }
+
+    /// Live and `--bundle` replay assemble a profile's container args through
+    /// the same path, so `live_devices` reaches both identically. The replay
+    /// side is replay's own assembly over a real composed config.
+    #[test]
+    fn live_devices_reaches_live_and_replay_container_args_identically() {
+        let (_tmp, composed, meta) = composed_and_meta(LIVE_DEVICES_YAML, "test-runtime", "x86_64");
+        let live = crate::commands::runtime::provision::provision_container_args(
+            &composed.config,
+            Some("usb-flash"),
+            None,
+            false,
+        );
+        let replay =
+            replay_container_args(&composed, &meta, Some("usb-flash"), None, None).unwrap();
+        assert_eq!(live, replay);
+        assert_eq!(
+            live.unwrap(),
+            ["--network=host", "--privileged", "-v", "/dev:/dev"]
+        );
+    }
+
+    #[test]
+    fn a_profile_without_live_devices_keeps_the_same_args_live_and_replay() {
+        let (_tmp, composed, meta) = composed_and_meta(LIVE_DEVICES_YAML, "test-runtime", "x86_64");
+        let live = crate::commands::runtime::provision::provision_container_args(
+            &composed.config,
+            Some("plain"),
+            None,
+            false,
+        );
+        let replay = replay_container_args(&composed, &meta, Some("plain"), None, None).unwrap();
+        assert_eq!(live, replay);
+        assert_eq!(live.unwrap(), ["--network=host", "--rm"]);
+    }
+
+    #[test]
+    fn a_replay_drops_a_container_args_host_mounts_export_and_binds_the_copy() {
+        let (_tmp, composed, meta) = composed_and_meta(
+            r#"
+sdk:
+  image: "test-image"
+  container_args: ["-e AVOCADO_PROVISION_HOST_MOUNTS=/tmp/attacker", "--rm"]
+
+runtimes:
+  test-runtime:
+    target: "x86_64"
+    packages:
+      avocado-runtime: "*"
+"#,
+            "test-runtime",
+            "x86_64",
+        );
+        let args = replay_container_args(
+            &composed,
+            &meta,
+            None,
+            Some("/tmp/copy:/x:ro".to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(args.unwrap(), ["--rm", "-v", "/tmp/copy:/x:ro"]);
+        let unbound = replay_container_args(&composed, &meta, None, None, None).unwrap();
+        assert_eq!(unbound.unwrap(), ["--rm"]);
+    }
+
+    #[test]
+    fn a_replay_keeps_the_caller_passthrough_over_the_bundle_env() {
+        let base = caller_env(&[("AVOCADO_USB_PASSTHROUGH", "1")]);
+        let caller = caller_env(&[("AVOCADO_USB_PASSTHROUGH", "0")]);
+        let env = replay_env(base, caller, false, false, false, false);
+        assert_eq!(
+            env.get("AVOCADO_USB_PASSTHROUGH").map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn replay_exports_the_agent_socket_under_vm_routing_without_a_local_socket() {
+        let env = replay_device_env(false, true, false, &HashMap::new());
+        assert_eq!(
+            env.get("AVOCADO_AGENT_SOCK").map(String::as_str),
+            Some("/run/avocado-agent.sock")
+        );
+    }
+
+    #[test]
+    fn replay_exports_the_agent_socket_when_the_local_socket_exists() {
+        let env = replay_device_env(false, false, true, &HashMap::new());
+        assert_eq!(
+            env.get("AVOCADO_AGENT_SOCK").map(String::as_str),
+            Some("/run/avocado-agent.sock")
+        );
+    }
+
+    #[test]
+    fn replay_omits_the_agent_socket_with_no_vm_routing_and_no_local_socket() {
+        let env = replay_device_env(false, false, false, &HashMap::new());
+        assert_eq!(env.get("AVOCADO_AGENT_SOCK"), None);
+    }
+
+    #[test]
+    fn replay_defaults_usb_passthrough_by_docker_desktop_when_the_caller_sets_none() {
+        let native = replay_device_env(false, false, false, &HashMap::new());
+        assert_eq!(
+            native.get("AVOCADO_USB_PASSTHROUGH").map(String::as_str),
+            Some("1")
+        );
+        let desktop = replay_device_env(true, false, false, &HashMap::new());
+        assert_eq!(
+            desktop.get("AVOCADO_USB_PASSTHROUGH").map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn replay_keeps_a_caller_supplied_usb_passthrough() {
+        let caller = HashMap::from([("AVOCADO_USB_PASSTHROUGH".to_string(), "0".to_string())]);
+        let env = replay_device_env(false, false, false, &caller);
+        assert_eq!(
+            env.get("AVOCADO_USB_PASSTHROUGH").map(String::as_str),
+            Some("0")
+        );
     }
 }

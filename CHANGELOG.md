@@ -55,6 +55,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reuses the old layer. A feed re-indexed while `sdk install` runs makes that
   install commit nothing shared. See docs/layer-sharing.md.
 
+### Changed
+- **`provision --bundle` stubs a missing `path:` feed.** A replay on a machine
+  that lacks a `path:` feed directory writes an empty, valid repo there and
+  prints a warning, instead of failing on the missing `repodata/repomd.xml`.
+  The stub needs no `createrepo_c` on the host, is refused when the feed
+  resolves outside the replay directory or through a symlink, and is reported
+  again, not rewritten, when a replay is retried in the same directory. It
+  helps only when the SDK needs nothing from that feed: a lock that pins
+  locally built SDK packages from the `path:` feed still fails, now with an
+  error naming the stubbed feeds.
+
+### Fixed
+- **`--offline` reaches the replay's `sdk install`.** `provision --bundle`
+  passes `AVOCADO_OFFLINE=1` to the `sdk install` child it runs when the
+  replay is offline, so that child makes no snapshot or feed request either.
+  The variable is set for that child only, not in avocado's own environment.
+- **`provision --bundle` adds `--privileged` when priming Docker.** Replay
+  derives the provisioning container args the way `runtime provision` does,
+  so a bundled runtime whose extensions declare `docker_images` gets
+  `--privileged` and can start `dockerd`. An explicit `--privileged=false`
+  from the profile is kept.
+- **`connect clean` keeps comments after the connect-config extension.**
+  Removing `avocado-ext-connect-config` no longer deletes the blank lines and
+  comments that follow its block, such as a comment above the next extension
+  or a section header after the last one.
+- **`provision --bundle` gives the container the same device env as
+  `avocado provision`.** Replay binds a read-only copy of the host mount
+  table and exports it where `avocado provision` does. `AVOCADO_USB_PASSTHROUGH`
+  defaults to `0` under Docker Desktop and `1` elsewhere, and a `--env` value
+  you pass wins; it was always `1`. `AVOCADO_AGENT_SOCK` is also set when the
+  run is routed through the avocado-vm, not only when the socket exists on
+  the host.
+
+### Added
+- **`live_devices` in a provision profile's `container` block.** Set to
+  `true`, it bind-mounts the host's `/dev` into the provisioning container
+  and adds `--privileged` unless the profile sets `privileged`, because
+  Docker denies opening block and USB devices otherwise. The container
+  sees devices that appear or re-enumerate after it starts, such as a board
+  leaving USB recovery mode and coming back as a mass-storage device. It applies the same way to `avocado provision` and to
+  `avocado provision --bundle` replay. It is off by default. Set to `false`,
+  it strips a hand-written `/dev` bind (`-v` or `--mount`, any spelling of
+  the path) from the profile's or the SDK's `container_args`. `sdk.container`
+  rejects the key. Under hub USB scoping (`AVOCADO_USB_VIEW` set) a profile
+  that sets `live_devices: true` is refused before the container starts, in
+  `avocado provision` and in replay. A hand-written mount onto the container's
+  `/dev` is kept, as it was before hub scoping.
+  A `--privileged` container alone still sees the host's devices as they were
+  when it started.
+
+### Changed
+- **`avocado.lock` records providers.** A package requested by a Provides name, such as `kernel-module-*`, now has an entry in a new per-sysroot `providers` map naming the package that satisfied it; the existing version map is unchanged.
+- **Off-kernel exclusion covers any package named for another kernel version.** A package whose name ends in `-<version>` of an off-kernel version is now excluded, which can surface a dnf resolution error where an off-kernel package used to install silently.
+- **A kernel block with only `version` is now an error.** It pinned kernel-versioned packages to that version without installing a kernel image, so `runtime build` and `runtime install` now fail naming the runtime and asking for `package:` or `compile:`.
+- **Invalid runtime `kernel:` blocks fail instead of installing the default kernel.** `package` with `compile`, or `compile` without `install`, used to exit 0 with the platform default; the validation error is now reported.
+- **`avocado build` lists every stale install layer in one run.** It checks the SDK, each extension and each runtime and prints one fix command, and stamp fix commands are listed in dependency order.
+
+### Fixed
+- **Unsupported `var.compression` fails before provisioning does any work.** The value is probed with `mkfs.btrfs` first, so it errors before Docker is primed or the var image is touched.
+- **`avocado build` names compile sections it will not run.** It warns once per `sdk.compile` section that no extension, runtime kernel or runtime package references.
+- **A build volume still used by another tree is refused.** A copied project tree no longer silently shares the original's volume, and a moved tree gets a warning.
+- **`runtime install` warns when a top-level `kernel.package` is ignored.** It applies to a runtime with no `kernel:` entry, where the package was silently not installed.
+- **`enable_services` errors give the right fix.** A unit from the rootfs,
+  such as `systemd-networkd.service`, still fails the build. The error now
+  says that rootfs units are not supported yet. As a workaround, it gives
+  the overlay link to ship for each `WantedBy=` and `RequiredBy=` target of
+  the rootfs unit, and warns that nothing checks that the rootfs provides
+  the unit. A unit with no `WantedBy=` or `RequiredBy=` now gets the drop-in
+  path that can add one, and the error no longer claims an `[Install]`
+  section the unit does not have. The schema text for `enable_services` now
+  says only what the build supports.
+- **`enable_services` finds more units and reads `[Install]` as systemd
+  does.** Unit and drop-in paths that go through absolute symlinks now
+  resolve inside the sysroot, not in the build container. An empty
+  `WantedBy=` or `RequiredBy=` clears the targets set before it, and a key
+  with whitespace before it or around the `=` is read.
+
 ## [1.2.0] - 2026-11-19
 
 ### Added
@@ -831,7 +908,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ext install` show the live checklist without `--force`; `-f` on `sdk
   install` and `runtime install` is hidden but still parses. `avocado install
   --force` (reseed every extension) is unchanged. (#275)
-
 
 ### Fixed
 - **`avocado build` no longer deletes the i.MX bootloader it then validates
