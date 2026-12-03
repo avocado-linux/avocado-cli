@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hands the organization's root role to a key you hold. The "No root.json found"
   error and the `--connect-sign` help now name `signing.key`,
   `connect.server_key` and `--connect-sign`. The build error for a missing
-  `connect.server_key` now points at `avocado connect init` and
-  `avocado connect server-key`, since `promote-root` does not write that setting.
+  `connect.server_key` now points at `avocado connect server-key`, which prints
+  the value to copy, since `promote-root` does not write that setting.
 - **`provision --bundle` stubs a missing `path:` feed.** A replay on a machine
   that lacks a `path:` feed directory writes an empty, valid repo there and
   prints a warning, instead of failing on the missing `repodata/repomd.xml`.

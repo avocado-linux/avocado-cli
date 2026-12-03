@@ -795,7 +795,7 @@ if [ ! -f "$ROOT_JSON_FILE" ]; then
     echo "       The runtime has no update-authority (root.json) baked into its build." >&2
     echo "       This usually means no signing key is configured. Set 'signing.key' for" >&2
     echo "       the runtime and rebuild. In a Connect project the build also needs" >&2
-    echo "       'connect.server_key' (written by 'avocado connect init'), and a device" >&2
+    echo "       'connect.server_key' (print it with 'avocado connect server-key'), and a device" >&2
     echo "       that Connect has claimed needs 'avocado deploy --connect-sign'." >&2
     exit 1
 fi

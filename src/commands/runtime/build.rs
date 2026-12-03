@@ -3171,14 +3171,16 @@ rm -rf "$VAR_DIR/lib/avocado/tuf-staging""#
 }
 
 /// The error when a runtime has `signing.key` in a Connect project but no
-/// `connect.server_key`. The remedy is the setting itself: `connect init`
-/// writes it, and `promote-root` does not (it changes who holds the
-/// organization's root role, a separate decision).
+/// `connect.server_key`. The build only reaches it when `connect.org` is set,
+/// so `connect server-key` finds the org itself and prints the value to copy.
+/// `connect init` is not the remedy (it re-prompts and mints a new claim
+/// token), and neither is `promote-root`, which changes who holds the
+/// organization's root role and writes no setting.
 fn missing_connect_server_key_message() -> String {
     "Signing key is configured but connect.server_key is missing.\n\
      A Connect project with a signing key needs the server key to build a multi-key root.json.\n\
-     Set connect.server_key in avocado.yaml: 'avocado connect init' writes it, and\n\
-     'avocado connect server-key --org <ORG>' prints it.\n\
+     Set connect.server_key in avocado.yaml: run 'avocado connect server-key' and copy its\n\
+     Public key value.\n\
      Or remove signing.key to use Level 0 (server-managed)."
         .to_string()
 }
@@ -3613,7 +3615,12 @@ mod tests {
     fn missing_server_key_error_names_the_setting_and_a_command_that_sets_it() {
         let msg = super::missing_connect_server_key_message();
         assert!(msg.contains("connect.server_key"), "{msg}");
-        assert!(msg.contains("avocado connect init"), "{msg}");
+        // The error only fires when connect.org is set, so `server-key` finds the
+        // org itself; `connect init` would re-prompt and mint a new claim token.
+        assert!(msg.contains("avocado connect server-key"), "{msg}");
+        assert!(msg.contains("Public key"), "{msg}");
+        assert!(!msg.contains("connect init"), "{msg}");
+        assert!(!msg.contains("--org"), "{msg}");
         assert!(msg.contains("remove signing.key"), "{msg}");
         // promote-root changes who holds the organization's root role; it does
         // not write connect.server_key, so it is not a remedy for this error.
