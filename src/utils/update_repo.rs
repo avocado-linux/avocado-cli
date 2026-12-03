@@ -659,13 +659,69 @@ mod tests {
     /// Every file of the fixture repository, keyed by its path under the
     /// repository directory.
     fn fixture_files() -> Vec<(String, Vec<u8>)> {
+        fixture_files_for(FixtureVariant::Default)
+    }
+
+    /// Which keys sign a fixture repository.
+    #[derive(Clone, Copy, Debug)]
+    enum FixtureVariant {
+        /// What `avocado build` writes: one Ed25519 key per role, threshold 1.
+        Default,
+        /// Ed25519 only, with key lists and threshold 2 everywhere (root has
+        /// three keys, two sign). Old verifiers should accept it.
+        Ed25519Threshold,
+        /// Every role and the delegation hold an Ed25519 and an ML-DSA-65 key,
+        /// threshold 2, so both must sign. Rig only: verifiers without
+        /// ML-DSA-65 support are expected to reject it.
+        Hybrid,
+    }
+
+    impl FixtureVariant {
+        const ALL: [FixtureVariant; 3] = [
+            FixtureVariant::Default,
+            FixtureVariant::Ed25519Threshold,
+            FixtureVariant::Hybrid,
+        ];
+
+        fn dir_name(self) -> &'static str {
+            match self {
+                FixtureVariant::Default => "default",
+                FixtureVariant::Ed25519Threshold => "ed25519-threshold",
+                FixtureVariant::Hybrid => "hybrid",
+            }
+        }
+    }
+
+    fn fixture_files_for(variant: FixtureVariant) -> Vec<(String, Vec<u8>)> {
+        use crate::utils::update_signing::{
+            generate_root_json_from_spec, mldsa65_signer_from_seed, TufRoleKeys, TufRootSpec,
+        };
         // `test_signer()` draws a random seed; the fixture needs fixed keys.
         let fixed = |byte: u8| {
             let kp = KeyPair::from_seed(Seed::from([byte; 32]));
             tuf_signer_from_parts(kp.sk, kp.pk)
         };
+        let pq = |byte: u8| mldsa65_signer_from_seed(&[byte; 32]).unwrap();
         let signer = fixed(7);
         let content_signer = fixed(99);
+        // Second keys for the threshold variants; root_spare is listed in
+        // the root role but never signs.
+        let (second, content_second, root_spare) = match variant {
+            FixtureVariant::Default => (fixed(8), fixed(98), fixed(9)),
+            FixtureVariant::Ed25519Threshold => (fixed(8), fixed(98), fixed(9)),
+            FixtureVariant::Hybrid => (pq(8), pq(98), fixed(9)),
+        };
+        let (signers, content): (Vec<&crate::utils::update_signing::TufSigner>, TufSignerSet) =
+            match variant {
+                FixtureVariant::Default => (vec![&signer], TufSignerSet::single(&content_signer)),
+                _ => (
+                    vec![&signer, &second],
+                    TufSignerSet {
+                        signers: vec![&content_signer, &content_second],
+                        threshold: 2,
+                    },
+                ),
+            };
 
         let manifest = serde_json::to_vec(&serde_json::json!({
             "manifest_version": 2,
@@ -683,17 +739,37 @@ mod tests {
         let repo = generate_repo_metadata_at(
             &targets,
             TEST_UUID,
-            &[&signer],
-            &TufSignerSet::single(&content_signer),
+            &signers,
+            &content,
             gen_time(FIXTURE_TIME),
         )
         .unwrap();
 
+        let root_json = match variant {
+            FixtureVariant::Default => fixed_root_json(&signer, FIXTURE_TIME),
+            _ => {
+                let online = TufRoleKeys {
+                    keys: signers.iter().map(|s| s.public_key()).collect(),
+                    threshold: 2,
+                };
+                let mut root = online.clone();
+                if let FixtureVariant::Ed25519Threshold = variant {
+                    root.keys.push(root_spare.public_key());
+                }
+                let spec = TufRootSpec {
+                    root,
+                    targets: online.clone(),
+                    snapshot: online.clone(),
+                    timestamp: online,
+                    version: 1,
+                    expires: gen_time(FIXTURE_TIME) + chrono::Duration::days(365),
+                };
+                generate_root_json_from_spec(&spec, &signers).unwrap()
+            }
+        };
+
         vec![
-            (
-                "root.json".to_string(),
-                fixed_root_json(&signer, FIXTURE_TIME).into_bytes(),
-            ),
+            ("root.json".to_string(), root_json.into_bytes()),
             (
                 "metadata/timestamp.json".to_string(),
                 repo.timestamp_json.into_bytes(),
@@ -728,7 +804,63 @@ mod tests {
             Some(d) => std::path::PathBuf::from(d),
             None => tmp.path().to_path_buf(),
         };
-        for (path, bytes) in fixture_files() {
+        write_and_check_fixture(&dir, FixtureVariant::Default);
+
+        // Same bytes on a second generation: the fixture is reproducible.
+        assert_eq!(fixture_files(), fixture_files());
+    }
+
+    /// Writes every fixture variant, each under `<dir>/<variant>/`, for the
+    /// post-quantum end-to-end rig: old and new avocadoctl against the
+    /// default, an Ed25519 threshold, and a hybrid Ed25519 + ML-DSA-65
+    /// repository. `$AVOCADO_WRITE_UPDATE_FIXTURE_VARIANTS` names the
+    /// directory; a temporary one is used otherwise.
+    #[test]
+    fn interop_fixture_variants_generate_linked_repositories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = match std::env::var_os("AVOCADO_WRITE_UPDATE_FIXTURE_VARIANTS") {
+            Some(d) => std::path::PathBuf::from(d),
+            None => tmp.path().to_path_buf(),
+        };
+        for variant in FixtureVariant::ALL {
+            let sub = dir.join(variant.dir_name());
+            write_and_check_fixture(&sub, variant);
+            let root: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(sub.join("root.json")).unwrap()).unwrap();
+            let want = match variant {
+                FixtureVariant::Default => 1,
+                _ => 2,
+            };
+            for role in ["root", "targets", "snapshot", "timestamp"] {
+                assert_eq!(
+                    root["signed"]["roles"][role]["threshold"], want,
+                    "{variant:?}"
+                );
+            }
+            let targets: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(sub.join("metadata/targets.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                targets["signed"]["delegations"]["roles"][0]["threshold"], want,
+                "{variant:?}"
+            );
+            let has_pq = root["signed"]["keys"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|k| k["keytype"] == "ml-dsa-65");
+            assert_eq!(
+                has_pq,
+                matches!(variant, FixtureVariant::Hybrid),
+                "{variant:?}"
+            );
+        }
+        // The default variant is the interop fixture, byte for byte.
+        assert_eq!(fixture_files_for(FixtureVariant::Default), fixture_files());
+    }
+
+    fn write_and_check_fixture(dir: &std::path::Path, variant: FixtureVariant) {
+        for (path, bytes) in fixture_files_for(variant) {
             let full = dir.join(&path);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(full, bytes).unwrap();
@@ -770,9 +902,6 @@ mod tests {
 
         let clock = String::from_utf8(read("clock.txt")).unwrap();
         assert_eq!(clock.trim().parse::<i64>().unwrap(), FIXTURE_TIME + 86_400);
-
-        // Same bytes on a second generation: the fixture is reproducible.
-        assert_eq!(fixture_files(), fixture_files());
     }
 
     #[test]
