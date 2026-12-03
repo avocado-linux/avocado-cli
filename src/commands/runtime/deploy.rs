@@ -794,8 +794,9 @@ if [ ! -f "$ROOT_JSON_FILE" ]; then
     echo "ERROR: No root.json found at $ROOT_JSON_FILE" >&2
     echo "       The runtime has no update-authority (root.json) baked into its build." >&2
     echo "       This usually means no signing key is configured. Set 'signing.key' for" >&2
-    echo "       the runtime (for a Connect project, run 'avocado connect trust promote-root --key <KEY>')" >&2
-    echo "       and rebuild. --connect-sign requires a local signing key for this reason." >&2
+    echo "       the runtime and rebuild. In a Connect project the build also needs" >&2
+    echo "       'connect.server_key' (print it with 'avocado connect server-key'), and a device" >&2
+    echo "       that Connect has claimed needs 'avocado deploy --connect-sign'." >&2
     exit 1
 fi
 
@@ -1673,6 +1674,29 @@ mod tests {
         assert!(script.contains("root.json"));
         assert!(script.contains(r#""targets":["#));
         assert!(script.contains("runtime_uuid"));
+    }
+
+    #[test]
+    fn test_hash_collection_script_missing_root_json_error_names_the_connect_setup() {
+        let cmd = RuntimeDeployCommand::new(
+            "my-runtime".to_string(),
+            "avocado.yaml".to_string(),
+            false,
+            Some("x86_64".to_string()),
+            "192.168.1.10".to_string(),
+            None,
+            None,
+        );
+
+        let script = cmd.create_hash_collection_script("x86_64");
+
+        assert!(script.contains("No root.json found"));
+        assert!(script.contains("signing.key"));
+        assert!(script.contains("connect.server_key"));
+        assert!(script.contains("--connect-sign"));
+        // promote-root hands the organization's root role to a local key; a
+        // Connect-signed deploy does not need it.
+        assert!(!script.contains("promote-root"));
     }
 
     #[test]

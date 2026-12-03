@@ -549,9 +549,9 @@ enum Commands {
         dnf_args: Option<Vec<String>>,
         /// Sign TUF metadata via the Connect platform instead of locally.
         /// Use this when deploying to a device that has received a Connect OTA update.
-        /// Requires a local signing key configured for the runtime (Level 2:
-        /// signing.key + avocado connect trust promote-root --key <KEY>); without one no
-        /// root.json is baked and the deploy fails during Phase 1 hash collection.
+        /// Requires a local signing key configured for the runtime (signing.key, plus
+        /// connect.server_key in a Connect project); without one no root.json is baked
+        /// and the deploy fails during Phase 1 hash collection.
         #[arg(long)]
         connect_sign: bool,
         /// Output format. JSON skips TUI rendering and emits NDJSON events.
@@ -2038,9 +2038,9 @@ enum RuntimeCommands {
         dnf_args: Option<Vec<String>>,
         /// Sign TUF metadata via the Connect platform instead of locally.
         /// Use this when deploying to a device that has received a Connect OTA update.
-        /// Requires a local signing key configured for the runtime (Level 2:
-        /// signing.key + avocado connect trust promote-root --key <KEY>); without one no
-        /// root.json is baked and the deploy fails during Phase 1 hash collection.
+        /// Requires a local signing key configured for the runtime (signing.key, plus
+        /// connect.server_key in a Connect project); without one no root.json is baked
+        /// and the deploy fails during Phase 1 hash collection.
         #[arg(long)]
         connect_sign: bool,
         /// Output format. JSON skips TUI rendering and emits NDJSON events.
@@ -5903,6 +5903,26 @@ fn should_check_for_updates(offline: bool, cmd_is_upgrade_or_completion: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_sign_help_does_not_send_users_to_promote_root() {
+        let helps = on_big_stack(|| {
+            let cli = Cli::command();
+            let top = cli.find_subcommand("deploy").unwrap().clone();
+            let nested = cli
+                .find_subcommand("runtime")
+                .unwrap()
+                .find_subcommand("deploy")
+                .unwrap()
+                .clone();
+            [top, nested].map(|mut c| c.render_long_help().to_string())
+        });
+        for help in helps {
+            assert!(help.contains("--connect-sign"), "{help}");
+            assert!(help.contains("connect.server_key"), "{help}");
+            assert!(!help.contains("promote-root"), "{help}");
+        }
+    }
 
     #[test]
     fn offline_skips_the_update_check() {

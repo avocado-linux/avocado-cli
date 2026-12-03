@@ -2357,12 +2357,7 @@ echo "Provisioned update authority: metadata/root.json""#
                         )
                     }
                     None => {
-                        anyhow::bail!(
-                            "Signing key is configured but connect.server_key is missing.\n\
-                             Level 2 requires the server key to build a multi-key root.json.\n\
-                             Run 'avocado connect trust promote-root --key <KEY>' to set up Level 2,\n\
-                             or remove signing.key to use Level 0 (server-managed)."
-                        );
+                        anyhow::bail!(missing_connect_server_key_message());
                     }
                 }
             }
@@ -3175,6 +3170,21 @@ rm -f "$VAR_DIR/lib/avocado/metadata/root.json" "$VAR_DIR/lib/avocado/metadata/1
 rm -rf "$VAR_DIR/lib/avocado/tuf-staging""#
 }
 
+/// The error when a runtime has `signing.key` in a Connect project but no
+/// `connect.server_key`. The build only reaches it when `connect.org` is set,
+/// so `connect server-key` finds the org itself and prints the value to copy.
+/// `connect init` is not the remedy (it re-prompts and mints a new claim
+/// token), and neither is `promote-root`, which changes who holds the
+/// organization's root role and writes no setting.
+fn missing_connect_server_key_message() -> String {
+    "Signing key is configured but connect.server_key is missing.\n\
+     A Connect project with a signing key needs the server key to build a multi-key root.json.\n\
+     Set connect.server_key in avocado.yaml: run 'avocado connect server-key' and copy its\n\
+     Public key value.\n\
+     Or remove signing.key to use Level 0 (server-managed)."
+        .to_string()
+}
+
 /// The rootfs and initramfs image stamps a runtime build reads. Each runtime
 /// has its own images, so each has its own stamps: a stamp shared across
 /// runtimes would let one runtime reuse a stale image because another runtime
@@ -3601,6 +3611,22 @@ fn build_container_args(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_server_key_error_names_the_setting_and_a_command_that_sets_it() {
+        let msg = super::missing_connect_server_key_message();
+        assert!(msg.contains("connect.server_key"), "{msg}");
+        // The error only fires when connect.org is set, so `server-key` finds the
+        // org itself; `connect init` would re-prompt and mint a new claim token.
+        assert!(msg.contains("avocado connect server-key"), "{msg}");
+        assert!(msg.contains("Public key"), "{msg}");
+        assert!(!msg.contains("connect init"), "{msg}");
+        assert!(!msg.contains("--org"), "{msg}");
+        assert!(msg.contains("remove signing.key"), "{msg}");
+        // promote-root changes who holds the organization's root role; it does
+        // not write connect.server_key, so it is not a remedy for this error.
+        assert!(!msg.contains("promote-root"), "{msg}");
+    }
+
     #[test]
     fn build_args_are_the_merged_args_plus_key_mounts() {
         let merged = Some(vec!["--network=host".to_string()]);
