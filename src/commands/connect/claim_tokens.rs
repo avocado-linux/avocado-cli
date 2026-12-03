@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Timelike, Utc};
 
 use crate::commands::connect::client::{
     self, CohortInfo, ConnectClient, CreateClaimTokenParams, CreateClaimTokenRequest, ProjectInfo,
@@ -84,6 +84,11 @@ impl ConnectClaimTokensCreateCommand {
 
         // Select project → cohort (interactive if flags not provided)
         let selected_cohort = self.resolve_cohort(&client).await?;
+
+        // Check again: the expiry can pass while the selection prompt is open.
+        if let Some(expires) = self.expires_at {
+            check_expiry_in_future(expires, Utc::now())?;
+        }
 
         // Neither flag: omit expires_at and Connect sets 1 year after creation.
         let expires_at = resolve_expires_at(self.no_expiration, self.expires_at);
@@ -252,6 +257,8 @@ pub fn parse_expires_at(s: &str) -> Result<DateTime<Utc>, String> {
                 )
             })?,
     };
+    // Whole seconds only: this is the value that is checked and sent.
+    let parsed = parsed.with_nanosecond(0).unwrap_or(parsed);
     // Year 2099 and later reads as "never" in Connect and in `list`.
     if parsed.year() >= NEVER_YEAR {
         return Err(format!(
@@ -486,5 +493,14 @@ mod tests {
             Some("2027-01-31T23:59:59Z")
         );
         assert_eq!(resolve_expires_at(false, None), None);
+    }
+
+    #[test]
+    fn fractional_seconds_are_dropped_before_the_check() {
+        // Checked and sent as 12:00:00Z, so it is not in the future at 12:00:00.5Z.
+        let parsed = parse_expires_at("2027-01-31T12:00:00.900Z").unwrap();
+        assert_eq!(parsed, utc(2027, 1, 31, 12, 0, 0));
+        let now = utc(2027, 1, 31, 12, 0, 0) + chrono::Duration::milliseconds(500);
+        assert!(check_expiry_in_future(parsed, now).is_err());
     }
 }
