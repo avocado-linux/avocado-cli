@@ -301,7 +301,7 @@ enum Commands {
         /// Reinstall extensions from scratch: clear every extension's sysroot
         /// and re-seed it.
         ///
-        /// Not needed to skip dnf's prompts — installs never prompt. Forcing
+        /// Not needed to skip dnf's prompts: installs never prompt. Forcing
         /// discards every extension's built content, so the next build has to
         /// redo all of it.
         #[arg(short, long)]
@@ -859,7 +859,7 @@ enum ConnectCommands {
         /// Description for the deployment
         #[arg(long)]
         description: Option<String>,
-        /// Filter by tags — only deploy to devices with these tags (repeatable)
+        /// Filter by tags: only deploy to devices with these tags (repeatable)
         #[arg(long, short = 't')]
         tag: Vec<String>,
         /// Activate immediately (skip draft status)
@@ -1442,9 +1442,18 @@ enum ConnectClaimTokensCommands {
         /// Maximum number of times this token can be used
         #[arg(long)]
         max_uses: Option<i64>,
-        /// Disable expiration (default: expires in 24h)
+        /// Token never expires (sent as 2099-12-31T23:59:59Z). If neither
+        /// --no-expiration nor --expires-at is set, Connect sets the expiry
+        /// to 1 year after creation.
         #[arg(long)]
         no_expiration: bool,
+        /// Expiry date, in UTC. YYYY-MM-DD means 23:59:59 UTC on that day.
+        /// An RFC 3339 timestamp (for example 2027-01-31T12:00:00-05:00) is
+        /// converted to UTC. Must be in the future. If neither --expires-at
+        /// nor --no-expiration is set, Connect sets the expiry to 1 year
+        /// after creation.
+        #[arg(long = "expires-at", value_name = "DATE", value_parser = commands::connect::claim_tokens::parse_expires_at, conflicts_with = "no_expiration")]
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
         /// Path to avocado.yaml configuration file
         #[arg(short = 'C', long, default_value = "avocado.yaml")]
         config: String,
@@ -2086,7 +2095,7 @@ fn validate_runtime_required(config_path: &str, runtime: &str) -> Result<()> {
 /// Loads `Config` from the given path so the resolver can inspect
 /// `default_runtime` and `runtimes:`. When the resolved name comes from the
 /// CLI/env/config (not auto-resolution), validates that it matches a defined
-/// runtime — same check `validate_runtime_required` performed previously.
+/// runtime. Same check `validate_runtime_required` performed previously.
 fn resolve_runtime_at_path(config_path: &str, cli_runtime: Option<&str>) -> Result<String> {
     let config = Config::load(config_path)
         .with_context(|| format!("Failed to load config: {config_path}"))?;
@@ -2140,7 +2149,7 @@ fn parse_env_vars(env_args: Option<&Vec<String>>) -> Option<HashMap<String, Stri
 /// the result to a `let _x = ...` so it lives to the end of the
 /// dispatch arm; on drop, the guard clears the global flag.
 ///
-/// Note: this does NOT emit a terminal `complete` / `error` event —
+/// Note: this does NOT emit a terminal `complete` / `error` event:
 /// the desktop app derives success/failure from the subprocess exit
 /// status. Emitting a final event would require wrapping each command
 /// in a try-finally pattern across the existing flat dispatch; using
@@ -2213,7 +2222,7 @@ fn build_env_vars(
 /// every `extension: Option<String>` field in every subcommand automatically
 /// gets the same completer with no per-site `#[arg(add = ...)]` attribute.
 /// Args whose id is something else (`name`, `key`, etc.) need explicit wiring
-/// at the call site — done where it's worth doing.
+/// at the call site, done where it's worth doing.
 fn attach_completers(mut cmd: clap::Command) -> clap::Command {
     use clap_complete::engine::ArgValueCompleter;
     cmd = cmd.mut_args(|a| match a.get_id().as_str() {
@@ -2279,7 +2288,7 @@ fn needs_vm_routing(cmd: &Commands) -> bool {
             // `connect upload` runs a prerequisite stamp check + in-container
             // artifact discovery, both of which need Docker. The other connect
             // subcommands are pure Connect-API calls, so they stay off the VM
-            // (routing can auto-start it) — gate on the subcommand, not the group.
+            // (routing can auto-start it). Gate on the subcommand, not the group.
             | Commands::Connect {
                 command: ConnectCommands::Upload { .. }
             }
@@ -2288,7 +2297,7 @@ fn needs_vm_routing(cmd: &Commands) -> bool {
             // re-pushes, `down` and `prune` inspect and remove. Without an arm
             // here `ensure_routed_for_process` never ran for them, so DOCKER_HOST
             // was never set and `HostTopology::sync_mode` could not select the VM
-            // push path no matter how many times the user started the VM — the
+            // push path no matter how many times the user started the VM: the
             // ingest error told them to start it and routing never followed.
             //
             // `status` is deliberately excluded: it only reads the session record
@@ -4596,6 +4605,7 @@ async fn main() -> Result<()> {
                     tag,
                     max_uses,
                     no_expiration,
+                    expires_at,
                     config,
                     profile,
                 } => {
@@ -4610,6 +4620,7 @@ async fn main() -> Result<()> {
                         tags: tag,
                         max_uses,
                         no_expiration,
+                        expires_at,
                         profile,
                     };
                     cmd.execute().await?;
@@ -4893,8 +4904,8 @@ async fn main() -> Result<()> {
 
     // Remove any session container this invocation started. `--rm` covers the
     // daemon-side reap; this covers the normal exit. A crash or a kill leaves
-    // one behind, which the next invocation sweeps by pid — see
-    // `SessionContainers::sweep_abandoned`.
+    // one behind, which the next invocation sweeps by pid (see
+    // `SessionContainers::sweep_abandoned`).
     utils::container::SessionContainers::shutdown(&utils::container::default_container_tool());
 
     result
@@ -4915,7 +4926,7 @@ enum ExtCommands {
         /// Reinstall from scratch: clear this extension's sysroot and re-seed
         /// it.
         ///
-        /// Not needed to skip dnf's prompts — installs never prompt. Forcing
+        /// Not needed to skip dnf's prompts: installs never prompt. Forcing
         /// discards the extension's built content, so the next build has to
         /// redo it.
         #[arg(short, long)]
@@ -5183,7 +5194,7 @@ enum RootfsCommands {
         verbose: bool,
         /// Accepted for compatibility with older scripts; has no effect.
         ///
-        /// Clears nothing. Not needed to skip dnf's prompts — installs never
+        /// Clears nothing. Not needed to skip dnf's prompts: installs never
         /// prompt.
         #[arg(short, long)]
         force: bool,
@@ -5253,7 +5264,7 @@ enum InitramfsCommands {
         verbose: bool,
         /// Accepted for compatibility with older scripts; has no effect.
         ///
-        /// Clears nothing. Not needed to skip dnf's prompts — installs never
+        /// Clears nothing. Not needed to skip dnf's prompts: installs never
         /// prompt.
         #[arg(short, long)]
         force: bool,
@@ -5369,10 +5380,10 @@ enum VmCommands {
         /// Persistent /var disk size (e.g. "50G", "100G"). Growable on each
         /// start; shrink requires `vm rebuild --reset-data`. The file is
         /// sparse, so the on-disk footprint only grows as data is written.
-        /// Default 50G — comfortable for SDK image + several container images.
+        /// Default 50G, comfortable for SDK image + several container images.
         #[arg(long)]
         var_size: Option<String>,
-        /// One-shot DNS override applied to this start only. Repeatable —
+        /// One-shot DNS override applied to this start only. Repeatable:
         /// `--dns 1.1.1.1 --dns 8.8.8.8` sets both. Wins over any value
         /// persisted via `vm config set network.dns`; the persisted value
         /// is unchanged. Useful when a VPN's slirp DNS proxy is broken.
@@ -5416,14 +5427,14 @@ enum VmCommands {
     /// Wipe the persistent `var.btrfs` and re-seed from the installed
     /// var artifact. Use this when you want a clean /var (Docker
     /// volumes, container caches, project work in /data, etc.).
-    /// Doesn't change the VM image version — see `vm update` for that.
+    /// Doesn't change the VM image version. See `vm update` for that.
     Reset {
         /// Skip the interactive confirmation prompt.
         #[arg(short = 'y', long)]
         yes: bool,
     },
     /// Read/write persistent VM configuration at `~/.avocado/vm/config.yaml`.
-    /// Same file the Avocado.app settings UI edits — every knob shipped in
+    /// Same file the Avocado.app settings UI edits: every knob shipped in
     /// the desktop is reachable here.
     Config {
         #[command(subcommand)]
@@ -5462,7 +5473,7 @@ enum VmCommands {
         #[command(subcommand)]
         command: VmServiceCommands,
     },
-    /// Long-lived hibernation supervisor. Internal — spawned by `vm start`,
+    /// Long-lived hibernation supervisor. Internal: spawned by `vm start`,
     /// not for direct use. Owns the user-facing SSH port AND docker
     /// socket, proxies to QEMU's internal hostfwd / SSH tunnel, and
     /// sends QMP stop/cont on the idle timeout. On Windows the docker
@@ -5955,6 +5966,37 @@ mod tests {
     }
 
     #[test]
+    fn claim_tokens_create_expires_at_flags() {
+        let base = [
+            "avocado",
+            "connect",
+            "claim-tokens",
+            "create",
+            "--name",
+            "t",
+        ];
+        let with = |extra: &[&str]| {
+            let args: Vec<String> = base.iter().chain(extra).map(|s| s.to_string()).collect();
+            on_big_stack(move || Cli::try_parse_from(args).map(|cli| cli.command))
+        };
+
+        match with(&["--expires-at", "2027-01-31"]).expect("parses") {
+            Commands::Connect {
+                command:
+                    ConnectCommands::ClaimTokens {
+                        command: ConnectClaimTokensCommands::Create { expires_at, .. },
+                    },
+            } => assert_eq!(
+                expires_at.map(|e| e.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                Some("2027-01-31T23:59:59Z".to_string())
+            ),
+            _ => panic!("expected connect claim-tokens create"),
+        }
+        assert!(with(&["--expires-at", "2027-01-31", "--no-expiration"]).is_err());
+        assert!(with(&["--expires-at", "not-a-date"]).is_err());
+    }
+
+    #[test]
     fn feed_index_parses_directory() {
         match parse_cli(&["avocado", "feed", "index", "/srv/rpms"]) {
             Commands::Feed {
@@ -6073,7 +6115,7 @@ mod tests {
     /// `connect upload` talks to Docker (prerequisite stamp check +
     /// in-container artifact discovery), so it must route to the avocado-vm.
     /// The other `connect` subcommands are pure Connect-API calls and must
-    /// NOT route — routing can auto-start the VM, which is wrong for e.g.
+    /// NOT route: routing can auto-start the VM, which is wrong for e.g.
     /// `connect auth`/`deploy`. Pins the Docker-socket fix against regressions
     /// (dropping the upload arm, or over-broadly routing all of `Connect`).
     /// `--output json` must not imply `--force`.
