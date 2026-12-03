@@ -1331,6 +1331,14 @@ echo -n '}}'
             content_key_name.as_deref(),
             None, // Don't fall back to signing key yet — check Level 1 first
         )?;
+        if is_connect {
+            for s in [signer.as_ref(), content_signer.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                crate::utils::update_signing::ensure_connect_keytype(s)?;
+            }
+        }
 
         if let (None, Some(content_signer)) = (&signer, content_signer) {
             if is_connect {

@@ -257,7 +257,8 @@ fn load_signer_from_files(keytype: TufKeyType, base_path: &Path) -> Result<TufSi
             Ok(tuf_signer_from_parts(sk, pk))
         }
         TufKeyType::MlDsa65 => {
-            let (seed, public) = read_key_files(base_path)?;
+            let (seed, public) =
+                read_key_files(base_path, crate::utils::signing_keys::MLDSA65_KEY_PREFIX)?;
             let signer = mldsa65_signer_from_seed(&seed)?;
             if signer.public_key_hex != hex_encode(&public) {
                 anyhow::bail!("Public key does not match private key seed");
@@ -294,6 +295,20 @@ pub fn resolve_content_key(
     }
 }
 
+/// Refuse a key Connect cannot take yet. Its upload and delegate-key paths
+/// carry no keytype and assume Ed25519, so a build with any other key would
+/// only fail at upload, after the whole build.
+pub fn ensure_connect_keytype(signer: &TufSigner) -> Result<()> {
+    if signer.keytype != TufKeyType::Ed25519 {
+        anyhow::bail!(
+            "Signing key {} is {}; Connect projects accept only ed25519 TUF keys today",
+            signer.key_id,
+            signer.keytype.keytype()
+        );
+    }
+    Ok(())
+}
+
 /// Sign a root.json that Connect proposed (`pending_root_json`, a full
 /// `{"signed", "signatures"}` document) with `signer`, returning the
 /// `{"keyid", "sig"}` object to send back. The signature covers the JCS
@@ -317,7 +332,9 @@ fn uri_to_path(uri: &str) -> Result<PathBuf> {
     }
 }
 
-fn read_key_files(base_path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
+/// Read `<base>.key` and `<base>.pub`. The private file must start with
+/// `private_prefix` (empty for Ed25519), which is stripped before decoding.
+fn read_key_files(base_path: &Path, private_prefix: &str) -> Result<(Vec<u8>, Vec<u8>)> {
     let private_key_path = base_path.with_extension("key");
     let public_key_path = base_path.with_extension("pub");
 
@@ -326,9 +343,18 @@ fn read_key_files(base_path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     let public_b64 = fs::read_to_string(&public_key_path)
         .with_context(|| format!("Failed to read public key: {}", public_key_path.display()))?;
 
+    let private_b64 = private_b64.trim();
+    let private_b64 = private_b64.strip_prefix(private_prefix).with_context(|| {
+        format!(
+            "Private key {} is not a {} key",
+            private_key_path.display(),
+            private_prefix.trim_end_matches(':')
+        )
+    })?;
+
     use base64::prelude::*;
     let seed_bytes = BASE64_STANDARD
-        .decode(private_b64.trim())
+        .decode(private_b64)
         .context("Failed to decode private key")?;
     let public_bytes = BASE64_STANDARD
         .decode(public_b64.trim())
@@ -337,7 +363,7 @@ fn read_key_files(base_path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 fn load_keypair_from_files(base_path: &Path) -> Result<(SecretKey, PublicKey)> {
-    let (seed_bytes, public_bytes) = read_key_files(base_path)?;
+    let (seed_bytes, public_bytes) = read_key_files(base_path, "")?;
 
     let seed =
         ed25519_compact::Seed::from_slice(&seed_bytes).context("Invalid ed25519 seed length")?;
@@ -546,7 +572,17 @@ pub fn generate_multi_key_root_json(
 /// Generate a TUF root.json signed by `signer`, with that same key authorized for
 /// all four roles (root, targets, snapshot, timestamp). Used by `avocado runtime build`.
 pub fn generate_root_json(signer: &TufSigner) -> Result<String> {
-    generate_multi_key_root_json(signer, &signer.public_key_hex, 1, 365)
+    // The signer's own key, keytype included, for every role.
+    let role = TufRoleKeys::single(signer.public_key());
+    let spec = TufRootSpec {
+        root: role.clone(),
+        targets: role.clone(),
+        snapshot: role.clone(),
+        timestamp: role,
+        version: 1,
+        expires: chrono::Utc::now() + chrono::Duration::days(365),
+    };
+    generate_root_json_from_spec(&spec, &[signer])
 }
 
 /// The build-time warning for a baked trust anchor that a plain, locally-signed
@@ -1048,10 +1084,20 @@ mod tests {
         assert!(check(TufRoleKeys::single(a.public_key()), &[&a, &a]).contains("twice"));
     }
 
-    fn write_key_files(dir: &Path, name: &str, seed: &[u8], public: &[u8]) -> KeyEntry {
+    fn write_key_files(
+        dir: &Path,
+        name: &str,
+        prefix: &str,
+        seed: &[u8],
+        public: &[u8],
+    ) -> KeyEntry {
         use base64::prelude::*;
         let base = dir.join(name);
-        fs::write(base.with_extension("key"), BASE64_STANDARD.encode(seed)).unwrap();
+        fs::write(
+            base.with_extension("key"),
+            format!("{prefix}{}", BASE64_STANDARD.encode(seed)),
+        )
+        .unwrap();
         fs::write(base.with_extension("pub"), BASE64_STANDARD.encode(public)).unwrap();
         KeyEntry {
             keyid: name.to_string(),
@@ -1066,8 +1112,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
 
         let pq = fixed_mldsa65(9);
-        let mut pq_entry =
-            write_key_files(tmp.path(), "pq", &[9u8; 32], &unhex(&pq.public_key_hex));
+        let mut pq_entry = write_key_files(
+            tmp.path(),
+            "pq",
+            crate::utils::signing_keys::MLDSA65_KEY_PREFIX,
+            &[9u8; 32],
+            &unhex(&pq.public_key_hex),
+        );
         pq_entry.algorithm = "ml-dsa-65".into();
 
         let err = tuf_signer_from_entry("pq", &pq_entry, false)
@@ -1082,7 +1133,7 @@ mod tests {
         assert_eq!(signer.key_id, pq.key_id);
 
         let kp = KeyPair::from_seed(ed25519_compact::Seed::from([3u8; 32]));
-        let mut ed_entry = write_key_files(tmp.path(), "ed", &[3u8; 32], kp.pk.as_ref());
+        let mut ed_entry = write_key_files(tmp.path(), "ed", "", &[3u8; 32], kp.pk.as_ref());
         ed_entry.algorithm = "ed25519".into();
         let signer = tuf_signer_from_entry("ed", &ed_entry, false).unwrap();
         assert_eq!(signer.keytype, TufKeyType::Ed25519);
@@ -1099,11 +1150,68 @@ mod tests {
     fn mldsa65_key_files_must_match() {
         let tmp = tempfile::tempdir().unwrap();
         let other = fixed_mldsa65(2);
-        let mut entry =
-            write_key_files(tmp.path(), "pq", &[1u8; 32], &unhex(&other.public_key_hex));
+        let mut entry = write_key_files(
+            tmp.path(),
+            "pq",
+            crate::utils::signing_keys::MLDSA65_KEY_PREFIX,
+            &[1u8; 32],
+            &unhex(&other.public_key_hex),
+        );
         entry.algorithm = "ml-dsa-65".into();
         let err = tuf_signer_from_entry("pq", &entry, true).err().unwrap();
         assert!(err.to_string().contains("does not match"), "{err}");
+    }
+
+    #[test]
+    fn mldsa65_and_ed25519_key_files_cannot_be_confused() {
+        // An ML-DSA seed is 32 bytes like an Ed25519 one; the file prefix keeps
+        // either loader from taking the other's key.
+        let tmp = tempfile::tempdir().unwrap();
+        let pq = fixed_mldsa65(9);
+        let mut unprefixed =
+            write_key_files(tmp.path(), "pq", "", &[9u8; 32], &unhex(&pq.public_key_hex));
+        unprefixed.algorithm = "ml-dsa-65".into();
+        let err = tuf_signer_from_entry("pq", &unprefixed, true)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("not a ml-dsa-65 key"), "{err}");
+
+        let mut as_ed = write_key_files(
+            tmp.path(),
+            "pq2",
+            crate::utils::signing_keys::MLDSA65_KEY_PREFIX,
+            &[9u8; 32],
+            &unhex(&pq.public_key_hex),
+        );
+        as_ed.algorithm = "ed25519".into();
+        assert!(tuf_signer_from_entry("pq2", &as_ed, false).is_err());
+    }
+
+    #[test]
+    fn mldsa65_sideload_root_authorizes_the_signing_key_for_every_role() {
+        // `avocado build` with no Connect: one key signs everything, so the
+        // root must list that key, with its own keytype, for all four roles.
+        let signer = fixed_mldsa65(8);
+        let doc: serde_json::Value =
+            serde_json::from_str(&generate_root_json(&signer).unwrap()).unwrap();
+        let keys = doc["signed"]["keys"].as_object().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[&signer.key_id]["keytype"], "ml-dsa-65");
+        for role in ["root", "targets", "snapshot", "timestamp"] {
+            assert_eq!(
+                doc["signed"]["roles"][role]["keyids"],
+                serde_json::json!([signer.key_id]),
+                "{role}"
+            );
+        }
+        assert_all_sigs_verify(&doc);
+    }
+
+    #[test]
+    fn connect_projects_take_only_ed25519_keys() {
+        assert!(ensure_connect_keytype(&fixed_ed25519(1)).is_ok());
+        let err = ensure_connect_keytype(&fixed_mldsa65(1)).unwrap_err();
+        assert!(err.to_string().contains("only ed25519"), "{err}");
     }
 
     #[test]

@@ -149,7 +149,12 @@ impl SigningKeysCreateCommand {
             ensure_keytype_allowed(TufKeyType::MlDsa65, experimental_keytypes_enabled())?;
             let (seed, public) = crate::utils::signing_keys::generate_mldsa65_keypair()?;
             let keyid = crate::utils::signing_keys::keyid_for_public_bytes(&public);
-            let base = crate::utils::signing_keys::save_seed_keypair(&keyid, &seed, &public)?;
+            let base = crate::utils::signing_keys::save_seed_keypair(
+                &keyid,
+                crate::utils::signing_keys::MLDSA65_KEY_PREFIX,
+                &seed,
+                &public,
+            )?;
             (
                 keyid,
                 path_to_file_uri(&base),

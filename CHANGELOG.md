@@ -16,7 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rotate-server-key` sign through the same signer as `build` and `deploy`.
   An experimental ML-DSA-65 keytype (`signing-keys create --algorithm
   ml-dsa-65`) is refused unless `AVOCADO_TUF_EXPERIMENTAL_KEYTYPES=1` is set,
-  because devices without a verifier for it would stop taking updates.
+  because devices without a verifier for it would stop taking updates. Its
+  private key file carries an `ml-dsa-65:` prefix so image signing (in this
+  and older releases) refuses it instead of signing with a derived Ed25519
+  key, and Connect projects refuse it at build time.
   `connect keys register` now refuses a non-Ed25519 key, which Connect would
   have recorded as Ed25519.
 - **`provision --bundle` stubs a missing `path:` feed.** A replay on a machine

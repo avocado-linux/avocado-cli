@@ -177,13 +177,30 @@ pub fn save_keypair(
     verifying_key: &PublicKey,
 ) -> Result<PathBuf> {
     // Store the 32-byte seed, which can be used to reconstruct the key
-    save_seed_keypair(keyid, signing_key.seed().as_ref(), verifying_key.as_ref())
+    save_seed_keypair(
+        keyid,
+        "",
+        signing_key.seed().as_ref(),
+        verifying_key.as_ref(),
+    )
 }
 
-/// Save a key as `<keyid>.key` (base64 seed, mode 0600) and `<keyid>.pub`
-/// (base64 raw public key) in the signing keys directory. The layout every
-/// seed-based keytype shares (ed25519, ml-dsa-65).
-pub fn save_seed_keypair(keyid: &str, seed: &[u8], public_key: &[u8]) -> Result<PathBuf> {
+/// Prefix of an ML-DSA-65 `.key` file, before the base64 seed. Its seed is
+/// 32 bytes like an Ed25519 one, so without a marker any Ed25519 loader
+/// (including older CLIs, which never check the registry algorithm when
+/// signing images) would quietly derive an Ed25519 key from it. The prefix
+/// makes their base64 decode fail instead.
+pub const MLDSA65_KEY_PREFIX: &str = "ml-dsa-65:";
+
+/// Save a key as `<keyid>.key` (`private_prefix` + base64 seed, mode 0600)
+/// and `<keyid>.pub` (base64 raw public key) in the signing keys directory.
+/// Ed25519 uses no prefix; other keytypes use one (see [`MLDSA65_KEY_PREFIX`]).
+pub fn save_seed_keypair(
+    keyid: &str,
+    private_prefix: &str,
+    seed: &[u8],
+    public_key: &[u8],
+) -> Result<PathBuf> {
     let keys_dir = get_signing_keys_dir()?;
     fs::create_dir_all(&keys_dir).with_context(|| {
         format!(
@@ -196,7 +213,7 @@ pub fn save_seed_keypair(keyid: &str, seed: &[u8], public_key: &[u8]) -> Result<
     let private_key_path = base_path.with_extension("key");
     let public_key_path = base_path.with_extension("pub");
 
-    let private_key_b64 = BASE64_STANDARD.encode(seed);
+    let private_key_b64 = format!("{private_prefix}{}", BASE64_STANDARD.encode(seed));
     fs::write(&private_key_path, &private_key_b64).with_context(|| {
         format!(
             "Failed to write private key: {}",
