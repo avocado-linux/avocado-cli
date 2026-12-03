@@ -7,6 +7,9 @@ use crate::utils::signing_keys::{
     generate_keyid, generate_keypair, get_signing_keys_dir, is_pkcs11_uri, path_to_file_uri,
     save_keypair, KeyEntry, KeysRegistry,
 };
+use crate::utils::update_signing::{
+    ensure_keytype_allowed, experimental_keytypes_enabled, TufKeyType,
+};
 
 /// Command to create a new signing key or register an external key
 pub struct SigningKeysCreateCommand {
@@ -134,6 +137,25 @@ impl SigningKeysCreateCommand {
             }
             let (keyid, uri) = self.create_rsa_pem()?;
             (keyid, uri, self.algorithm.clone(), "file".to_string())
+        } else if self.algorithm == TufKeyType::MlDsa65.algorithm() {
+            if self.pkcs11_device.is_some() || self.uri.is_some() {
+                anyhow::bail!(
+                    "--algorithm {} is file-based; it cannot be combined with PKCS#11 options",
+                    self.algorithm
+                );
+            }
+            // Post-quantum TUF signing key. Experimental until device
+            // verifiers that understand it have shipped.
+            ensure_keytype_allowed(TufKeyType::MlDsa65, experimental_keytypes_enabled())?;
+            let (seed, public) = crate::utils::signing_keys::generate_mldsa65_keypair()?;
+            let keyid = crate::utils::signing_keys::keyid_for_public_bytes(&public);
+            let base = crate::utils::signing_keys::save_seed_keypair(&keyid, &seed, &public)?;
+            (
+                keyid,
+                path_to_file_uri(&base),
+                self.algorithm.clone(),
+                "file".to_string(),
+            )
         } else if self.algorithm != "ed25519" {
             anyhow::bail!(
                 "--algorithm {}: expected ed25519, rsa2048, rsa4096 or hmac-sha256",

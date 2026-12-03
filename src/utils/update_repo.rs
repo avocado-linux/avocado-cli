@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::utils::update_signing::TufSigner;
+use crate::utils::update_signing::{sign_all, TufSigner, TufSignerSet};
 
 /// Fixed namespace UUID for generating content-addressable image IDs.
 /// image_id = UUIDv5(AVOCADO_IMAGE_NAMESPACE, sha256_hex_of_image_content)
@@ -51,19 +51,33 @@ pub fn generate_content_only_metadata(
     runtime_uuid: &str,
     content_signer: &TufSigner,
 ) -> Result<ContentOnlyMetadata> {
-    generate_content_only_metadata_at(targets, runtime_uuid, content_signer, chrono::Utc::now())
+    generate_content_only_metadata_with(
+        targets,
+        runtime_uuid,
+        &TufSignerSet::single(content_signer),
+    )
+}
+
+/// [`generate_content_only_metadata`] with a set of content keys: all of them
+/// sign the delegation, and the carrier lists them with `content.threshold`.
+pub fn generate_content_only_metadata_with(
+    targets: &[TargetFileInfo],
+    runtime_uuid: &str,
+    content: &TufSignerSet,
+) -> Result<ContentOnlyMetadata> {
+    generate_content_only_metadata_at(targets, runtime_uuid, content, chrono::Utc::now())
 }
 
 fn generate_content_only_metadata_at(
     targets: &[TargetFileInfo],
     runtime_uuid: &str,
-    content_signer: &TufSigner,
+    content: &TufSignerSet,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<ContentOnlyMetadata> {
     let delegated_targets_json =
-        generate_delegated_targets_json(runtime_uuid, targets, content_signer, now)?;
+        generate_delegated_targets_json(runtime_uuid, targets, content, now)?;
 
-    let targets_json = generate_unsigned_targets_json(runtime_uuid, content_signer, now)?;
+    let targets_json = generate_unsigned_targets_json(runtime_uuid, content, now)?;
 
     Ok(ContentOnlyMetadata {
         targets_json,
@@ -86,13 +100,25 @@ pub fn generate_repo_metadata(
     signer: &TufSigner,
     content_signer: &TufSigner,
 ) -> Result<RepoMetadata> {
-    generate_repo_metadata_at(
+    generate_repo_metadata_with(
         targets,
         runtime_uuid,
-        signer,
-        content_signer,
-        chrono::Utc::now(),
+        &[signer],
+        &TufSignerSet::single(content_signer),
     )
+}
+
+/// [`generate_repo_metadata`] with several keys. Every one of `signers` signs
+/// targets/snapshot/timestamp (the root says how many a device needs); every
+/// one of `content.signers` signs the delegation, which targets.json lists
+/// with `content.threshold`.
+pub fn generate_repo_metadata_with(
+    targets: &[TargetFileInfo],
+    runtime_uuid: &str,
+    signers: &[&TufSigner],
+    content: &TufSignerSet,
+) -> Result<RepoMetadata> {
+    generate_repo_metadata_at(targets, runtime_uuid, signers, content, chrono::Utc::now())
 }
 
 /// Same as [`generate_repo_metadata`] with the generation time supplied.
@@ -107,14 +133,14 @@ pub fn generate_repo_metadata(
 fn generate_repo_metadata_at(
     targets: &[TargetFileInfo],
     runtime_uuid: &str,
-    signer: &TufSigner,
-    content_signer: &TufSigner,
+    signer: &[&TufSigner],
+    content: &TufSignerSet,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<RepoMetadata> {
     let delegated_targets_json =
-        generate_delegated_targets_json(runtime_uuid, targets, content_signer, now)?;
+        generate_delegated_targets_json(runtime_uuid, targets, content, now)?;
 
-    let targets_json = generate_targets_json(runtime_uuid, content_signer, signer, now)?;
+    let targets_json = generate_targets_json(runtime_uuid, content, signer, now)?;
 
     let delegation_path = format!("delegations/runtime-{runtime_uuid}.json");
     let snapshot_json = generate_snapshot_json(
@@ -140,7 +166,7 @@ fn generate_repo_metadata_at(
 pub fn generate_delegated_targets_json(
     runtime_uuid: &str,
     targets: &[TargetFileInfo],
-    content_signer: &TufSigner,
+    content: &TufSignerSet,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String> {
     // 5-year TTL for delegated content
@@ -172,15 +198,16 @@ pub fn generate_delegated_targets_json(
         "_delegation_name": format!("runtime-{runtime_uuid}")
     });
 
-    sign_metadata(&signed, content_signer)
+    content.role_keys().validate("delegation")?;
+    sign_metadata(&signed, &content.signers)
 }
 
 /// Generate `targets.json` in delegated format — empty inline targets with a
 /// delegation entry pointing to `runtime-<uuid>`.
 fn generate_targets_json(
     runtime_uuid: &str,
-    content_signer: &TufSigner,
-    signer: &TufSigner,
+    content: &TufSignerSet,
+    signer: &[&TufSigner],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String> {
     // 5-year TTL for top-level targets
@@ -192,24 +219,7 @@ fn generate_targets_json(
         "expires": expires_str,
         "spec_version": "1.0.0",
         "targets": {},
-        "delegations": {
-            "keys": {
-                &content_signer.key_id: {
-                    "keytype": "ed25519",
-                    "keyval": { "public": &content_signer.public_key_hex },
-                    "scheme": "ed25519"
-                }
-            },
-            "roles": [
-                {
-                    "name": format!("runtime-{runtime_uuid}"),
-                    "keyids": [&content_signer.key_id],
-                    "threshold": 1,
-                    "paths": ["manifest.json", "*.raw"],
-                    "terminating": true
-                }
-            ]
-        },
+        "delegations": delegations_json(runtime_uuid, content)?,
         "version": now.timestamp()
     });
 
@@ -221,7 +231,7 @@ fn generate_targets_json(
 /// record the content key info so upload can read it.
 fn generate_unsigned_targets_json(
     runtime_uuid: &str,
-    content_signer: &TufSigner,
+    content: &TufSignerSet,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String> {
     let expires = now + chrono::Duration::days(365 * 5);
@@ -232,24 +242,7 @@ fn generate_unsigned_targets_json(
         "expires": expires_str,
         "spec_version": "1.0.0",
         "targets": {},
-        "delegations": {
-            "keys": {
-                &content_signer.key_id: {
-                    "keytype": "ed25519",
-                    "keyval": { "public": &content_signer.public_key_hex },
-                    "scheme": "ed25519"
-                }
-            },
-            "roles": [
-                {
-                    "name": format!("runtime-{runtime_uuid}"),
-                    "keyids": [&content_signer.key_id],
-                    "threshold": 1,
-                    "paths": ["manifest.json", "*.raw"],
-                    "terminating": true
-                }
-            ]
-        },
+        "delegations": delegations_json(runtime_uuid, content)?,
         "version": now.timestamp()
     });
 
@@ -267,7 +260,7 @@ fn generate_snapshot_json(
     targets_json: &str,
     delegated_targets_json: &str,
     delegation_path: &str,
-    signer: &TufSigner,
+    signer: &[&TufSigner],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String> {
     // 90-day TTL for snapshot
@@ -305,7 +298,7 @@ fn generate_snapshot_json(
 /// Generate `timestamp.json` covering `snapshot.json`. 7-day TTL.
 fn generate_timestamp_json(
     snapshot_json: &str,
-    signer: &TufSigner,
+    signer: &[&TufSigner],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String> {
     let expires = now + chrono::Duration::days(7);
@@ -331,18 +324,36 @@ fn generate_timestamp_json(
     sign_metadata(&signed, signer)
 }
 
-fn sign_metadata(signed: &serde_json::Value, signer: &TufSigner) -> Result<String> {
+/// The `delegations` object of a targets.json: the content keys, each with its
+/// own keytype, and the `runtime-<uuid>` role with their threshold.
+fn delegations_json(runtime_uuid: &str, content: &TufSignerSet) -> Result<serde_json::Value> {
+    let role = content.role_keys();
+    role.validate("delegation")?;
+    let keys: serde_json::Map<String, serde_json::Value> = role
+        .keys
+        .iter()
+        .map(|k| (k.key_id(), k.descriptor()))
+        .collect();
+    Ok(serde_json::json!({
+        "keys": keys,
+        "roles": [
+            {
+                "name": format!("runtime-{runtime_uuid}"),
+                "keyids": role.key_ids(),
+                "threshold": role.threshold,
+                "paths": ["manifest.json", "*.raw"],
+                "terminating": true
+            }
+        ]
+    }))
+}
+
+fn sign_metadata(signed: &serde_json::Value, signers: &[&TufSigner]) -> Result<String> {
     let canonical = serde_jcs::to_string(signed).context("Failed to serialize canonical JSON")?;
-    let sig_bytes = (signer.sign_fn)(canonical.as_bytes()).context("Failed to sign metadata")?;
-    let sig_hex = hex_encode(&sig_bytes);
+    let signatures = sign_all(signers, canonical.as_bytes()).context("Failed to sign metadata")?;
 
     let envelope: serde_json::Value = serde_json::json!({
-        "signatures": [
-            {
-                "keyid": &signer.key_id,
-                "sig": sig_hex
-            }
-        ],
+        "signatures": signatures,
         "signed": signed
     });
 
@@ -546,8 +557,8 @@ mod tests {
         let repo = generate_repo_metadata_at(
             &sample_targets(),
             TEST_UUID,
-            &signer,
-            &signer,
+            &[&signer],
+            &TufSignerSet::single(&signer),
             gen_time(secs),
         )
         .unwrap();
@@ -580,8 +591,8 @@ mod tests {
         let repo = generate_repo_metadata_at(
             &sample_targets(),
             TEST_UUID,
-            &signer,
-            &signer,
+            &[&signer],
+            &TufSignerSet::single(&signer),
             gen_time(1_800_000_000),
         )
         .unwrap();
@@ -611,7 +622,7 @@ mod tests {
         let out = generate_content_only_metadata_at(
             &sample_targets(),
             TEST_UUID,
-            &signer,
+            &TufSignerSet::single(&signer),
             gen_time(1_800_000_007),
         )
         .unwrap();
@@ -672,8 +683,8 @@ mod tests {
         let repo = generate_repo_metadata_at(
             &targets,
             TEST_UUID,
-            &signer,
-            &content_signer,
+            &[&signer],
+            &TufSignerSet::single(&content_signer),
             gen_time(FIXTURE_TIME),
         )
         .unwrap();
@@ -765,6 +776,119 @@ mod tests {
     }
 
     #[test]
+    fn default_delegation_matches_the_ed25519_only_writer() {
+        let signer = test_signer();
+        let content = test_signer_b();
+        let repo = generate_repo_metadata(&sample_targets(), TEST_UUID, &signer, &content).unwrap();
+        let targets: serde_json::Value = serde_json::from_str(&repo.targets_json).unwrap();
+        // The literal the CLI wrote before keytype agility.
+        let legacy = serde_json::json!({
+            "keys": {
+                &content.key_id: {
+                    "keytype": "ed25519",
+                    "keyval": { "public": &content.public_key_hex },
+                    "scheme": "ed25519"
+                }
+            },
+            "roles": [{
+                "name": format!("runtime-{TEST_UUID}"),
+                "keyids": [&content.key_id],
+                "threshold": 1,
+                "paths": ["manifest.json", "*.raw"],
+                "terminating": true
+            }]
+        });
+        assert_eq!(targets["signed"]["delegations"], legacy);
+        assert_eq!(targets["signatures"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn metadata_carries_key_lists_thresholds_and_every_signature() {
+        use crate::utils::update_signing::TufPublicKey;
+        let a = test_signer();
+        let b = test_signer_b();
+        let c1 = test_signer();
+        let c2 = crate::utils::update_signing::mldsa65_signer_from_seed(&[5u8; 32]).unwrap();
+        let content = TufSignerSet {
+            signers: vec![&c1, &c2],
+            threshold: 2,
+        };
+        let repo =
+            generate_repo_metadata_with(&sample_targets(), TEST_UUID, &[&a, &b], &content).unwrap();
+
+        for json in [
+            &repo.targets_json,
+            &repo.snapshot_json,
+            &repo.timestamp_json,
+        ] {
+            let doc: serde_json::Value = serde_json::from_str(json).unwrap();
+            let ids: Vec<&str> = doc["signatures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["keyid"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, [a.key_id.as_str(), b.key_id.as_str()]);
+        }
+
+        let targets: serde_json::Value = serde_json::from_str(&repo.targets_json).unwrap();
+        let deleg = &targets["signed"]["delegations"];
+        assert_eq!(deleg["roles"][0]["threshold"], 2);
+        assert_eq!(
+            deleg["roles"][0]["keyids"],
+            serde_json::json!([c1.key_id, c2.key_id])
+        );
+        assert_eq!(deleg["keys"][&c2.key_id]["keytype"], "ml-dsa-65");
+
+        // The delegation is signed by both content keys, and each signature
+        // verifies with the key targets.json lists for it.
+        let delegated: serde_json::Value =
+            serde_json::from_str(&repo.delegated_targets_json).unwrap();
+        let canonical = serde_jcs::to_string(&delegated["signed"]).unwrap();
+        let sigs = delegated["signatures"].as_array().unwrap();
+        assert_eq!(sigs.len(), 2);
+        for (sig, signer) in sigs.iter().zip([&c1, &c2]) {
+            assert_eq!(sig["keyid"], signer.key_id.as_str());
+            let key: TufPublicKey = signer.public_key();
+            let public: Vec<u8> = (0..key.public_hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&key.public_hex[i..i + 2], 16).unwrap())
+                .collect();
+            let sig_hex = sig["sig"].as_str().unwrap();
+            let sig_bytes: Vec<u8> = (0..sig_hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&sig_hex[i..i + 2], 16).unwrap())
+                .collect();
+            let alg: &dyn aws_lc_rs::signature::VerificationAlgorithm = match key.keytype {
+                crate::utils::update_signing::TufKeyType::Ed25519 => &aws_lc_rs::signature::ED25519,
+                crate::utils::update_signing::TufKeyType::MlDsa65 => {
+                    &aws_lc_rs::signature::ML_DSA_65
+                }
+            };
+            aws_lc_rs::signature::UnparsedPublicKey::new(alg, &public)
+                .verify(canonical.as_bytes(), &sig_bytes)
+                .expect("content signature verifies");
+        }
+    }
+
+    #[test]
+    fn delegation_threshold_above_key_count_is_refused() {
+        let c = test_signer();
+        let content = TufSignerSet {
+            signers: vec![&c],
+            threshold: 2,
+        };
+        let err = generate_repo_metadata_with(&sample_targets(), TEST_UUID, &[&c], &content)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("threshold 2"), "{err}");
+        let err = generate_content_only_metadata_with(&sample_targets(), TEST_UUID, &content)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("threshold 2"), "{err}");
+    }
+
+    #[test]
     fn test_generate_repo_metadata_valid_json() {
         let signer = test_signer();
         let content_signer = test_signer();
@@ -848,9 +972,13 @@ mod tests {
             },
         ];
 
-        let json =
-            generate_delegated_targets_json(TEST_UUID, &targets, &signer, chrono::Utc::now())
-                .unwrap();
+        let json = generate_delegated_targets_json(
+            TEST_UUID,
+            &targets,
+            &TufSignerSet::single(&signer),
+            chrono::Utc::now(),
+        )
+        .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
 
         assert_eq!(parsed["signed"]["_type"], "targets");

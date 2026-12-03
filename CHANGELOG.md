@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **TUF signing treats the keytype as data.** Root, targets, snapshot,
+  timestamp and delegation metadata can now carry key lists and thresholds
+  above 1, and each key is written with its own `keytype` and `scheme`. The
+  default output is unchanged: one Ed25519 key per role, threshold 1, byte for
+  byte what earlier releases wrote. `connect trust promote-root` and
+  `rotate-server-key` sign through the same signer as `build` and `deploy`.
+  An experimental ML-DSA-65 keytype (`signing-keys create --algorithm
+  ml-dsa-65`) is refused unless `AVOCADO_TUF_EXPERIMENTAL_KEYTYPES=1` is set,
+  because devices without a verifier for it would stop taking updates.
+  `connect keys register` now refuses a non-Ed25519 key, which Connect would
+  have recorded as Ed25519.
 - **`provision --bundle` stubs a missing `path:` feed.** A replay on a machine
   that lacks a `path:` feed directory writes an empty, valid repo there and
   prints a warning, instead of failing on the missing `repodata/repomd.xml`.

@@ -1,11 +1,8 @@
 use anyhow::{Context, Result};
-use base64::prelude::*;
-use ed25519_compact::{KeyPair, Seed};
 
 use crate::commands::connect::client;
-use crate::utils::jcs;
 use crate::utils::output::{print_info, print_success, OutputLevel};
-use crate::utils::signing_keys::{get_key_file_path, KeysRegistry};
+use crate::utils::update_signing::{resolve_signing_key, sign_pending_root};
 
 pub struct ConnectTrustRotateServerKeyCommand {
     pub key: Option<String>,
@@ -54,20 +51,9 @@ impl ConnectTrustRotateServerKeyCommand {
                 )
             })?;
 
-            let registry = KeysRegistry::load()?;
-            let key_entry = registry
-                .get_key(key_name)
-                .ok_or_else(|| anyhow::anyhow!("Key '{}' not found in registry", key_name))?;
-
-            let key_file = get_key_file_path(&key_entry.keyid)?;
-            let private_key_b64 = std::fs::read_to_string(key_file.with_extension("key"))
-                .context("Failed to read private key file")?;
-            let seed_bytes = BASE64_STANDARD
-                .decode(private_key_b64.trim())
-                .context("Failed to decode private key")?;
-            let seed = Seed::from_slice(&seed_bytes).context("Invalid seed bytes")?;
-            let keypair = KeyPair::from_seed(seed);
-            let public_hex = jcs::hex_encode(keypair.pk.as_ref());
+            // The registry key, whatever its keytype. Experimental keytypes stay
+            // behind the same flag as every other TUF signer.
+            let signer = resolve_signing_key(Some(key_name))?.context("No signing key given")?;
 
             print_info(
                 &format!(
@@ -88,27 +74,12 @@ impl ConnectTrustRotateServerKeyCommand {
             );
 
             // Step 2: Sign
-            let pending: serde_json::Value = serde_json::from_str(&propose.pending_root_json)
-                .context("Failed to parse pending root JSON")?;
-            let signed_map = pending
-                .get("signed")
-                .context("Pending root JSON missing 'signed' field")?;
-
-            let canonical = jcs::jcs_encode(signed_map);
-
             print_info(
                 &format!("Signing with key: {}...", key_name),
                 OutputLevel::Normal,
             );
 
-            let signature = keypair.sk.sign(canonical.as_bytes(), None);
-            let sig_hex = jcs::hex_encode(signature.as_ref());
-            let tuf_key_id = jcs::compute_tuf_key_id(&public_hex);
-
-            let sig_obj = serde_json::json!({
-                "keyid": tuf_key_id,
-                "sig": sig_hex
-            });
+            let sig_obj = sign_pending_root(&propose.pending_root_json, &signer)?;
 
             // Step 3: Commit
             print_info("Submitting signed configuration...", OutputLevel::Normal);
