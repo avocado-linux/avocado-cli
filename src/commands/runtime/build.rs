@@ -1331,14 +1331,6 @@ echo -n '}}'
             content_key_name.as_deref(),
             None, // Don't fall back to signing key yet — check Level 1 first
         )?;
-        if is_connect {
-            for s in [signer.as_ref(), content_signer.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                crate::utils::update_signing::ensure_connect_keytype(s)?;
-            }
-        }
 
         if let (None, Some(content_signer)) = (&signer, content_signer) {
             if is_connect {
@@ -2297,6 +2289,21 @@ echo "Set active runtime -> runtimes/$BUILD_ID""#,
 
         let mut signer =
             crate::utils::update_signing::resolve_signing_key(signing_key_name.as_deref())?;
+
+        // Fatal preflight, before any trust anchor or image is written: a
+        // Connect project's signing and content keys must be ones Connect
+        // takes. The later TUF staging step only warns on failure, so a check
+        // there would let the build finish with an unusable anchor.
+        let content_signer = crate::utils::update_signing::resolve_content_key(
+            config
+                .get_runtime_content_key_name(&self.runtime_name)
+                .as_deref(),
+            None,
+        )?;
+        crate::utils::update_signing::ensure_connect_signers(
+            is_connect,
+            &[signer.as_ref(), content_signer.as_ref()],
+        )?;
 
         // Auto-generate a development signing key if none configured and not a Connect project
         if signer.is_none() && !is_connect {

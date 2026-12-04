@@ -309,6 +309,17 @@ pub fn ensure_connect_keytype(signer: &TufSigner) -> Result<()> {
     Ok(())
 }
 
+/// [`ensure_connect_keytype`] for every configured key of a Connect project;
+/// nothing to check otherwise.
+pub fn ensure_connect_signers(is_connect: bool, signers: &[Option<&TufSigner>]) -> Result<()> {
+    if is_connect {
+        for s in signers.iter().flatten() {
+            ensure_connect_keytype(s)?;
+        }
+    }
+    Ok(())
+}
+
 /// Sign a root.json that Connect proposed (`pending_root_json`, a full
 /// `{"signed", "signatures"}` document) with `signer`, returning the
 /// `{"keyid", "sig"}` object to send back. The signature covers the JCS
@@ -1209,9 +1220,18 @@ mod tests {
 
     #[test]
     fn connect_projects_take_only_ed25519_keys() {
-        assert!(ensure_connect_keytype(&fixed_ed25519(1)).is_ok());
-        let err = ensure_connect_keytype(&fixed_mldsa65(1)).unwrap_err();
+        let ed = fixed_ed25519(1);
+        let pq = fixed_mldsa65(1);
+        assert!(ensure_connect_keytype(&ed).is_ok());
+        let err = ensure_connect_keytype(&pq).unwrap_err();
         assert!(err.to_string().contains("only ed25519"), "{err}");
+
+        // Either the signing or the content key can be the bad one.
+        assert!(ensure_connect_signers(true, &[Some(&ed), None]).is_ok());
+        assert!(ensure_connect_signers(true, &[Some(&ed), Some(&pq)]).is_err());
+        assert!(ensure_connect_signers(true, &[None, Some(&pq)]).is_err());
+        // Sideload projects are not Connect's concern.
+        assert!(ensure_connect_signers(false, &[Some(&pq), Some(&pq)]).is_ok());
     }
 
     #[test]

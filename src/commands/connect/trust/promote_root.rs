@@ -20,6 +20,10 @@ impl ConnectTrustPromoteRootCommand {
         // The registry key, whatever its keytype. Experimental keytypes stay
         // behind the same flag as every other TUF signer.
         let signer = resolve_signing_key(Some(&self.key))?.context("No signing key given")?;
+        // Connect checks the co-signature against the registered Ed25519 key,
+        // so refuse any other keytype before proposing: a rejected commit
+        // leaves the proposal open.
+        crate::utils::update_signing::ensure_connect_keytype(&signer)?;
 
         print_info(
             &format!("Proposing root trust transfer for org: {}", self.org),
