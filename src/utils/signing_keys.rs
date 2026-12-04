@@ -176,6 +176,31 @@ pub fn save_keypair(
     signing_key: &SecretKey,
     verifying_key: &PublicKey,
 ) -> Result<PathBuf> {
+    // Store the 32-byte seed, which can be used to reconstruct the key
+    save_seed_keypair(
+        keyid,
+        "",
+        signing_key.seed().as_ref(),
+        verifying_key.as_ref(),
+    )
+}
+
+/// Prefix of an ML-DSA-65 `.key` file, before the base64 seed. Its seed is
+/// 32 bytes like an Ed25519 one, so without a marker any Ed25519 loader
+/// (including older CLIs, which never check the registry algorithm when
+/// signing images) would quietly derive an Ed25519 key from it. The prefix
+/// makes their base64 decode fail instead.
+pub const MLDSA65_KEY_PREFIX: &str = "ml-dsa-65:";
+
+/// Save a key as `<keyid>.key` (`private_prefix` + base64 seed, mode 0600)
+/// and `<keyid>.pub` (base64 raw public key) in the signing keys directory.
+/// Ed25519 uses no prefix; other keytypes use one (see [`MLDSA65_KEY_PREFIX`]).
+pub fn save_seed_keypair(
+    keyid: &str,
+    private_prefix: &str,
+    seed: &[u8],
+    public_key: &[u8],
+) -> Result<PathBuf> {
     let keys_dir = get_signing_keys_dir()?;
     fs::create_dir_all(&keys_dir).with_context(|| {
         format!(
@@ -188,10 +213,7 @@ pub fn save_keypair(
     let private_key_path = base_path.with_extension("key");
     let public_key_path = base_path.with_extension("pub");
 
-    // Save private key (base64 encoded)
-    // Store the 32-byte seed, which can be used to reconstruct the key
-    let seed_bytes = signing_key.seed();
-    let private_key_b64 = BASE64_STANDARD.encode(seed_bytes.as_ref());
+    let private_key_b64 = format!("{private_prefix}{}", BASE64_STANDARD.encode(seed));
     fs::write(&private_key_path, &private_key_b64).with_context(|| {
         format!(
             "Failed to write private key: {}",
@@ -212,12 +234,28 @@ pub fn save_keypair(
         })?;
     }
 
-    // Save public key (base64 encoded)
-    let public_key_b64 = BASE64_STANDARD.encode(verifying_key.as_ref());
+    let public_key_b64 = BASE64_STANDARD.encode(public_key);
     fs::write(&public_key_path, &public_key_b64)
         .with_context(|| format!("Failed to write public key: {}", public_key_path.display()))?;
 
     Ok(base_path)
+}
+
+/// A new ML-DSA-65 key: its 32-byte seed and raw public key.
+pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>)> {
+    use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_65_SIGNING};
+    let seed: [u8; 32] = {
+        use rand::RngExt;
+        rand::rng().random()
+    };
+    let key_pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)
+        .map_err(|_| anyhow::anyhow!("Failed to generate an ML-DSA-65 key"))?;
+    Ok((seed.to_vec(), key_pair.public_key().as_ref().to_vec()))
+}
+
+/// Key ID for raw public key bytes: the same SHA-256 hex `generate_keyid` uses.
+pub fn keyid_for_public_bytes(public_key: &[u8]) -> String {
+    hex::encode(&Sha256::digest(public_key))
 }
 
 /// Name used for the auto-generated development signing key.
