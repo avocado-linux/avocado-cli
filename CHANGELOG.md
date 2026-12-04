@@ -57,6 +57,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   you pass wins; it was always `1`. `AVOCADO_AGENT_SOCK` is also set when the
   run is routed through the avocado-vm, not only when the socket exists on
   the host.
+- **A file removed from `var_files` leaves var staging.** Var staging persists
+  between builds and the var image is made from it, so a file dropped from an
+  extension's or a runtime's `var_files` stayed and reached the device on the
+  next provision. `runtime build` now records what the `var_files` copies
+  place, in `.stamps/runtime/<runtime>/var-staging.files`, and on the next
+  build removes what the current `var_files` no longer provide. A directory
+  goes only when it is empty, and files that `var_files` did not place stay.
+  The first build with this version has no record, so it removes nothing:
+  files that an earlier version left stay. To remove them once, run
+  `avocado runtime clean <runtime>`, then `avocado install` and
+  `avocado build`.
 
 ### Added
 - **`live_devices` in a provision profile's `container` block.** Set to
