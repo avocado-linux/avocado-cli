@@ -57,6 +57,14 @@ impl TufKeyType {
         self.keytype()
     }
 
+    /// Length in bytes of a raw public key of this keytype.
+    pub fn public_key_len(self) -> usize {
+        match self {
+            TufKeyType::Ed25519 => 32,
+            TufKeyType::MlDsa65 => 1952,
+        }
+    }
+
     /// The keytype for a registry `algorithm` name, if TUF can sign with it.
     pub fn from_algorithm(algorithm: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.algorithm() == algorithm)
@@ -435,10 +443,22 @@ impl TufRoleKeys {
         // count twice toward the threshold.
         let mut seen = BTreeSet::new();
         for key in &self.keys {
-            if key.public_hex.is_empty() || !key.public_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !key.public_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 anyhow::bail!(
                     "TUF role '{role}' has key {} whose public key is not hex",
                     key.key_id()
+                );
+            }
+            // A truncated or mistyped key (e.g. `connect.server_key`) would
+            // otherwise count toward a threshold nothing can ever meet.
+            let want = key.keytype.public_key_len();
+            if key.public_hex.len() != want * 2 {
+                anyhow::bail!(
+                    "TUF role '{role}' has a {} key of {} hex characters; it must be {} \
+                     ({want} bytes)",
+                    key.keytype.keytype(),
+                    key.public_hex.len(),
+                    want * 2
                 );
             }
             if !seen.insert((key.keytype, key.public_hex.to_ascii_lowercase())) {
@@ -1275,6 +1295,23 @@ mod tests {
         assert!(ensure_connect_signers(true, &[None, Some(&pq)]).is_err());
         // Sideload projects are not Connect's concern.
         assert!(ensure_connect_signers(false, &[Some(&pq), Some(&pq)]).is_ok());
+    }
+
+    #[test]
+    fn public_keys_must_have_their_keytype_length() {
+        // A truncated key next to a valid one must not count toward threshold 2.
+        let ed = fixed_ed25519(3);
+        for short in ["00", "", &ed.public_key_hex[..63]] {
+            let role = TufRoleKeys {
+                keys: vec![ed.public_key(), TufPublicKey::ed25519(short)],
+                threshold: 2,
+            };
+            assert!(role.validate("targets").is_err(), "{short:?}");
+        }
+        let pq = fixed_mldsa65(3);
+        assert_eq!(pq.public_key_hex.len(), 1952 * 2);
+        let pq_as_ed = TufPublicKey::ed25519(pq.public_key_hex.clone());
+        assert!(TufRoleKeys::single(pq_as_ed).validate("root").is_err());
     }
 
     #[test]

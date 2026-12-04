@@ -2294,16 +2294,20 @@ echo "Set active runtime -> runtimes/$BUILD_ID""#,
         // Connect project's signing and content keys must be ones Connect
         // takes. The later TUF staging step only warns on failure, so a check
         // there would let the build finish with an unusable anchor.
-        let content_signer = crate::utils::update_signing::resolve_content_key(
-            config
-                .get_runtime_content_key_name(&self.runtime_name)
-                .as_deref(),
-            None,
-        )?;
-        crate::utils::update_signing::ensure_connect_signers(
-            is_connect,
-            &[signer.as_ref(), content_signer.as_ref()],
-        )?;
+        // Connect only: a sideload build leaves a content-key problem to the
+        // non-fatal staging step, as before.
+        if is_connect {
+            let content_signer = crate::utils::update_signing::resolve_content_key(
+                config
+                    .get_runtime_content_key_name(&self.runtime_name)
+                    .as_deref(),
+                None,
+            )?;
+            crate::utils::update_signing::ensure_connect_signers(
+                true,
+                &[signer.as_ref(), content_signer.as_ref()],
+            )?;
+        }
 
         // Auto-generate a development signing key if none configured and not a Connect project
         if signer.is_none() && !is_connect {
