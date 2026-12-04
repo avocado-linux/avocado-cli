@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **An extension's SBOM excludes packages inherited from its seed dependency.**
+  When an extension's package database was seeded from the extension it
+  `depends_on`, the SBOM now lists only the packages the extension itself adds,
+  not the ones it inherited. This applies to both scope forms the scan emits:
+  `ext:<runtime>/<name>` for each runtime's extension and the runtime-less
+  `ext:<name>` for the install tree. SBOM contents change for every project
+  whose extensions use `depends_on`: an extension that depends on another
+  extension lists far fewer packages than before. The SBOM step also warns when
+  a seed dependency is missing from the scan, and when a dependency-seeded
+  extension still reports at least half of the packages its seed's database
+  held before subtraction, since either means inherited packages may still be
+  counted.
 - **Deploy and build errors no longer send you to `connect trust promote-root`.**
   A Connect-signed deploy (`avocado deploy --connect-sign`) needs a local
   `signing.key` and `connect.server_key`, not a level 2 root promotion, which
