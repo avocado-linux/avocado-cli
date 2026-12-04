@@ -80,9 +80,9 @@ pub fn experimental_keytypes_enabled() -> bool {
 pub fn ensure_keytype_allowed(keytype: TufKeyType, experimental: bool) -> Result<()> {
     if keytype.is_experimental() && !experimental {
         anyhow::bail!(
-            "TUF keytype '{}' is experimental: devices in the field may not verify it yet, \
-             and a device that cannot verify its root stops taking updates. \
-             Set {EXPERIMENTAL_KEYTYPES_ENV}=1 to use it anyway.",
+            "TUF keytype '{}' is experimental: no released avocadoctl verifies it, so an \
+             image whose update metadata uses it cannot take updates. It is for test rigs \
+             only. Set {EXPERIMENTAL_KEYTYPES_ENV}=1 to use it anyway.",
             keytype.keytype()
         );
     }
@@ -430,11 +430,29 @@ impl TufRoleKeys {
                 self.keys.len()
             );
         }
+        // Distinct by key material, not by key ID: the ID hashes the hex
+        // spelling, so one key written in two letter cases would otherwise
+        // count twice toward the threshold.
         let mut seen = BTreeSet::new();
         for key in &self.keys {
-            if !seen.insert(key.key_id()) {
+            if key.public_hex.is_empty() || !key.public_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                anyhow::bail!(
+                    "TUF role '{role}' has key {} whose public key is not hex",
+                    key.key_id()
+                );
+            }
+            if !seen.insert((key.keytype, key.public_hex.to_ascii_lowercase())) {
                 anyhow::bail!("TUF role '{role}' lists key {} twice", key.key_id());
             }
+        }
+        // Hybrid, never a swap: a role made only of experimental keys has no
+        // key any released verifier can check, so every device trusting it
+        // would be stuck on its current image for good.
+        if self.keys.iter().all(|k| k.keytype.is_experimental()) {
+            anyhow::bail!(
+                "TUF role '{role}' has only experimental keys; add an ed25519 key so the \
+                 role is a hybrid, not a replacement"
+            );
         }
         Ok(())
     }
@@ -1199,23 +1217,48 @@ mod tests {
     }
 
     #[test]
-    fn mldsa65_sideload_root_authorizes_the_signing_key_for_every_role() {
-        // `avocado build` with no Connect: one key signs everything, so the
-        // root must list that key, with its own keytype, for all four roles.
-        let signer = fixed_mldsa65(8);
-        let doc: serde_json::Value =
-            serde_json::from_str(&generate_root_json(&signer).unwrap()).unwrap();
-        let keys = doc["signed"]["keys"].as_object().unwrap();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[&signer.key_id]["keytype"], "ml-dsa-65");
-        for role in ["root", "targets", "snapshot", "timestamp"] {
-            assert_eq!(
-                doc["signed"]["roles"][role]["keyids"],
-                serde_json::json!([signer.key_id]),
-                "{role}"
-            );
-        }
-        assert_all_sigs_verify(&doc);
+    fn mldsa65_only_roots_and_delegations_are_refused() {
+        // An ML-DSA-only role has no key a released verifier can check: a
+        // device built with it could never update. Only hybrids are allowed.
+        let pq = fixed_mldsa65(8);
+        let err = generate_root_json(&pq).unwrap_err();
+        assert!(err.to_string().contains("only experimental keys"), "{err}");
+
+        let err = TufRoleKeys::single(pq.public_key())
+            .validate("delegation")
+            .unwrap_err();
+        assert!(err.to_string().contains("only experimental keys"), "{err}");
+
+        let ed = fixed_ed25519(8);
+        let hybrid = TufRoleKeys {
+            keys: vec![ed.public_key(), pq.public_key()],
+            threshold: 2,
+        };
+        assert!(hybrid.validate("root").is_ok());
+    }
+
+    #[test]
+    fn hex_case_aliases_of_one_key_count_once() {
+        let ed = fixed_ed25519(3);
+        let upper = TufPublicKey::ed25519(ed.public_key_hex.to_ascii_uppercase());
+        assert_ne!(
+            upper.key_id(),
+            ed.key_id,
+            "the IDs differ, the key does not"
+        );
+        let role = TufRoleKeys {
+            keys: vec![ed.public_key(), upper],
+            threshold: 2,
+        };
+        let err = role.validate("root").unwrap_err();
+        assert!(err.to_string().contains("twice"), "{err}");
+
+        let bad = TufRoleKeys::single(TufPublicKey::ed25519("zz"));
+        assert!(bad
+            .validate("root")
+            .unwrap_err()
+            .to_string()
+            .contains("not hex"));
     }
 
     #[test]

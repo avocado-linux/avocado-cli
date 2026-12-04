@@ -19,7 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because devices without a verifier for it would stop taking updates. Its
   private key file carries an `ml-dsa-65:` prefix so image signing (in this
   and older releases) refuses it instead of signing with a derived Ed25519
-  key, and Connect projects refuse it at build time.
+  key, and Connect projects refuse it at build time. A role or delegation made
+  only of ML-DSA-65 keys is refused: no released avocadoctl verifies it, so it
+  is allowed only next to an Ed25519 key.
   `connect keys register` now refuses a non-Ed25519 key, which Connect would
   have recorded as Ed25519.
 - **Deploy and build errors no longer send you to `connect trust promote-root`.**
