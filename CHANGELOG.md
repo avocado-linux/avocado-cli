@@ -37,7 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stacks runs where they cannot run (or with them turned off), `sdk install`
   and the clean commands (`sdk clean`, `rootfs clean`, `initramfs clean`,
   `clean --stamps`) refuse rather than change the empty volume and report
-  success. Removing its volume (`avocado clean`) still drops its view first,
+  success, and `save` refuses rather than archive an empty SDK (after a
+  reboot or an avocado-vm restart it remounts the view first). Removing its volume (`avocado clean`) still drops its view first,
   and refuses when that cannot be done while the view may be mounted where
   the CLI cannot see it (avocado-vm), naming the by-hand way out.
 - **`avocado stack`: see and reclaim the space stacks use.** `status`

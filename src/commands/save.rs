@@ -86,6 +86,9 @@ impl SaveCommand {
                 "No .avocado-state found. Run 'avocado install' or 'avocado build' first."
             )
         })?;
+        // After a reboot or an avocado-vm restart nothing has remounted the views yet, and the
+        // archive would hold an empty SDK.
+        crate::utils::stacks::mount_views_for_read(&self.container_tool, &volume_state).await?;
 
         if self.verbose {
             print_info(

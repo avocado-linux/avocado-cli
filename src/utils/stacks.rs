@@ -736,6 +736,27 @@ pub async fn remount_volume_views(tool: &str, volume: &str, on_stacks: bool) -> 
     Ok(())
 }
 
+/// Before a command reads a project's volume directly (`save`, `profiles`), not through
+/// `get_or_create_volume`: put its stack views back (a reboot or an avocado-vm restart drops
+/// the mounts), or fail when they cannot be, since the volume's own directory would read as an
+/// empty SDK.
+pub async fn mount_views_for_read(
+    tool: &str,
+    state: &crate::utils::volume::VolumeState,
+) -> Result<()> {
+    if !state.stacks {
+        return Ok(());
+    }
+    if active_root(tool).await.is_none() {
+        bail!(
+            "this project's SDK lives in stacks, which cannot run on this host right now (or are \
+             turned off), so its SDK is not mounted and would read as empty. Fix that and retry \
+             (`avocado stack config` checks again)."
+        );
+    }
+    remount_volume_views(tool, &state.volume_name, true).await
+}
+
 /// Before a plain install into a project whose SDK lives in a stack view: refuse when stacks
 /// are on but cannot run (the install would land where the view belongs and be taken over, or
 /// hide nothing useful, once stacks work again). Turned off on purpose (`enabled: false`,
@@ -1902,6 +1923,31 @@ esac
         assert!(
             out.contains("This project's SDK lives in stacks, which cannot run on this host"),
             "{out:?}"
+        );
+    }
+
+    /// `save` reads the volume without resolving it the usual way, and a reboot or avocado-vm
+    /// restart drops the view mounts: the views go back first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_direct_read_remounts_the_views_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fake_stacks(dir.path(), false, Vec::new());
+        set_test_host(
+            &s.helper.tool,
+            TestHost {
+                active: Some("/stacks".into()),
+                ..Default::default()
+            },
+        );
+        let mut state =
+            crate::utils::volume::VolumeState::new(dir.path().to_path_buf(), s.helper.tool.clone());
+        state.stacks = true;
+        mount_views_for_read(&s.helper.tool, &state).await.unwrap();
+        assert!(
+            helper_call_lines(dir.path()).contains(&format!("remount {}-", state.volume_name)),
+            "{:?}",
+            helper_call_lines(dir.path())
         );
     }
 

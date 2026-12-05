@@ -76,3 +76,29 @@ fn cleans_refuse_while_the_stack_view_cannot_be_reached() {
         }
     }
 }
+
+/// `save` tars the volume directly. Unmounted, the view reads as an empty SDK, and the archive
+/// would hold nothing while `save` reported success.
+#[cfg(unix)]
+#[test]
+fn save_refuses_while_the_stack_view_cannot_be_reached() {
+    let dir = project_on_stacks();
+    let stacks_root = dir.path().join("stacks");
+    for stacks in ["off", stacks_root.to_str().unwrap()] {
+        let out = avocado(
+            dir.path(),
+            stacks,
+            &[
+                "save",
+                "-o",
+                "out.tar",
+                "--container-tool",
+                "false",
+                "-C",
+                "avocado.yaml",
+            ],
+        );
+        assert_refused(&out, &format!("AVOCADO_STACKS={stacks} avocado save"));
+        assert!(!dir.path().join("out.tar").exists());
+    }
+}
