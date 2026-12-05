@@ -753,6 +753,24 @@ fn rm_rf(p: &Path) -> Result<()> {
     }
 }
 
+/// Whether anything at or under `p` (in an overlay upper) is an overlay stub: a metacopy
+/// file or a redirected entry, whose content comes from a lower path.
+fn holds_overlay_stub(p: &Path) -> Result<bool> {
+    if get_xattr(p, b"trusted.overlay.metacopy")?.is_some()
+        || get_xattr(p, b"trusted.overlay.redirect")?.is_some()
+    {
+        return Ok(true);
+    }
+    if fs::symlink_metadata(p)?.is_dir() {
+        for e in fs::read_dir(p)? {
+            if holds_overlay_stub(&e?.path())? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Remove a tree of empty directories; fail, deleting nothing more, at the first entry that
 /// is not one.
 fn remove_empty_tree(p: &Path) -> Result<()> {
@@ -1306,6 +1324,8 @@ impl Stacks {
         // A swap of the upper a crash interrupted: finish or undo it before mounting, or the
         // view would come up on an empty upper and the next switch would delete what it held.
         self.recover_upper(&v)?;
+        // Copies a switch that never finished made; the upper still has what they copied.
+        rm_rf(&dir.join("private.stage"))?;
         for d in ["upper", "work"] {
             fs::create_dir_all(dir.join(d))?;
         }
@@ -1390,12 +1410,21 @@ impl Stacks {
             dir.join("upper.old"),
         );
         fs::create_dir_all(&next)?;
+        let stage = dir.join("private.stage");
         for rel in Private::new(&v.private).present_under(&upper) {
             let to = next.join(&rel);
             if let Some(parent) = to.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::rename(upper.join(&rel), to)?;
+            // A private path `stage_private` copied whole (it held overlay stubs) goes over as
+            // that copy; the stubs stay behind with the old upper.
+            let staged = stage.join(&rel);
+            let from = if fs::symlink_metadata(&staged).is_ok() {
+                staged
+            } else {
+                upper.join(&rel)
+            };
+            fs::rename(from, to)?;
         }
         if fs::symlink_metadata(&upper).is_ok() {
             File::open(&upper)?.sync_all()?;
@@ -1405,8 +1434,36 @@ impl Stacks {
         fs::rename(&next, &upper)?;
         File::open(&dir)?.sync_all()?;
         rm_rf(&old)?;
+        rm_rf(&stage)?;
         rm_rf(&dir.join("work"))?;
         fs::create_dir_all(dir.join("work"))?;
+        Ok(())
+    }
+
+    /// Private paths whose upper holds overlay stubs (a metacopy file whose data is in the
+    /// layer, a directory redirected to a layer path: what a step's `mv` or `ln` of a layer
+    /// file into `runtimes/` leaves) only read right over the layer they were made on. Before
+    /// the view leaves that layer, copy each such private path whole through the mounted view
+    /// into `private.stage`; `reset_upper` carries the copy over instead of the stubs.
+    fn stage_private(&self, v: &ViewRecord) -> Result<()> {
+        let dir = self.view_dir(&v.name);
+        let stage = dir.join("private.stage");
+        rm_rf(&stage)?;
+        let (upper, merged) = (dir.join("upper"), self.merged(v));
+        for rel in Private::new(&v.private).present_under(&upper) {
+            if !holds_overlay_stub(&upper.join(&rel))? {
+                continue;
+            }
+            let to = stage.join(&rel);
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            run(Command::new("cp")
+                .args(["-a", "--reflink=auto"])
+                .arg(merged.join(&rel))
+                .arg(&to))
+            .with_context(|| format!("copy {} out of view {}", rel.display(), v.name))?;
+        }
         Ok(())
     }
 
@@ -1459,6 +1516,7 @@ impl Stacks {
             bail!("layer {key} is not stored here");
         }
         let mut v = self.mount_view(name, None, private)?;
+        self.stage_private(&v)?;
         self.umount_view(name)?;
         self.reset_upper(&v)?;
         v.layer = key.to_string();
@@ -1551,6 +1609,7 @@ impl Stacks {
         let stats = HashStats::default();
         w.todo = through;
         self.resolve(&mut w, &stats)?;
+        self.stage_private(&v)?;
         self.umount_view(name)?;
         w.todo = movable;
         let r = self.resolve(&mut w, &stats);
@@ -2966,6 +3025,42 @@ mod tests {
         assert_eq!(st.view("v").unwrap().unwrap().layer, EMPTY_KEY);
         assert!(!m.join("big").exists());
         assert_eq!(fs::read(m.join("includes/keep")).unwrap(), b"k");
+        it_cleanup(&dir, &st);
+    }
+
+    /// A layer file or directory moved into a private path leaves an overlay stub in the upper
+    /// (metacopy data, a redirect) that resolves against the layer it was made on. A commit or
+    /// a switch must carry the private path's content, not the stub, onto the next layer.
+    #[test]
+    #[ignore = "needs root and real mounts: tests/integration.sh"]
+    fn it_a_layer_file_moved_into_a_private_path_keeps_its_content() {
+        let Some((dir, st)) = it_stacks() else { return };
+        let v = st
+            .mount_view("v", Some(EMPTY_KEY), &["runtimes".to_string()])
+            .unwrap();
+        let m = st.merged(&v);
+        fs::create_dir_all(m.join("usr/d")).unwrap();
+        fs::write(m.join("usr/f"), vec![b'F'; 8192]).unwrap();
+        fs::write(m.join("usr/d/g"), vec![b'G'; 8192]).unwrap();
+        st.commit_view("v", "base", serde_json::json!({})).unwrap();
+        fs::create_dir_all(m.join("runtimes")).unwrap();
+        fs::rename(m.join("usr/f"), m.join("runtimes/f")).unwrap();
+        fs::rename(m.join("usr/d"), m.join("runtimes/d")).unwrap();
+        let check = |when: &str| {
+            let has = |p: &str, b: u8| fs::read(m.join(p)).ok() == Some(vec![b; 8192]);
+            assert!(has("runtimes/f", b'F'), "runtimes/f {when}");
+            assert!(has("runtimes/d/g", b'G'), "runtimes/d/g {when}");
+        };
+        check("before");
+        // The committed layer no longer has usr/f or usr/d.
+        st.commit_view("v", "moved", serde_json::json!({})).unwrap();
+        check("after the commit");
+        fs::write(m.join("usr/h"), vec![b'H'; 8192]).unwrap();
+        st.commit_view("v", "with-h", serde_json::json!({})).unwrap();
+        fs::rename(m.join("usr/h"), m.join("runtimes/h")).unwrap();
+        st.use_layer("v", EMPTY_KEY, &[]).unwrap();
+        check("after the switch");
+        assert!(fs::read(m.join("runtimes/h")).ok() == Some(vec![b'H'; 8192]));
         it_cleanup(&dir, &st);
     }
 
