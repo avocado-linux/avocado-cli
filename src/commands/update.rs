@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::utils::{
     config::Config,
-    container::{RunConfig, SdkContainer},
+    container::SdkContainer,
     lockfile::LockFile,
     output::{print_info, print_success, OutputLevel},
     snapshot,
@@ -150,19 +150,18 @@ impl UpdateCommand {
                 return;
             }
         };
-        let run = RunConfig {
-            container_image: container_image.to_string(),
-            target: target.to_string(),
-            command: metadata_refresh_script().to_string(),
-            verbose: self.verbose,
-            // The entrypoint defines DNF_SDK_HOST & co. natively; sourcing the
-            // environment file instead mangles those multi-line exports (the
-            // sysroot installs run the same way).
-            source_environment: false,
-            interactive: false,
-            ..Default::default()
-        };
-        match helper.run_in_container(run).await {
+        // The entrypoint defines DNF_SDK_HOST & co. natively; sourcing the
+        // environment file instead mangles those multi-line exports (the
+        // sysroot installs run the same way).
+        let dropped = crate::utils::stamps::drop_all_stamps(
+            &helper,
+            container_image,
+            target,
+            self.verbose,
+            false,
+        )
+        .await;
+        match dropped {
             Ok(true) => {
                 if self.verbose {
                     print_info("Dropped the install stamps.", OutputLevel::Normal);
@@ -180,28 +179,13 @@ impl UpdateCommand {
     }
 }
 
-/// Drop the sysroot install stamps so the next install runs dnf instead of
-/// skipping on stamps that still read current.
-fn metadata_refresh_script() -> &'static str {
-    r#"
-# The sysroot install stamps record "these inputs produced this sysroot"; a
-# feed that changed under them is not an input they can see, so a stamp that
-# still reads current would make the next install skip dnf altogether. Moving
-# forward means the next install has to run - drop them (same as
-# `avocado clean --stamps`).
-if [ -d "$AVOCADO_PREFIX/.stamps" ]; then
-    rm -rf "$AVOCADO_PREFIX/.stamps"
-fi
-"#
-}
-
 #[cfg(test)]
 mod tests {
-    use super::metadata_refresh_script;
+    use crate::utils::stamps::DROP_STAMPS_SCRIPT;
 
     #[test]
     fn update_drops_the_install_stamps_so_the_next_install_runs() {
-        let s = metadata_refresh_script();
+        let s = DROP_STAMPS_SCRIPT;
         assert!(
             s.contains("rm -rf \"$AVOCADO_PREFIX/.stamps\""),
             "install stamps are dropped so the next install cannot skip dnf: {s}"
@@ -210,5 +194,56 @@ mod tests {
             !s.contains("clean all") && !s.contains("rm -rf \"$DNF_SDK_HOST_PREFIX"),
             "downloaded packages and the dnf cache are left alone; `install --refresh` re-reads metadata: {s}"
         );
+    }
+
+    /// Under stacks the install stamps sit in the view's layers. `update` with no newer
+    /// snapshot leaves every layer key where it was, so unless the view is marked dirty
+    /// before the stamps go, the next install finds its layers in the view, runs nothing, and
+    /// the build then fails on the missing stamps.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_stamps_dirties_the_stack_view_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let tool = dir.path().join("docker");
+        std::fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in info) echo /fake ;; run) echo '{{}}' ;; esac\nexit 0\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = tool.display().to_string();
+        crate::utils::stacks::set_test_host(
+            &tool,
+            crate::utils::stacks::TestHost {
+                active: Some("/stacks".into()),
+                ..Default::default()
+            },
+        );
+        let mut state =
+            crate::utils::volume::VolumeState::new(dir.path().to_path_buf(), tool.clone());
+        state.stacks = true;
+        state.save_to_dir(dir.path()).unwrap();
+        let mut helper = crate::utils::container::SdkContainer::new();
+        helper.container_tool = tool;
+        helper.cwd = dir.path().to_path_buf();
+
+        // The stand-in may fail the container run; only the order of calls matters here.
+        let _ = crate::utils::stamps::drop_all_stamps(&helper, "sdk:1", "qemux86-64", false, false)
+            .await;
+        let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+        let lines: Vec<&str> = calls.lines().collect();
+        let taint = lines
+            .iter()
+            .position(|l| l.contains(&format!("taint {}-qemux86-64", state.volume_name)));
+        let script = lines.iter().position(|l| l.contains(".stamps"));
+        assert!(taint.is_some(), "the view is not marked dirty: {calls}");
+        if let Some(script) = script {
+            assert!(taint < Some(script), "{calls}");
+        }
     }
 }
