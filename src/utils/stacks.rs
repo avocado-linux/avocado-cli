@@ -302,6 +302,10 @@ pub fn human_bytes(b: u64) -> String {
 /// The stacks root to use for builds in this process: configured, and the helper's preflight
 /// passed on this docker host. A failed preflight warns once and falls back to plain volumes.
 pub async fn active_root(tool: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(h) = test_host(tool) {
+        return h.active;
+    }
     static ACTIVE: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
     ACTIVE
         .get_or_init(|| async {
@@ -331,6 +335,47 @@ pub async fn active_root(tool: &str) -> Option<String> {
         })
         .await
         .clone()
+}
+
+/// What stacks look like on a stand-in container tool (tests run a script in docker's place,
+/// several side by side, while the real settings are read once per process).
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TestHost {
+    /// What `active_root` answers.
+    pub active: Option<String>,
+}
+
+#[cfg(test)]
+static TEST_HOSTS: Mutex<Vec<(String, TestHost)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn set_test_host(tool: &str, h: TestHost) {
+    let mut hosts = TEST_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+    hosts.retain(|(t, _)| t != tool);
+    hosts.push((tool.to_string(), h));
+}
+
+#[cfg(test)]
+fn test_host(tool: &str) -> Option<TestHost> {
+    TEST_HOSTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(t, _)| t == tool)
+        .map(|(_, h)| h.clone())
+}
+
+/// Whether removing `volume` may first have to drop stack views mounted inside it: a project
+/// volume on a machine with stacks configured. Dropping a view unmounts it and deletes its
+/// upper, so the caller must know nothing holds the volume before it does.
+pub fn views_may_be_mounted(tool: &str, volume: &str) -> bool {
+    #[cfg(test)]
+    if let Some(h) = test_host(tool) {
+        return volume.starts_with("avo-") && h.active.is_some();
+    }
+    let _ = tool;
+    volume.starts_with("avo-") && settings().map_or(true, |s| s.root.is_some())
 }
 
 /// The helper's preflight (a real view mounted and dropped), remembered per docker host,
