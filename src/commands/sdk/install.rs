@@ -14,7 +14,7 @@ use crate::utils::{
     container::{normalize_sdk_arch, RunConfig, SdkContainer, TuiContext},
     kernel_resolver::{off_kernel_dnf_excludes, resolve_and_pin_kernel_version, ResolveParams},
     lockfile::{build_package_spec_with_lock, LockFile, SysrootType},
-    output::{print_error, print_info, print_success, print_warning, OutputLevel},
+    output::{print_error, print_info, print_success, OutputLevel},
     prerequisites::read_stamps_batch,
     runs_on::RunsOnContext,
     stamps::{
@@ -1925,10 +1925,7 @@ $DNF_SDK_HOST $DNF_NO_SCRIPTS $DNF_SDK_TARGET_REPO_CONF \
         };
         if let (Some(s), Part::Project) = (stacks, part) {
             if let Err(e) = s.auto_gc().await {
-                print_warning(
-                    &format!("Stacks cleanup failed: {e:#}"),
-                    OutputLevel::Normal,
-                );
+                crate::utils::output::print_warning_above(&format!("Stacks cleanup failed: {e:#}"));
             }
         }
         if part == Part::Base {

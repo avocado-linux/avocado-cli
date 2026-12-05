@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
-use crate::utils::output::{print_info, print_warning, OutputLevel};
+use crate::utils::output::print_warning_above;
 
 /// Where stacks live on the docker host when the config names no root.
 pub const DEFAULT_ROOT: &str = "/var/lib/avocado/stacks";
@@ -312,10 +312,7 @@ pub async fn active_root(tool: &str) -> Option<String> {
             let s = match settings() {
                 Ok(s) => s,
                 Err(e) => {
-                    print_warning(
-                        &format!("Stacks disabled: {e:#}. Using plain volumes."),
-                        OutputLevel::Normal,
-                    );
+                    print_warning_above(&format!("Stacks disabled: {e:#}. Using plain volumes."));
                     return None;
                 }
             };
@@ -328,7 +325,7 @@ pub async fn active_root(tool: &str) -> Option<String> {
                          (`avocado stack config` checks again)."
                     );
                     // Stacks are opt-in, so this host asked for them: say it every time.
-                    print_warning(&msg, OutputLevel::Normal);
+                    print_warning_above(&msg);
                     None
                 }
             }
@@ -635,10 +632,9 @@ impl Helper {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0.0);
                 if waited > 1.0 {
-                    print_info(
-                        &format!("Stacks: waited {waited:.1}s for {name}."),
-                        OutputLevel::Normal,
-                    );
+                    crate::utils::output::print_info_stderr(&format!(
+                        "Stacks: waited {waited:.1}s for {name}."
+                    ));
                 }
                 Ok(BuildLock { _child: child })
             }
@@ -713,12 +709,11 @@ pub async fn taint_before_clean(tool: &str, project_dir: &Path, target: &str) ->
 /// put a plain install where the view belongs (`refuse_plain_install`).
 pub async fn remount_volume_views(tool: &str, volume: &str, on_stacks: bool) -> Result<()> {
     let Some(root) = active_root(tool).await else {
-        if on_stacks && settings().is_ok_and(|s| s.root.is_some()) {
-            print_warning(
+        if on_stacks && configured_root(tool).is_some() {
+            print_warning_above(
                 "This project's SDK lives in stacks, which cannot run on this host right now \
                  (see above), so its SDK is not mounted. Fix that (`avocado stack config` checks \
                  again), or run `avocado clean` to start the project over on plain volumes.",
-                OutputLevel::Normal,
             );
         }
         return Ok(());
@@ -732,10 +727,9 @@ pub async fn remount_volume_views(tool: &str, volume: &str, on_stacks: bool) -> 
         .await
         .with_context(|| format!("remount the stack views of {volume}"))?;
     if r["needs_adopt"].as_array().is_some_and(|a| !a.is_empty()) {
-        print_warning(
+        print_warning_above(
             "This project's stack view is not mounted: its volume holds a plain install made \
              while stacks could not run. The next `avocado sdk install` takes it over.",
-            OutputLevel::Normal,
         );
     }
     REMOUNTED.lock().unwrap().push(volume.to_string());
@@ -1241,10 +1235,9 @@ impl Stacks {
                 self.assert_idle().await?;
                 a.push("--adopt");
                 self.helper.json(&a).await?;
-                print_info(
+                crate::utils::output::print_info_stderr(
                     "Stacks: took over this project's plain install (its outputs kept, its SDK \
                      tree replaced by layers).",
-                    OutputLevel::Normal,
                 );
                 Ok(())
             }
@@ -1491,13 +1484,10 @@ impl Stacks {
             self.built_here
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        print_info(
-            &format!(
-                "Stacks: {label} built in the view, not committed{}.",
-                if self.commit { "" } else { " (commit: false)" }
-            ),
-            OutputLevel::Normal,
-        );
+        crate::utils::output::print_info_stderr(&format!(
+            "Stacks: {label} built in the view, not committed{}.",
+            if self.commit { "" } else { " (commit: false)" }
+        ));
         Ok(StepResult {
             key,
             outcome: Outcome::Built,
@@ -1522,10 +1512,10 @@ impl Stacks {
         }
         self.assert_idle().await?;
         self.helper.json(&["use", &self.view, key]).await?;
-        print_info(
-            &format!("Stacks: view back on {}.", &key[..key.len().min(12)]),
-            OutputLevel::Normal,
-        );
+        crate::utils::output::print_info_stderr(&format!(
+            "Stacks: view back on {}.",
+            &key[..key.len().min(12)]
+        ));
         Ok(())
     }
 
@@ -1539,14 +1529,11 @@ impl Stacks {
         let r = self.helper.json(&a).await?;
         let freed = r["freed_bytes"].as_u64().unwrap_or(0);
         if freed > 0 {
-            print_info(
-                &format!(
-                    "Stacks: freed {} ({} layers evicted).",
-                    human_bytes(freed),
-                    r["evicted_layers"].as_array().map(|a| a.len()).unwrap_or(0)
-                ),
-                OutputLevel::Normal,
-            );
+            crate::utils::output::print_info_stderr(&format!(
+                "Stacks: freed {} ({} layers evicted).",
+                human_bytes(freed),
+                r["evicted_layers"].as_array().map(|a| a.len()).unwrap_or(0)
+            ));
         }
         Ok(())
     }
@@ -1868,6 +1855,54 @@ esac
         );
         let out = r.get_test_output();
         assert!(out.contains(&line), "{out:?}");
+    }
+
+    /// `avocado install` runs under the task renderer and `--json` runs silence `print_*`:
+    /// a host that asked for stacks and silently gets plain volumes, or a build that is not
+    /// shared, must still be told.
+    #[cfg(unix)]
+    #[test]
+    fn fallback_and_uncommitted_lines_show_under_the_install_renderer() {
+        use crate::utils::tui::{self, TaskRenderer};
+        let g = tui::TEST_RENDERER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fake_stacks(dir.path(), false, Vec::new());
+        s.commit = false;
+        set_test_host(
+            &s.helper.tool,
+            TestHost {
+                active: None,
+                configured: Some("/stacks".into()),
+                mounts_visible: true,
+            },
+        );
+        let r = std::sync::Arc::new(TaskRenderer::new_test());
+        tui::set_active_renderer(&r);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let built = rt.block_on(s.step("L1 target base", "p", &json!({"a": 1}), || async {
+            Ok(json!({}))
+        }));
+        let remount = rt.block_on(remount_volume_views(&s.helper.tool, "avo-x", true));
+        tui::clear_active_renderer();
+        drop(g);
+        built.unwrap();
+        remount.unwrap();
+        let out = r.get_test_output().join("\n");
+        assert!(
+            out.contains(
+                "Stacks: L1 target base built in the view, not committed (commit: false)."
+            ),
+            "{out:?}"
+        );
+        assert!(
+            out.contains("This project's SDK lives in stacks, which cannot run on this host"),
+            "{out:?}"
+        );
     }
 
     #[test]
