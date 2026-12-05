@@ -909,6 +909,10 @@ impl Stacks {
             }
         }
         fs::create_dir_all(dst.parent().unwrap())?;
+        // A file with another link (a step's `ln` or `cp -l` into a private path, which no
+        // walk visits) is copied: moved, that other path would become the shared object, and
+        // the chmod and chown below would change it too.
+        let movable = movable && fs::symlink_metadata(src)?.nlink() == 1;
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let tmp = self.root.join("tmp").join(format!(
             "obj.{hex}.{}.{}",
@@ -2146,6 +2150,36 @@ mod tests {
             root,
             last_mode: Mutex::new(None),
         }
+    }
+
+    /// An upper file with a second link in a private path is copied into objects/, not moved:
+    /// moved, the private file would be the shared object (and get its mode and owner).
+    #[test]
+    fn a_hard_linked_file_is_copied_not_moved() {
+        use std::os::unix::fs::PermissionsExt;
+        let st = bare_store();
+        let body = [b'h'; 4096];
+        let hex = sha256_hex(&body);
+        let src = st.root.join("src");
+        fs::write(&src, body).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+        let private = st.root.join("private");
+        fs::hard_link(&src, &private).unwrap();
+        assert!(st.put_object(&src, &hex, true).unwrap());
+        let obj = st.obj_path(&hex);
+        let md = |p: &Path| fs::metadata(p).unwrap();
+        assert_ne!(md(&obj).ino(), md(&private).ino());
+        assert_eq!(md(&private).mode() & 0o777, 0o600);
+        // A later write to the private file leaves the shared object alone.
+        fs::write(&private, b"changed").unwrap();
+        assert_eq!(fs::read(&obj).unwrap(), body);
+        // A file with one link is still moved.
+        let solo = st.root.join("solo");
+        let body2 = [b's'; 4096];
+        fs::write(&solo, body2).unwrap();
+        assert!(st.put_object(&solo, &sha256_hex(&body2), true).unwrap());
+        assert!(!solo.exists());
+        let _ = fs::remove_dir_all(&st.root);
     }
 
     /// An object a crash left truncated or zeroed under its hash is replaced, not reused.
