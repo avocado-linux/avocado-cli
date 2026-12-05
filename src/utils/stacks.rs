@@ -638,7 +638,14 @@ pub async fn taint_before_clean(tool: &str, project_dir: &Path, target: &str) ->
         return Ok(());
     }
     let Some(root) = active_root(tool).await else {
-        return Ok(());
+        // The view is not mounted, so the clean would delete nothing from it and report
+        // success; once stacks run again it comes back with its stamps and the next install
+        // skips everything. Refuse, as a plain install does in the same state.
+        bail!(
+            "this project's SDK lives in stacks, which cannot run on this host right now (or \
+             are turned off), so its SDK cannot be cleaned. Fix that and retry (`avocado stack \
+             config` checks again), or run `avocado clean` to start the project over."
+        );
     };
     let view = view_name(&state.volume_name, target)?;
     Helper::new(tool, &root, &settings()?)

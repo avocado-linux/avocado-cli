@@ -32,7 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   environment, so a job whose inputs are untrusted (CI building pull
   requests) needs a stacks root of its own, not this setting. A project installed on a plain volume moves
   over on its next install: its outputs move into its view, and the old
-  SDK tree is deleted rather than left hidden under it.
+  SDK tree is deleted rather than left hidden under it. While a project on
+  stacks runs where they cannot run (or with them turned off), `sdk install`
+  and the clean commands (`sdk clean`, `rootfs clean`, `initramfs clean`,
+  `clean --stamps`) refuse rather than change the empty volume and report
+  success.
 - **`avocado stack`: see and reclaim the space stacks use.** `status`
   shows totals, what is reclaimable now, every project's view and every
   layer with what evicting it alone would free and what holds it. `gc`
