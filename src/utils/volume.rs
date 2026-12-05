@@ -1449,9 +1449,30 @@ exit 0
                 &self.dir.path().join("docker").display().to_string(),
                 crate::utils::stacks::TestHost {
                     active: Some("/stacks".into()),
+                    ..Default::default()
                 },
             );
             self
+        }
+
+        /// Stacks are configured but cannot run (the preflight failed, or
+        /// they were turned off), and this process cannot see the mounts
+        /// where docker runs (avocado-vm on macOS).
+        fn with_stacks_unreachable(&self) -> &Self {
+            crate::utils::stacks::set_test_host(
+                &self.dir.path().join("docker").display().to_string(),
+                crate::utils::stacks::TestHost {
+                    active: None,
+                    configured: Some("/stacks".into()),
+                    mounts_visible: false,
+                },
+            );
+            self
+        }
+
+        /// The stacks helper fails every run.
+        fn helper_fails(&self) {
+            fs::write(self.dir.path().join("helper_fails"), "").unwrap();
         }
 
         /// `ps` lists the holders `n` more times, then none (a `Dead`
@@ -1639,6 +1660,55 @@ exit 0
             .unwrap();
         assert_eq!(tool.volume_rm_calls(), 3);
         assert_eq!(tool.helper_calls(), 1, "{}", tool.calls());
+    }
+
+    /// A project on stacks, removed where stacks cannot run now and this
+    /// process cannot see the mounts (avocado-vm on macOS). Its view may
+    /// still be mounted in the VM, and `volume rm` would delete through it:
+    /// the helper's `drop` (which needs no layer mounted) goes first, and
+    /// when even that fails the removal is refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreachable_view_is_dropped_or_the_removal_refused() {
+        let state = |dir: &Path, stacks: bool| {
+            let mut s = VolumeState::new(dir.to_path_buf(), "docker".into());
+            s.volume_name = "avo-x".into();
+            s.stacks = stacks;
+            s.save_to_dir(dir).unwrap();
+        };
+        let project = TempDir::new().unwrap();
+        state(project.path(), true);
+
+        // The helper can still drop it: dropped, then removed.
+        let tool = FakeTool::new(&[], &[], 0);
+        tool.with_stacks_unreachable();
+        tool.listed_volume("avo-x", &project.path().display().to_string());
+        tool.manager().remove_volume("avo-x").await.unwrap();
+        assert_eq!(tool.helper_calls(), 1, "{}", tool.calls());
+        assert_eq!(tool.volume_rm_calls(), 1);
+
+        // It cannot: refused, the volume left alone.
+        let tool = FakeTool::new(&[], &[], 0);
+        tool.with_stacks_unreachable();
+        tool.helper_fails();
+        tool.listed_volume("avo-x", &project.path().display().to_string());
+        let err = tool.manager().remove_volume("avo-x").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("delete through the view"),
+            "{err:#}"
+        );
+        assert_eq!(tool.volume_rm_calls(), 0, "{}", tool.calls());
+
+        // A project that never used stacks is removed as before, with no helper.
+        let plain = TempDir::new().unwrap();
+        state(plain.path(), false);
+        let tool = FakeTool::new(&[], &[], 0);
+        tool.with_stacks_unreachable();
+        tool.helper_fails();
+        tool.listed_volume("avo-x", &plain.path().display().to_string());
+        tool.manager().remove_volume("avo-x").await.unwrap();
+        assert_eq!(tool.helper_calls(), 0, "{}", tool.calls());
+        assert_eq!(tool.volume_rm_calls(), 1);
     }
 
     /// A volume that is already gone still counts as removed (ENG-2761).
