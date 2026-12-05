@@ -698,7 +698,7 @@ pub async fn taint_before_clean(tool: &str, project_dir: &Path, target: &str) ->
     };
     let view = view_name(&state.volume_name, target)?;
     Helper::new(tool, &root, &settings()?)
-        .json(&["taint", &view])
+        .json(&["taint", &view, "--forget"])
         .await
         .with_context(|| format!("mark stack view {view} dirty before the clean"))?;
     Ok(())
@@ -955,6 +955,15 @@ pub fn already_in_view(check: &Value, key: &str) -> bool {
             .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(canon)))
 }
 
+/// Whether the view's upper holds `key`'s tree from a step that ran here without committing
+/// (`commit: false`): the helper records those keys on the dirty view.
+pub fn built_in_view(check: &Value, key: &str) -> bool {
+    check["dirty"].as_bool() == Some(true)
+        && check["built"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(key)))
+}
+
 /// The keys the next run will compute for this run's steps, once the lock pins what this run
 /// resolved: `(next, key)` for each step whose key changes. Each step keys on its own sections
 /// of the lock only, so exactly those are refreshed; a step's parent is the previous step's
@@ -1153,6 +1162,9 @@ pub struct Stacks {
     /// A step ran without committing: the view's tree is no longer any layer's, so every later
     /// step builds on it as it is (no hits, no switches).
     uncommitted: std::sync::atomic::AtomicBool,
+    /// The view holds trees built here without committing (this run's, or an earlier run's
+    /// that this run found in it): what the next run's keys must be recorded against.
+    built_here: std::sync::atomic::AtomicBool,
     /// The content-addressed feeds the layer keys hashed, re-checked before a shareable commit.
     content_pins: Vec<crate::utils::feeds::ContentPin>,
 }
@@ -1177,6 +1189,7 @@ impl Stacks {
             helper: Helper::new(tool, root, &s),
             commit: s.commits(),
             uncommitted: false.into(),
+            built_here: false.into(),
             content_pins: Vec::new(),
             volume: volume.to_string(),
             target: target.to_string(),
@@ -1297,11 +1310,26 @@ impl Stacks {
 
     /// After the install saved the lock file, alias the keys the next run will compute (with
     /// this run's pins) to this run's layers, so the re-run hits instead of rebuilding.
+    ///
+    /// `commit: false` has no layers to alias: the view records the next keys as built in it
+    /// instead, beside this run's, so the re-run finds its steps done.
     pub async fn alias_for_lock(&self, lock: &Value) -> Result<()> {
+        let steps = self.steps.lock().unwrap().clone();
         if !self.commit {
+            if !self.built_here.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            let next = next_keys(&steps, lock);
+            if next.is_empty() {
+                return Ok(());
+            }
+            let mut a = vec!["taint", self.view.as_str()];
+            for (n, _) in &next {
+                a.extend(["--built", n.as_str()]);
+            }
+            self.helper.json(&a).await?;
             return Ok(());
         }
-        let steps = self.steps.lock().unwrap().clone();
         for (next, key) in next_keys(&steps, lock) {
             self.helper.json(&["alias", &next, &key]).await?;
         }
@@ -1325,15 +1353,22 @@ impl Stacks {
     {
         let t = std::time::Instant::now();
         let key = key_of(&json!({"parent": parent, "inputs": inputs}));
-        if self.uncommitted.load(std::sync::atomic::Ordering::Relaxed) {
-            return self.build_uncommitted(label, key, step).await;
-        }
         self.steps
             .lock()
             .unwrap()
             .push((parent.to_string(), inputs.clone(), key.clone()));
+        if self.uncommitted.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.build_uncommitted(label, key, step).await;
+        }
         let c = self.helper.json(&["check", &self.view, &key]).await?;
-        if already_in_view(&c, &key) {
+        // `commit: false`: a step an earlier run built here (and did not commit) is done, as
+        // its stamps would say on a plain volume.
+        let built = !self.commit && built_in_view(&c, &key);
+        if built {
+            self.built_here
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if built || already_in_view(&c, &key) {
             // Not `print_info`, for the same reason as the hit and committed lines below.
             crate::utils::output::print_info_stderr(&format!(
                 "Stacks: {label} already in the view {}.",
@@ -1371,6 +1406,11 @@ impl Stacks {
                 outcome: Outcome::Hit,
                 lock: rec["inputs"]["lock"].clone(),
             });
+        }
+        if !self.commit && built_in_view(&c, parent) {
+            // The parent is this view's own uncommitted build, not a layer to switch to: build
+            // on the view as it is.
+            return self.build_uncommitted(label, key, step).await;
         }
         self.helper.json(&["use", &self.view, parent]).await?;
         if !self.commit {
@@ -1443,6 +1483,14 @@ impl Stacks {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.helper.json(&["taint", &self.view]).await?;
         step().await?;
+        if !self.commit {
+            // Recorded only once the step succeeded: a failed one left a partial tree.
+            self.helper
+                .json(&["taint", &self.view, "--built", &key])
+                .await?;
+            self.built_here
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         print_info(
             &format!(
                 "Stacks: {label} built in the view, not committed{}.",
@@ -1465,6 +1513,11 @@ impl Stacks {
         }
         let c = self.helper.json(&["check", &self.view, key]).await?;
         if c["current"] == c["canonical"] && c["dirty"].as_bool() != Some(true) {
+            return Ok(());
+        }
+        // `commit: false`: `key` is this view's own build, not a layer to switch to. What the
+        // dropped part added stays, as it would on a plain volume.
+        if !self.commit && built_in_view(&c, key) {
             return Ok(());
         }
         self.assert_idle().await?;
@@ -1579,7 +1632,7 @@ while [ "$1" != --root ]; do shift; done
 shift 2
 echo "$*" >> '{calls}'
 case "$1" in
-  check) {check} ;;
+  check) if [ -e '{answer}' ]; then cat '{answer}'; else {check}; fi ;;
   has) exit 1 ;;
   hold) echo "held 0"; cat >/dev/null ;;
   commit) echo '{{"files":1,"new_objects":1,"new_bytes":1,"secs":0.1}}' ;;
@@ -1587,7 +1640,8 @@ case "$1" in
   *) echo '{{}}' ;;
 esac
 "#,
-            calls = dir.join("calls").display()
+            calls = dir.join("calls").display(),
+            answer = dir.join("check.json").display()
         );
         let tool = dir.join("docker");
         std::fs::write(&tool, script).unwrap();
@@ -1621,8 +1675,105 @@ esac
             steps: Mutex::new(Vec::new()),
             commit: true,
             uncommitted: false.into(),
+            built_here: false.into(),
             content_pins: pins,
         }
+    }
+
+    /// The helper calls, whole (subcommand and arguments).
+    #[cfg(unix)]
+    fn helper_call_lines(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    /// `commit: false` (the PR CI case): a re-run with unchanged inputs must find what the
+    /// previous run built in the view, as plain-volume stamps would, rather than reset the
+    /// upper and build it all again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commit_false_reruns_keep_what_they_built() {
+        let l0 = json!({"step": "L0"});
+        let l1 = json!({"step": "L1"});
+        let k0 = key_of(&json!({"parent": "empty", "inputs": l0}));
+        let k1 = key_of(&json!({"parent": k0, "inputs": l1}));
+
+        // The first run builds both, uncommitted, and records each key once its step is done.
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fake_stacks(dir.path(), false, Vec::new());
+        s.commit = false;
+        s.step("L0", "empty", &l0, || async { Ok(json!({})) })
+            .await
+            .unwrap();
+        s.step("L1", &k0, &l1, || async { Ok(json!({})) })
+            .await
+            .unwrap();
+        let calls = helper_call_lines(dir.path());
+        for k in [&k0, &k1] {
+            assert!(calls.contains(&format!("taint v --built {k}")), "{calls:?}");
+        }
+
+        // The re-run: the view is dirty with both keys built in it. Nothing runs or switches.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("check.json"),
+            json!({"current": "base", "canonical": "x", "ancestors": [], "dirty": true,
+                   "built": [k0, k1]})
+            .to_string(),
+        )
+        .unwrap();
+        let mut s = fake_stacks(dir.path(), false, Vec::new());
+        s.commit = false;
+        for (label, parent, inputs, key) in [("L0", "empty", &l0, &k0), ("L1", &k0, &l1, &k1)] {
+            let r = s
+                .step(label, parent, inputs, || async {
+                    bail!("a step built in the view must not run again")
+                })
+                .await
+                .unwrap();
+            assert_eq!((r.outcome, &r.key), (Outcome::InView, key));
+        }
+        // A changed L1 builds on L0's uncommitted tree; there is no layer to switch to.
+        let l1b = json!({"step": "L1", "changed": true});
+        let r = s
+            .step("L1", &k0, &l1b, || async { Ok(json!({})) })
+            .await
+            .unwrap();
+        assert_eq!(r.outcome, Outcome::Built);
+        let calls = helper_call_lines(dir.path());
+        assert!(!calls.iter().any(|c| c.starts_with("use ")), "{calls:?}");
+        assert!(
+            calls.contains(&format!("taint v --built {}", r.key)),
+            "{calls:?}"
+        );
+    }
+
+    /// The first `commit: false` run computes its keys before the lock has pins; the next run
+    /// computes them with the pins. The view records those next keys too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commit_false_records_the_keys_the_next_run_computes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fake_stacks(dir.path(), false, Vec::new());
+        s.commit = false;
+        let l0 = json!({"step": "L0", "host_arch": "x86_64", "pins_of": ["boot"], "pins": [null]});
+        s.step("L0", "empty", &l0, || async { Ok(json!({})) })
+            .await
+            .unwrap();
+        let lock = json!({"sdk": {"x86_64": {"boot": "1.0-r0"}}});
+        let steps = s.steps.lock().unwrap().clone();
+        let next = next_keys(&steps, &lock);
+        assert_eq!(next.len(), 1);
+        s.alias_for_lock(&lock).await.unwrap();
+        let calls = helper_call_lines(dir.path());
+        assert!(
+            calls.contains(&format!("taint v --built {}", next[0].0)),
+            "{calls:?}"
+        );
+        assert!(!calls.iter().any(|c| c.starts_with("alias ")), "{calls:?}");
     }
 
     #[cfg(unix)]

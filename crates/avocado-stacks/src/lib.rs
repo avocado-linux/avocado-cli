@@ -578,6 +578,12 @@ pub struct ViewRecord {
     /// view is not "on" its layer until it next switches layers, which empties the upper.
     #[serde(default)]
     pub dirty: bool,
+    /// Keys of the steps that ran in this view without committing (`commit: false`), in
+    /// order: the upper holds their trees, so a re-run of the same step has nothing to do.
+    /// Meaningful only while `dirty`; a switch to a layer leaves the list stale, and the next
+    /// `taint` starts it over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub built: Vec<String>,
 }
 
 pub struct Stacks {
@@ -1171,11 +1177,35 @@ impl Stacks {
     /// Mark a view's upper as holding uncommitted work (see `ViewRecord::dirty`).
     /// No view yet (a clean before the first install) has nothing to mark.
     pub fn taint(&self, name: &str) -> Result<()> {
+        self.taint_with(name, &[], false)
+    }
+
+    /// `taint`, and record what the upper now holds: `built` are keys whose steps just ran
+    /// here (`ViewRecord::built`). `forget`: the upper's content was deleted (a clean), so it
+    /// holds no step's tree any more.
+    pub fn taint_with(&self, name: &str, built: &[String], forget: bool) -> Result<()> {
         let Some(mut v) = self.view(name)? else {
             return Ok(());
         };
+        if !v.dirty || forget {
+            v.built.clear();
+        }
         v.dirty = true;
+        for k in built {
+            if !v.built.contains(k) {
+                v.built.push(k.clone());
+            }
+        }
         self.save_view(&v)
+    }
+
+    /// The keys a dirty view's upper holds (empty for a clean view: see `ViewRecord::built`).
+    pub fn built_in(&self, v: &ViewRecord) -> Vec<String> {
+        if v.dirty {
+            v.built.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     /// How this process last mounted an EROFS image, if it mounted one.
@@ -1217,6 +1247,7 @@ impl Stacks {
             at: None,
             meta: serde_json::Value::Null,
             dirty: false,
+            built: Vec::new(),
         });
         if !private.is_empty() {
             v.private = private.to_vec();
@@ -2043,6 +2074,39 @@ mod tests {
         st.save_view(&v).unwrap();
         st.taint(&v.name).unwrap();
         assert!(st.view(&v.name).unwrap().unwrap().dirty);
+        let _ = fs::remove_dir_all(&st.root);
+    }
+
+    /// `commit: false` builds stay in the view: the view records which keys its upper holds,
+    /// so the next install can tell its steps are done. A clean forgets them, and a view that
+    /// switched layers (no longer dirty) starts the list over.
+    #[test]
+    fn a_dirty_view_records_the_keys_built_in_it() {
+        let st = bare_store();
+        fs::create_dir_all(st.root.join("views")).unwrap();
+        let v: ViewRecord = serde_json::from_value(serde_json::json!({
+            "name": "avo-1-qemux86-64", "layer": EMPTY_KEY, "private": [], "updated": 0,
+        }))
+        .unwrap();
+        st.save_view(&v).unwrap();
+        let built = |st: &Stacks| st.built_in(&st.view(&v.name).unwrap().unwrap());
+        st.taint(&v.name).unwrap();
+        st.taint_with(&v.name, &["k0".into()], false).unwrap();
+        st.taint(&v.name).unwrap();
+        st.taint_with(&v.name, &["k1".into(), "k0".into()], false)
+            .unwrap();
+        assert_eq!(built(&st), ["k0", "k1"]);
+        // A clean deleted what they built.
+        st.taint_with(&v.name, &[], true).unwrap();
+        assert!(built(&st).is_empty());
+        // Switched to a layer since: the old list says nothing.
+        st.taint_with(&v.name, &["k2".into()], false).unwrap();
+        let mut r = st.view(&v.name).unwrap().unwrap();
+        r.dirty = false;
+        st.save_view(&r).unwrap();
+        assert!(built(&st).is_empty());
+        st.taint_with(&v.name, &["k3".into()], false).unwrap();
+        assert_eq!(built(&st), ["k3"]);
         let _ = fs::remove_dir_all(&st.root);
     }
 

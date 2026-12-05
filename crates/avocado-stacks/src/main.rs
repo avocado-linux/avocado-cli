@@ -68,6 +68,12 @@ enum Cmd {
     Taint {
         #[arg(value_parser = avocado_stacks::check_view_name)]
         view: String,
+        /// A step that just ran here without committing: its key (repeatable).
+        #[arg(long)]
+        built: Vec<String>,
+        /// The upper's content was deleted (a clean): it holds no step's tree any more.
+        #[arg(long)]
+        forget: bool,
     },
     /// Mount every recorded, unmounted view whose name starts with PREFIX.
     Remount {
@@ -230,9 +236,11 @@ fn main() -> Result<()> {
                 .as_deref()
                 .map(|c| stacks.ancestors(c))
                 .unwrap_or_default();
-            let dirty = stacks.view(&view)?.is_some_and(|v| v.dirty);
+            let v = stacks.view(&view)?;
+            let dirty = v.as_ref().is_some_and(|v| v.dirty);
+            let built = v.as_ref().map(|v| stacks.built_in(v)).unwrap_or_default();
             write_out(&json!({
-                "current": current, "ancestors": ancestors, "dirty": dirty,
+                "current": current, "ancestors": ancestors, "dirty": dirty, "built": built,
                 "has": stacks.has_layer(&key), "canonical": stacks.canonical(&key),
             }));
         }
@@ -271,9 +279,13 @@ fn main() -> Result<()> {
             }
             write_out(&serde_json::to_value(r?)?)
         }
-        Cmd::Taint { view } => {
+        Cmd::Taint {
+            view,
+            built,
+            forget,
+        } => {
             let _l = stacks.view_lock(&view)?;
-            stacks.taint(&view)?
+            stacks.taint_with(&view, &built, forget)?
         }
         Cmd::Remount { prefix } => {
             let (mounted, blocked) = stacks.remount(&prefix)?;
