@@ -753,6 +753,20 @@ fn rm_rf(p: &Path) -> Result<()> {
     }
 }
 
+/// Remove a tree of empty directories; fail, deleting nothing more, at the first entry that
+/// is not one.
+fn remove_empty_tree(p: &Path) -> Result<()> {
+    for e in fs::read_dir(p)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            remove_empty_tree(&e.path())?;
+        } else {
+            bail!("{} is left in an interrupted upper swap; not deleting it", e.path().display());
+        }
+    }
+    fs::remove_dir(p).with_context(|| format!("rmdir {}", p.display()))
+}
+
 fn threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1289,6 +1303,9 @@ impl Stacks {
         if !self.has_layer(&v.layer) {
             bail!("layer {} is not stored here", v.layer);
         }
+        // A swap of the upper a crash interrupted: finish or undo it before mounting, or the
+        // view would come up on an empty upper and the next switch would delete what it held.
+        self.recover_upper(&v)?;
         for d in ["upper", "work"] {
             fs::create_dir_all(dir.join(d))?;
         }
@@ -1359,13 +1376,20 @@ impl Stacks {
         rm_rf(&self.root.join("views").join(format!("{name}.json")))
     }
 
-    /// Replace the view's upper with a fresh one, carrying its private paths over.
+    /// Replace the view's upper with a fresh one, carrying its private paths over. Crash-safe:
+    /// the private paths move into `upper.next`, which takes the upper's place by renames
+    /// only (`upper` -> `upper.old`, `upper.next` -> `upper`), and only then is the old upper
+    /// deleted. A swap a crash interrupted is finished or undone by `recover_upper`; nothing
+    /// that may hold a private path is deleted.
     fn reset_upper(&self, v: &ViewRecord) -> Result<()> {
+        self.recover_upper(v)?;
         let dir = self.view_dir(&v.name);
-        let next = dir.join("upper.next");
-        rm_rf(&next)?;
+        let (upper, next, old) = (
+            dir.join("upper"),
+            dir.join("upper.next"),
+            dir.join("upper.old"),
+        );
         fs::create_dir_all(&next)?;
-        let upper = dir.join("upper");
         for rel in Private::new(&v.private).present_under(&upper) {
             let to = next.join(&rel);
             if let Some(parent) = to.parent() {
@@ -1373,10 +1397,58 @@ impl Stacks {
             }
             fs::rename(upper.join(&rel), to)?;
         }
-        rm_rf(&dir.join("upper"))?;
+        if fs::symlink_metadata(&upper).is_ok() {
+            File::open(&upper)?.sync_all()?;
+            File::open(&next)?.sync_all()?;
+            fs::rename(&upper, &old)?;
+        }
+        fs::rename(&next, &upper)?;
+        File::open(&dir)?.sync_all()?;
+        rm_rf(&old)?;
         rm_rf(&dir.join("work"))?;
-        fs::rename(&next, dir.join("upper"))?;
         fs::create_dir_all(dir.join("work"))?;
+        Ok(())
+    }
+
+    /// Finish or undo a `reset_upper` a crash interrupted, from what is on disk:
+    /// - `upper.next` beside `upper`: the private paths were moving into it; move them back.
+    /// - `upper.next` without `upper`: the swap was half done; finish it.
+    /// - `upper.old` left over: the swap was done; delete it.
+    ///
+    /// `upper.next` is only deleted once empty: anything else left in it (a private path the
+    /// record no longer lists) stops the view rather than going.
+    fn recover_upper(&self, v: &ViewRecord) -> Result<()> {
+        let dir = self.view_dir(&v.name);
+        let (upper, next, old) = (
+            dir.join("upper"),
+            dir.join("upper.next"),
+            dir.join("upper.old"),
+        );
+        let exists = |p: &Path| fs::symlink_metadata(p).is_ok();
+        if exists(&next) {
+            if exists(&upper) {
+                for rel in Private::new(&v.private).present_under(&next) {
+                    let to = upper.join(&rel);
+                    if let Some(parent) = to.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    // What `upper.next` holds is the copy the swap was keeping.
+                    rm_rf(&to)?;
+                    fs::rename(next.join(&rel), &to)?;
+                }
+                remove_empty_tree(&next)?;
+            } else {
+                fs::rename(&next, &upper)?;
+            }
+            File::open(&dir)?.sync_all()?;
+        }
+        if exists(&old) {
+            if exists(&upper) {
+                rm_rf(&old)?;
+            } else {
+                fs::rename(&old, &upper)?;
+            }
+        }
         Ok(())
     }
 
@@ -2179,6 +2251,75 @@ mod tests {
         fs::write(&solo, body2).unwrap();
         assert!(st.put_object(&solo, &sha256_hex(&body2), true).unwrap());
         assert!(!solo.exists());
+        let _ = fs::remove_dir_all(&st.root);
+    }
+
+    /// A view record and its directory in a bare store, for the upper-swap tests.
+    fn swap_view(st: &Stacks) -> (ViewRecord, PathBuf) {
+        fs::create_dir_all(st.root.join("views")).unwrap();
+        let v = ViewRecord {
+            name: "v".into(),
+            layer: EMPTY_KEY.into(),
+            private: vec!["output".into(), ".stamps/rootfs/*".into()],
+            ..Default::default()
+        };
+        (v, st.view_dir("v"))
+    }
+
+    fn put(p: &Path, body: &[u8]) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    }
+
+    /// The helper died while the private paths were moving into `upper.next`: the next swap
+    /// must keep both halves, not start by deleting `upper.next`.
+    #[test]
+    fn a_swap_interrupted_while_moving_private_paths_loses_nothing() {
+        let st = bare_store();
+        let (v, dir) = swap_view(&st);
+        put(&dir.join("upper/usr/bin/tool"), b"sdk");
+        put(&dir.join("upper/output/img"), b"image");
+        put(&dir.join("upper.next/.stamps/rootfs/rt/stamp"), b"stamp");
+        st.reset_upper(&v).unwrap();
+        assert_eq!(fs::read(dir.join("upper/output/img")).unwrap(), b"image");
+        assert_eq!(
+            fs::read(dir.join("upper/.stamps/rootfs/rt/stamp")).unwrap(),
+            b"stamp"
+        );
+        assert!(!dir.join("upper/usr").exists());
+        assert!(!dir.join("upper.next").exists() && !dir.join("upper.old").exists());
+        let _ = fs::remove_dir_all(&st.root);
+    }
+
+    /// The helper died between the two renames: `upper.next` is the upper.
+    #[test]
+    fn a_swap_interrupted_between_the_renames_is_finished() {
+        let st = bare_store();
+        let (v, dir) = swap_view(&st);
+        put(&dir.join("upper.old/usr/bin/tool"), b"sdk");
+        put(&dir.join("upper.next/output/img"), b"image");
+        st.reset_upper(&v).unwrap();
+        assert_eq!(fs::read(dir.join("upper/output/img")).unwrap(), b"image");
+        assert!(!dir.join("upper.next").exists() && !dir.join("upper.old").exists());
+        // Mounting recovers the same way, before the upper is used.
+        let st2 = bare_store();
+        let (v2, dir2) = swap_view(&st2);
+        put(&dir2.join("upper.next/output/img"), b"image");
+        st2.recover_upper(&v2).unwrap();
+        assert_eq!(fs::read(dir2.join("upper/output/img")).unwrap(), b"image");
+        let _ = fs::remove_dir_all(&st.root);
+        let _ = fs::remove_dir_all(&st2.root);
+    }
+
+    /// What `upper.next` holds beyond the recorded private paths is never deleted.
+    #[test]
+    fn recovery_keeps_what_it_cannot_place() {
+        let st = bare_store();
+        let (v, dir) = swap_view(&st);
+        fs::create_dir_all(dir.join("upper")).unwrap();
+        put(&dir.join("upper.next/extensions/x"), b"x");
+        assert!(st.recover_upper(&v).is_err());
+        assert!(dir.join("upper.next/extensions/x").exists());
         let _ = fs::remove_dir_all(&st.root);
     }
 
