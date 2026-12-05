@@ -752,22 +752,46 @@ impl SdkInstallCommand {
         self
     }
 
-    /// Under `-r`, the runtime's extensions plus everything they `depends_on`,
-    /// as the extension step installs them: a base that only another runtime
-    /// lists still needs its SDK dependencies and compile sections. Unscoped,
-    /// the set is unchanged. An unfetched remote extension's edges are unknown
-    /// until the fetch, so a closure that does not resolve yet keeps the set as
-    /// it is; the scan after the fetch expands it.
-    fn scoped_with_depends_on(
+    /// The runtime this install's SDK scans (extension SDK dependencies,
+    /// compile sections) are scoped to. With stacks, none: the SDK packages are
+    /// the Project layer, and a layer keyed on one runtime's set would replace
+    /// the view's tree with that set alone, dropping every other runtime's SDK
+    /// packages (on a plain volume dnf only adds, so `-r` only gains there).
+    fn sdk_scope(&self, on_stacks: bool) -> Option<&str> {
+        if on_stacks {
+            None
+        } else {
+            self.runtime.as_deref()
+        }
+    }
+
+    /// The extensions whose SDK dependencies and compile sections this install
+    /// covers. Scoped, the runtime's extensions plus everything they
+    /// `depends_on`, as the extension step installs them: a base that only
+    /// another runtime lists still needs its SDK dependencies and compile
+    /// sections. Unscoped (no `-r`, or stacks), what the runtimes list. An
+    /// unfetched remote extension's edges are unknown until the fetch, so a
+    /// closure that does not resolve yet keeps the set as it is; the scan
+    /// after the fetch expands it.
+    fn sdk_extensions(
         &self,
         composed: &ComposedConfig,
         target: &str,
-        mut extensions: HashSet<String>,
-    ) -> HashSet<String> {
-        if self.runtime.is_some() {
-            extensions = with_depends_on(composed, target, extensions);
-        }
-        extensions
+        config_path: &str,
+        on_stacks: bool,
+    ) -> Result<HashSet<String>> {
+        let scope = self.sdk_scope(on_stacks);
+        let extensions = find_active_extensions(
+            &composed.config,
+            &composed.merged_value,
+            target,
+            config_path,
+            scope,
+        )?;
+        Ok(match scope {
+            Some(_) => with_depends_on(composed, target, extensions),
+            None => extensions,
+        })
     }
 
     /// Every runtime's compile sections, with the extensions they reach through
@@ -858,17 +882,10 @@ impl SdkInstallCommand {
         })?;
 
         // Determine which extensions are active for this target based on runtime configuration
-        let active_extensions = self.scoped_with_depends_on(
-            &composed,
-            &target,
-            find_active_extensions(
-                config,
-                &composed.merged_value,
-                &target,
-                &composed.config_path,
-                self.runtime.as_deref(),
-            )?,
-        );
+        // Before the stacks decision: scoped, and widened for the bootstrap once
+        // stacks are known to be on (see `sdk_scope`).
+        let active_extensions =
+            self.sdk_extensions(&composed, &target, &composed.config_path, false)?;
 
         // Before the first download. `active_extensions` ignores `enabled`, so an
         // `enabled: false` extension with a package `source` still needs the
@@ -1012,6 +1029,14 @@ impl SdkInstallCommand {
             }
         };
 
+        // Under stacks a scoped install still fetches every runtime's remote
+        // extensions: their SDK dependencies are part of the Project layer.
+        let bootstrap_extensions = if stacks.is_some() && self.runtime.is_some() {
+            self.sdk_extensions(&composed, &target, &composed.config_path, true)?
+        } else {
+            active_extensions.clone()
+        };
+
         // Phase 1: Bootstrap — sets up SDK env, installs bootstrap package, fetches extensions
         let bootstrap_result = self
             .execute_bootstrap(
@@ -1026,7 +1051,7 @@ impl SdkInstallCommand {
                 &container_helper,
                 merged_container_args.as_ref(),
                 runs_on_context.as_ref(),
-                &active_extensions,
+                &bootstrap_extensions,
             )
             .await;
 
@@ -1191,7 +1216,7 @@ impl SdkInstallCommand {
             active_extensions,
             target,
             &composed.config_path,
-            self.runtime.as_deref(),
+            self.sdk_scope(stacks.is_some()),
         )?;
         // An extension declaring device-tree overlays needs the delivery
         // hook in the target-sysroot, so provision the target-sysroot even when
@@ -1287,7 +1312,7 @@ impl SdkInstallCommand {
             // gains: removals are judged against every runtime's sections, and
             // a wipe reinstalls them all, so another runtime's packages are
             // never dropped by a scoped install.
-            let every_section = if self.runtime.is_some() {
+            let every_section = if self.sdk_scope(stacks.is_some()).is_some() {
                 Self::every_compile_section(config, composed, target)?
             } else {
                 active_compile_sections.clone()
@@ -2724,17 +2749,8 @@ $DNF_SDK_HOST $DNF_NO_SCRIPTS \
         let config = &composed.config;
 
         // Re-compute active extensions after config reload (remote extension configs may be merged)
-        let active_extensions = self.scoped_with_depends_on(
-            &composed,
-            target,
-            find_active_extensions(
-                config,
-                &composed.merged_value,
-                target,
-                &self.config_path,
-                self.runtime.as_deref(),
-            )?,
-        );
+        let active_extensions =
+            self.sdk_extensions(&composed, target, &self.config_path, stacks.is_some())?;
 
         // Re-compute extension SDK dependencies, filtered to only active extensions
         let config_content = serde_yaml::to_string(&composed.merged_value)
@@ -4164,16 +4180,9 @@ extensions:
         let config_path = path.to_str().unwrap();
         let composed = Config::load_composed(config_path, Some("qemux86-64")).unwrap();
         let scan = |runtime: Option<&str>| {
-            let found = find_active_extensions(
-                &composed.config,
-                &composed.merged_value,
-                "qemux86-64",
-                config_path,
-                runtime,
-            )
-            .unwrap();
             let mut exts: Vec<String> = sdk_install(runtime)
-                .scoped_with_depends_on(&composed, "qemux86-64", found)
+                .sdk_extensions(&composed, "qemux86-64", config_path, false)
+                .unwrap()
                 .into_iter()
                 .collect();
             exts.sort();
@@ -4182,6 +4191,74 @@ extensions:
         assert_eq!(scan(Some("dev")), ["app", "base"]);
         assert_eq!(scan(Some("prod")), ["base"]);
         assert_eq!(scan(None), ["app", "base"]);
+    }
+
+    /// With stacks, the SDK packages are the Project layer, and a layer is the
+    /// whole tree, not a delta: keyed on `prod`'s set alone, `install -r prod`
+    /// after `install -r dev` would put the view on a layer without `dev`'s
+    /// extension SDK packages and compile sections. So with stacks a scoped
+    /// install covers every runtime, like an unscoped one, and only a plain
+    /// volume (where dnf only adds) scopes them.
+    #[test]
+    fn under_stacks_a_scoped_install_covers_every_runtimes_sdk_packages() {
+        let yaml = r#"
+default_target: qemux86-64
+supported_targets:
+  - qemux86-64
+runtimes:
+  dev:
+    extensions: [tools]
+  prod:
+    extensions: [app]
+extensions:
+  tools:
+    version: "1.0.0"
+    sdk:
+      packages: { gdb: '*' }
+    packages:
+      t:
+        compile: tools-dev
+  app:
+    version: "1.0.0"
+    packages: { a: '*' }
+sdk:
+  compile:
+    tools-dev:
+      packages: { libtools-dev: '*' }
+"#;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("avocado.yaml");
+        std::fs::write(&path, yaml).unwrap();
+        let config_path = path.to_str().unwrap();
+        let composed = Config::load_composed(config_path, Some("qemux86-64")).unwrap();
+        let scan = |runtime: Option<&str>, on_stacks: bool| {
+            let cmd = sdk_install(runtime);
+            let exts = cmd
+                .sdk_extensions(&composed, "qemux86-64", config_path, on_stacks)
+                .unwrap();
+            let sections = find_active_compile_sections(
+                &composed.config,
+                &composed.merged_value,
+                &exts,
+                "qemux86-64",
+                config_path,
+                cmd.sdk_scope(on_stacks),
+            )
+            .unwrap();
+            let mut exts: Vec<String> = exts.into_iter().collect();
+            exts.sort();
+            (exts, sections)
+        };
+        let full = scan(None, true);
+        assert_eq!(
+            full,
+            (vec!["app".into(), "tools".into()], vec!["tools-dev".into()])
+        );
+        // The Project key and package set of `install -r prod` are the full install's.
+        assert_eq!(scan(Some("prod"), true), full);
+        assert_eq!(scan(Some("dev"), true), full);
+        // A plain volume stays scoped.
+        assert_eq!(scan(Some("prod"), false), (vec!["app".into()], vec![]));
     }
 
     /// `dev` lists `app`, and `app` depends on `lib`, which no runtime lists
@@ -4224,18 +4301,9 @@ sdk:
         std::fs::write(&path, yaml).unwrap();
         let config_path = path.to_str().unwrap();
         let composed = Config::load_composed(config_path, Some("qemux86-64")).unwrap();
-        let scoped = sdk_install(Some("dev")).scoped_with_depends_on(
-            &composed,
-            "qemux86-64",
-            find_active_extensions(
-                &composed.config,
-                &composed.merged_value,
-                "qemux86-64",
-                config_path,
-                Some("dev"),
-            )
-            .unwrap(),
-        );
+        let scoped = sdk_install(Some("dev"))
+            .sdk_extensions(&composed, "qemux86-64", config_path, false)
+            .unwrap();
         let scoped_sections = find_active_compile_sections(
             &composed.config,
             &composed.merged_value,
