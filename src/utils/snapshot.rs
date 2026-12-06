@@ -65,6 +65,7 @@ pub fn pin_status(
     pin: Option<&RepoSnapshot>,
     release: &str,
     channel: &str,
+    org: Option<&str>,
     repo_url: &str,
 ) -> PinStatus {
     let url_matches = |p: &RepoSnapshot| match &p.repo_url {
@@ -73,7 +74,12 @@ pub fn pin_status(
     };
     match pin {
         None => PinStatus::None,
-        Some(p) if p.release == release && p.channel == channel && url_matches(p) => {
+        Some(p)
+            if p.release == release
+                && p.channel == channel
+                && p.org.as_deref() == org
+                && url_matches(p) =>
+        {
             PinStatus::Matches
         }
         Some(_) => PinStatus::Mismatch,
@@ -140,6 +146,13 @@ fn releasever_is_overridden(config: &Config) -> bool {
 /// Build an HTTP client honoring the repo's CA bundle / insecure setting,
 /// matching the TLS posture dnf uses for the same endpoint.
 pub(crate) fn build_client(config: &Config) -> Result<reqwest::Client> {
+    build_client_with(config, reqwest::header::HeaderMap::new())
+}
+
+fn build_client_with(
+    config: &Config,
+    headers: reqwest::header::HeaderMap,
+) -> Result<reqwest::Client> {
     // Snapshot resolution reaches the feed on its own, not through
     // `ResolvedFeedSet`, so the credentials-in-the-URL rule has to be enforced
     // here too or it is enforced only on the path that happens to run first.
@@ -154,6 +167,7 @@ pub(crate) fn build_client(config: &Config) -> Result<reqwest::Client> {
         );
     }
     let mut builder = reqwest::ClientBuilder::new()
+        .default_headers(headers)
         .timeout(std::time::Duration::from_secs(20))
         .user_agent(crate::utils::feeds::user_agent());
     if config.get_repo_insecure() {
@@ -170,6 +184,24 @@ pub(crate) fn build_client(config: &Config) -> Result<reqwest::Client> {
         }
     }
     builder.build().context("Failed to build HTTP client")
+}
+
+/// [`build_client`] that also authenticates as dnf will: under `distro.org`
+/// the feed answers only requests carrying the org's feed token, which is
+/// minted here (once per process, shared with every repo dnf reads).
+pub(crate) async fn feed_client(config: &Config) -> Result<reqwest::Client> {
+    let Some((user, token)) = crate::utils::feeds::distro_credential(config).await? else {
+        return build_client(config);
+    };
+    use base64::Engine as _;
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"));
+    let mut value = reqwest::header::HeaderValue::from_str(&format!("Basic {basic}"))
+        .context("building the feed authorization header")?;
+    // Keeps the value out of reqwest's Debug output.
+    value.set_sensitive(true);
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::AUTHORIZATION, value);
+    build_client_with(config, headers)
 }
 
 /// Outcome of resolving the channel's latest snapshot.
@@ -221,6 +253,7 @@ async fn fetch_latest(
 fn build_pin(
     release: &str,
     channel: &str,
+    org: Option<&str>,
     repo_url: &str,
     pointer: &SnapshotPointer,
 ) -> RepoSnapshot {
@@ -230,6 +263,7 @@ fn build_pin(
         snapshot: pointer.id.clone(),
         repo_url: Some(repo_url.to_string()),
         created: pointer.created.clone(),
+        org: org.map(str::to_string),
     }
 }
 
@@ -245,18 +279,24 @@ pub async fn resolve_latest(config: &Config, target: &str) -> Result<Option<Repo
     else {
         return Ok(None);
     };
+    let org = config.get_distro_org();
+    let feed_channel = config.get_distro_feed_channel().unwrap_or(channel.clone());
     if crate::utils::offline::is_offline() {
         anyhow::bail!(
             "--offline: `avocado update` looks up the channel's latest snapshot over the network; run it without --offline"
         );
     }
     let repo_url = config.effective_repo_url();
-    let client = build_client(config)?;
-    match fetch_latest(&client, &repo_url, &release, &channel, target).await? {
+    let client = feed_client(config).await?;
+    match fetch_latest(&client, &repo_url, &release, &feed_channel, target).await? {
         LatestResult::Unsupported => Ok(None),
-        LatestResult::Found(pointer) => {
-            Ok(Some(build_pin(&release, &channel, &repo_url, &pointer)))
-        }
+        LatestResult::Found(pointer) => Ok(Some(build_pin(
+            &release,
+            &channel,
+            org.as_deref(),
+            &repo_url,
+            &pointer,
+        ))),
     }
 }
 
@@ -273,7 +313,7 @@ async fn verify_pin_available(
     let url = repomd_url(
         repo_url,
         &snap.release,
-        &snap.channel,
+        &snap.feed_channel(),
         target,
         &snap.snapshot,
     );
@@ -416,17 +456,18 @@ fn pin_ignored_notice(config: &Config, src_dir: &Path, target: &str) -> Option<S
     }
     let release = config.get_distro_release()?;
     let channel = config.get_distro_channel()?;
+    let org = config.get_distro_org();
     let repo_url = config.effective_repo_url();
     let lock = LockFile::load(src_dir).ok()?;
     let snap = lock.get_repo_snapshot(target);
     if !matches!(
-        pin_status(snap, &release, &channel, &repo_url),
+        pin_status(snap, &release, &channel, org.as_deref(), &repo_url),
         PinStatus::Matches
     ) {
         return None;
     }
     let snap = snap?;
-    let pin = effective_releasever(&snap.release, &snap.channel, &snap.snapshot);
+    let pin = effective_releasever(&snap.release, &snap.feed_channel(), &snap.snapshot);
     if value == pin {
         return None;
     }
@@ -469,6 +510,9 @@ pub async fn resolve_and_apply(config: &Config, src_dir: &Path, target: &str) ->
         // No release/channel to derive a feed from — nothing to pin.
         return Ok(());
     };
+    config.validate_distro_org()?;
+    let org = config.get_distro_org();
+    let feed_channel = config.get_distro_feed_channel().unwrap_or(channel.clone());
     let repo_url = config.effective_repo_url();
 
     let mut lock = LockFile::load(src_dir)
@@ -478,6 +522,7 @@ pub async fn resolve_and_apply(config: &Config, src_dir: &Path, target: &str) ->
         lock.get_repo_snapshot(target),
         &release,
         &channel,
+        org.as_deref(),
         &repo_url,
     ) {
         PinStatus::Matches => {
@@ -490,16 +535,16 @@ pub async fn resolve_and_apply(config: &Config, src_dir: &Path, target: &str) ->
                     &snap.snapshot,
                 );
             } else {
-                let client = build_client(config)?;
+                let client = feed_client(config).await?;
                 verify_pin_available(&client, &repo_url, snap, target).await?;
                 if let Some(notice) =
-                    newer_snapshot_notice(&client, &repo_url, &release, &channel, target, snap)
+                    newer_snapshot_notice(&client, &repo_url, &release, &feed_channel, target, snap)
                         .await
                 {
                     print_info(&notice, OutputLevel::Normal);
                 }
             }
-            effective_releasever(&snap.release, &snap.channel, &snap.snapshot)
+            effective_releasever(&snap.release, &snap.feed_channel(), &snap.snapshot)
         }
         PinStatus::Mismatch => {
             let snap = lock.get_repo_snapshot(target).expect("mismatch");
@@ -528,12 +573,13 @@ pub async fn resolve_and_apply(config: &Config, src_dir: &Path, target: &str) ->
                      and none is recorded. Run `avocado update` online to create one."
                 );
             }
-            let client = build_client(config)?;
-            match fetch_latest(&client, &repo_url, &release, &channel, target).await? {
+            let client = feed_client(config).await?;
+            match fetch_latest(&client, &repo_url, &release, &feed_channel, target).await? {
                 LatestResult::Unsupported => return Ok(()),
                 LatestResult::Found(pointer) => {
-                    let snap = build_pin(&release, &channel, &repo_url, &pointer);
-                    let eff = effective_releasever(&snap.release, &snap.channel, &snap.snapshot);
+                    let snap = build_pin(&release, &channel, org.as_deref(), &repo_url, &pointer);
+                    let eff =
+                        effective_releasever(&snap.release, &snap.feed_channel(), &snap.snapshot);
                     lock.set_repo_snapshot(target, snap);
                     lock.save(src_dir)
                         .with_context(|| "Failed to record snapshot pin in lock file")?;
@@ -565,10 +611,16 @@ pub fn pinned_releasever(config: &Config, lock: &LockFile, target: &str) -> Opti
     }
     let (release, channel) = (config.get_distro_release()?, config.get_distro_channel()?);
     let snap = lock.get_repo_snapshot(target)?;
-    match pin_status(Some(snap), &release, &channel, &config.effective_repo_url()) {
+    match pin_status(
+        Some(snap),
+        &release,
+        &channel,
+        config.get_distro_org().as_deref(),
+        &config.effective_repo_url(),
+    ) {
         PinStatus::Matches => Some(effective_releasever(
             &snap.release,
-            &snap.channel,
+            &snap.feed_channel(),
             &snap.snapshot,
         )),
         PinStatus::None | PinStatus::Mismatch => None,
@@ -633,6 +685,7 @@ mod tests {
             snapshot: id.to_string(),
             repo_url: url.map(str::to_string),
             created: None,
+            org: None,
         }
     }
 
@@ -648,7 +701,7 @@ mod tests {
 
     #[test]
     fn pin_status_none_when_unpinned() {
-        assert_eq!(pin_status(None, "2026", "edge", URL), PinStatus::None);
+        assert_eq!(pin_status(None, "2026", "edge", None, URL), PinStatus::None);
     }
 
     /// The pin that `Config::load_composed` reads from the lock is not an
@@ -669,17 +722,17 @@ mod tests {
     fn pin_status_matches_same_feed() {
         let p = snap("2026", "edge", "X", Some(URL));
         assert_eq!(
-            pin_status(Some(&p), "2026", "edge", URL),
+            pin_status(Some(&p), "2026", "edge", None, URL),
             PinStatus::Matches
         );
         let slashed = format!("{URL}/");
         assert_eq!(
-            pin_status(Some(&p), "2026", "edge", &slashed),
+            pin_status(Some(&p), "2026", "edge", None, &slashed),
             PinStatus::Matches
         );
         let unrecorded = snap("2026", "edge", "X", None);
         assert_eq!(
-            pin_status(Some(&unrecorded), "2026", "edge", URL),
+            pin_status(Some(&unrecorded), "2026", "edge", None, URL),
             PinStatus::Matches
         );
     }
@@ -688,7 +741,7 @@ mod tests {
     fn pin_with_other_url_is_not_matching() {
         let p = snap("2026", "edge", "X", Some(URL));
         assert_eq!(
-            pin_status(Some(&p), "2026", "edge", "https://mirror.example.com"),
+            pin_status(Some(&p), "2026", "edge", None, "https://mirror.example.com"),
             PinStatus::Mismatch
         );
     }
@@ -697,11 +750,11 @@ mod tests {
     fn pin_status_mismatch_on_channel_change() {
         let p = snap("2026", "edge", "X", Some(URL));
         assert_eq!(
-            pin_status(Some(&p), "2026", "stable", URL),
+            pin_status(Some(&p), "2026", "stable", None, URL),
             PinStatus::Mismatch
         );
         assert_eq!(
-            pin_status(Some(&p), "2027", "edge", URL),
+            pin_status(Some(&p), "2027", "edge", None, URL),
             PinStatus::Mismatch
         );
     }

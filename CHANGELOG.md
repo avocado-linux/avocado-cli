@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`distro.org` takes the whole distro from an organization's private feed.**
+  `distro: { release: 2026, channel: next, org: <org-id> }` points the SDK and
+  target repositories at `https://repos.peridio.com/private/<release>/orgs/<org>/<channel>`
+  (an explicit `distro.repo.url` still wins). The CLI mints one Connect feed
+  token per run, from your login or `AVOCADO_CONNECT_TOKEN`/`AVOCADO_CONNECT_URL`
+  in CI, and sends it to every distro repository: the SDK host and target
+  repositories, the rootfs, initramfs, runtime and extension sysroots, add-on
+  feeds, and the CLI's own snapshot and preflight requests. Third-party
+  `repos:` feeds never get it. Snapshot pinning works as on the public feed,
+  and the lock's `repo-snapshot` records the `org`. `AVOCADO_DISTRO_ORG`
+  overrides the key; an empty value clears it. Omit `org` for Avocado's
+  public feed, which is unchanged.
+
 ### Changed
 - **An extension's SBOM excludes packages inherited from its seed dependency.**
   When an extension's package database was seeded from the extension it

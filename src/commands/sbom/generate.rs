@@ -2914,6 +2914,7 @@ mod tests {
             // locator must not come out with a doubled separator.
             repo_url: Some("https://repo.avocadolinux.org/".into()),
             created: Some("2026-07-08T02:17:53Z".into()),
+            org: None,
         };
 
         let doc = c.build_document(&c.parse_scopes(&dump), "qemuarm64", Some(&snap), None, None);

@@ -524,6 +524,16 @@
               "ros2-jazzy"
             ]
           ]
+        },
+        "org": {
+          "title": "Organization",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "x-avocado-pattern-message": "must be one path segment of letters, digits, '.', '_' and '-' that starts with a letter or digit (it is part of the feed URL)",
+          "description": "Take the whole distro (SDK and target repositories) from this organization's private feed instead of Avocado's public one. The CLI gets a short-lived feed token from Connect (your login, or AVOCADO_CONNECT_TOKEN in CI) and sends it to every distro repository. Omit for the public feed. Can be overridden with the AVOCADO_DISTRO_ORG environment variable.",
+          "examples": [
+            "019ebcb3-0000-7000-8000-000000000000"
+          ]
         }
       },
       "patternProperties": {

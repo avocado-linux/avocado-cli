@@ -287,6 +287,159 @@ struct MintedFeedToken {
     expires_at: Option<i64>,
 }
 
+/// A feed token as one invocation uses it: the dnf credential (key id as the
+/// username, token as the password), plus what the mint said about it.
+#[derive(Debug, Clone)]
+struct FeedToken {
+    key_id: String,
+    token: String,
+    tier: Option<u32>,
+    feed_url: String,
+}
+
+/// Tokens minted by this process, keyed by `(api url, org, account key id)`.
+/// A token is good for hours and an invocation runs minutes, so every repo
+/// that needs one (an `org:` feed, the distro feed under `distro.org`, its
+/// add-ons, and the host-side snapshot and probe requests) shares a single
+/// mint. Keyed on the Connect endpoint and credential too, so a test that
+/// stands up its own mint server never sees another's token.
+type MintCache = tokio::sync::Mutex<HashMap<(String, String, String), FeedToken>>;
+static MINTED: std::sync::OnceLock<MintCache> = std::sync::OnceLock::new();
+
+/// The characters a minted token may contain. It is written into a `.repo`
+/// file and read back by the entrypoint shell, so anything else (a newline, a
+/// space, a quote) could inject an option or a command. JWTs and opaque
+/// base64 tokens fit.
+fn token_is_safe(token: &str) -> bool {
+    !token.is_empty()
+        && token.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '~' | '+' | '/' | '=')
+        })
+}
+
+/// Exchange the account credential for `org`'s feed token, once per process.
+///
+/// `subject` names what asked for it in errors (`repos.acme`, `distro.org`).
+/// The account credential is `AVOCADO_CONNECT_TOKEN`/`_URL` when set (CI),
+/// else the stored profile for the org, else the default profile.
+async fn mint_feed_token(org: &str, subject: &str) -> Result<FeedToken> {
+    // A token is short-lived and minted over HTTPS, so nothing recorded can
+    // stand in for it. Fail before any socket opens, naming what needed it.
+    if crate::utils::offline::is_offline() {
+        bail!(
+            "--offline cannot mint the Connect feed token for {subject}; run without --offline or disable the feed for this stage"
+        );
+    }
+    // Env wins, so CI can authenticate without a stored profile — the same
+    // precedence the User-Agent key id already uses.
+    let env_token = std::env::var("AVOCADO_CONNECT_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty());
+    let (api_url, account_token) = match env_token {
+        Some(t) => (
+            std::env::var("AVOCADO_CONNECT_URL")
+                .unwrap_or_else(|_| "https://connect.peridio.com".to_string()),
+            t,
+        ),
+        None => {
+            let cfg = crate::commands::connect::client::load_stored_config()
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{subject}: `org: {org}` is a private feed and you are not logged in.\n\
+                         Run `avocado login`, or set AVOCADO_CONNECT_TOKEN for CI."
+                    )
+                })?;
+            let (_, profile) = cfg
+                .find_profile_by_org(org)
+                .or_else(|| cfg.resolve_profile(None, None).ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{subject}: no Connect profile for org '{org}'.\n\
+                         Run `avocado login --org {org}`."
+                    )
+                })?;
+            (profile.api_url.clone(), profile.token.clone())
+        }
+    };
+    // The username is for log correlation only; the verifier reads the
+    // password. Using the same key id the User-Agent carries lets an operator
+    // join a feed request to the client that made it.
+    let key_id = short_sha256(account_token.as_bytes());
+    let key = (api_url.clone(), org.to_string(), key_id.clone());
+    let cache = MINTED.get_or_init(Default::default);
+    // Held across the request: two stages starting at once must not both mint.
+    let mut cache = cache.lock().await;
+    if let Some(t) = cache.get(&key) {
+        return Ok(t.clone());
+    }
+
+    // No fixed User-Agent on the client: the header is set per request, from
+    // the credential that request actually uses. A client-wide `user_agent()`
+    // reads the default profile, so a mint performed with an org-specific
+    // profile would be attributed — and rate limited — as the default one.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .context("building the HTTP client for the feed-token mint")?;
+    let url = format!(
+        "{}/api/orgs/{org}/feed-tokens",
+        api_url.trim_end_matches('/')
+    );
+    let resp = client
+        .post(&url)
+        .header(
+            reqwest::header::USER_AGENT,
+            user_agent_for(Some(&key_id), None),
+        )
+        .bearer_auth(&account_token)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .with_context(|| format!("{subject}: requesting a feed token from {url}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let hint = match status.as_u16() {
+            401 => " — the stored credential was rejected. Run `avocado login` to refresh it.",
+            403 => " — this account is not entitled to that org's private feed",
+            404 => " — this Connect deployment does not serve feed tokens yet",
+            _ => "",
+        };
+        bail!("{subject}: feed-token request returned {status}{hint}");
+    }
+    let minted: MintedFeedToken = resp
+        .json()
+        .await
+        .with_context(|| format!("{subject}: parsing the feed-token response"))?;
+    if !token_is_safe(&minted.token) {
+        // Never print the token itself, even a malformed one.
+        bail!("{subject}: the feed-token response carried a token with unexpected characters");
+    }
+    let token = FeedToken {
+        key_id,
+        token: minted.token,
+        tier: minted.tier,
+        feed_url: minted.feed_url,
+    };
+    cache.insert(key, token.clone());
+    Ok(token)
+}
+
+/// The dnf credential for the distro feed under `distro.org`, minted once per
+/// process; `None` for Avocado's public feed. For requests the CLI makes
+/// itself (the snapshot pointer, preflight probes, the add-on index), which
+/// must authenticate exactly as dnf will.
+pub async fn distro_credential(config: &Config) -> Result<Option<(String, String)>> {
+    let Some(org) = config.get_distro_org() else {
+        return Ok(None);
+    };
+    config.validate_distro_org()?;
+    let t = mint_feed_token(&org, "distro.org").await?;
+    Ok(Some((t.key_id, t.token)))
+}
+
 /// A feed's URL as the host reaches it, with the TLS settings and credential
 /// dnf uses for it, so a probe from the host is answered as dnf was.
 #[derive(Debug, Clone, Default)]
@@ -422,9 +575,16 @@ impl ResolvedFeed {
             && self.placement.admits(stage)
     }
 
-    /// A Connect feed `stage` uses that has no token yet, so one must be minted.
+    /// A feed `stage` uses that is served by Connect and has no token yet, so
+    /// one must be minted: an `org:` feed, or under `distro.org` the distro feed
+    /// and its add-ons (which carry the distro's org).
     fn needs_minted_token(&self, stage: FeedStage) -> bool {
-        self.kind == FeedKind::Connect && self.applies_to(stage) && self.credential.is_none()
+        matches!(
+            self.kind,
+            FeedKind::Connect | FeedKind::Distro | FeedKind::Url
+        ) && self.org.is_some()
+            && self.applies_to(stage)
+            && self.credential.is_none()
     }
 
     fn repo_file(&self, ca_in_container: Option<&str>) -> String {
@@ -638,7 +798,15 @@ impl ResolvedFeedSet {
                  the canonical document, the stamp hash and dnf's logs."
             );
         }
-        if repos.is_none() && feeds_list.is_none() && distro_name == DEFAULT_DISTRO_FEED_NAME {
+        config.validate_distro_org()?;
+        let distro_org = config.get_distro_org();
+        // `distro.org` needs the feed set even with no named feeds: it is what
+        // carries the feed token to the distro's repos.
+        if repos.is_none()
+            && feeds_list.is_none()
+            && distro_name == DEFAULT_DISTRO_FEED_NAME
+            && distro_org.is_none()
+        {
             return Ok(None);
         }
         let empty = HashMap::new();
@@ -903,13 +1071,16 @@ impl ResolvedFeedSet {
                     "{}/$releasever/{scope}/$target-{n}",
                     repo_url.trim_end_matches('/')
                 );
-                // Served beside the distro feed, so reached with its TLS settings.
+                // Served beside the distro feed, so reached with its TLS settings
+                // and, from an org's private feed, its token. The org is not a
+                // locator here (the URL is): it only marks the feed as minted.
                 addons.insert(
                     name.clone(),
                     RepoDef {
                         url: Some(url),
                         ca: config.get_repo_ca(),
                         tls_verify: Some(!config.get_repo_insecure()),
+                        org: distro_org.clone(),
                         ..Default::default()
                     },
                 );
@@ -957,9 +1128,14 @@ impl ResolvedFeedSet {
                     gpgkey: None,
                     stages: BTreeSet::new(),
                     locality: Locality::Shared,
-                    credential_identity: "none".into(),
+                    // Same identity rule as an `org:` feed: the org, never the
+                    // token, which changes every mint.
+                    credential_identity: match &distro_org {
+                        Some(o) => format!("connect:{o}"),
+                        None => "none".into(),
+                    },
                     tls_verify: !config.get_repo_insecure(),
-                    org: None,
+                    org: distro_org.clone(),
                     source: None,
                     content_digest: None,
                     credential: None,
@@ -1132,7 +1308,10 @@ impl ResolvedFeedSet {
 
         // The channel's index, not the releasever's: a snapshot pin resolves feeds
         // under `<release>/<channel>/snapshots/<id>`, which carries no targets.json.
-        let addon_index_root = match (config.get_distro_release(), config.get_distro_channel()) {
+        let addon_index_root = match (
+            config.get_distro_release(),
+            config.get_distro_feed_channel(),
+        ) {
             (Some(r), Some(c)) => Some(format!("{r}/{c}")),
             _ => distro_releasever.clone(),
         };
@@ -1228,9 +1407,21 @@ impl ResolvedFeedSet {
             );
             return Ok(());
         };
+        // Under `distro.org` the index sits behind the org's feed token.
+        let cred = self
+            .feeds
+            .iter()
+            .find(|f| f.kind == FeedKind::Distro)
+            .and_then(|f| f.org.as_deref());
+        let cred = match cred {
+            Some(org) => {
+                let t = mint_feed_token(org, "distro.org").await?;
+                Some((t.key_id, t.token))
+            }
+            None => None,
+        };
         let fetched = async {
-            client
-                .get(&url)
+            authorize_feed(client.get(&url), cred.as_ref())
                 .send()
                 .await?
                 .error_for_status()?
@@ -1258,7 +1449,10 @@ impl ResolvedFeedSet {
         for addon in &self.addons {
             for scope in ["target", "sdk"] {
                 let repomd = format!("{pin}/{scope}/{}-{addon}/repodata/repomd.xml", self.target);
-                match client.head(&repomd).send().await {
+                match authorize_feed(client.head(&repomd), cred.as_ref())
+                    .send()
+                    .await
+                {
                     Ok(r) if r.status().is_success() => continue,
                     Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
                         if let Some(index) = &index {
@@ -1329,17 +1523,6 @@ impl ResolvedFeedSet {
                     .join(", ")
             );
         }
-        let profiles = crate::commands::connect::client::load_stored_config()
-            .ok()
-            .flatten();
-        // No fixed User-Agent on the client: the header is set per request, from
-        // the credential that request actually uses. A client-wide `user_agent()`
-        // reads the default profile, so a mint performed with an org-specific
-        // profile would be attributed — and rate limited — as the default one.
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .context("building the HTTP client for the feed-token mint")?;
 
         // The lowest tier, not the highest: the tier is a claim the edge uses to
         // pick a rate-limit bucket, and over-claiming would ask for a ceiling one
@@ -1357,113 +1540,51 @@ impl ResolvedFeedSet {
             let org = feed.org.clone().ok_or_else(|| {
                 anyhow::anyhow!("repos.{}: a Connect feed without an org", feed.name)
             })?;
-
-            // Env wins, so CI can authenticate without a stored profile — the same
-            // precedence the User-Agent key id already uses.
-            let env_token = std::env::var("AVOCADO_CONNECT_TOKEN")
-                .ok()
-                .filter(|t| !t.is_empty());
-            let (api_url, account_token) = match env_token {
-                Some(t) => (
-                    std::env::var("AVOCADO_CONNECT_URL")
-                        .unwrap_or_else(|_| "https://connect.peridio.com".to_string()),
-                    t,
-                ),
-                None => {
-                    let cfg = profiles.as_ref().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "repos.{}: `org: {org}` is a private feed and you are not logged in.\n\
-                             Run `avocado login`, or set AVOCADO_CONNECT_TOKEN for CI.",
-                            feed.name
-                        )
-                    })?;
-                    let (_, profile) = cfg
-                        .find_profile_by_org(&org)
-                        .or_else(|| cfg.resolve_profile(None, None).ok())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "repos.{}: no Connect profile for org '{org}'.\n\
-                                 Run `avocado login --org {org}`.",
-                                feed.name
-                            )
-                        })?;
-                    (profile.api_url.clone(), profile.token.clone())
-                }
-            };
-
-            let url = format!(
-                "{}/api/orgs/{org}/feed-tokens",
-                api_url.trim_end_matches('/')
-            );
-            let resp = client
-                .post(&url)
-                .header(
-                    reqwest::header::USER_AGENT,
-                    user_agent_for(Some(&short_sha256(account_token.as_bytes())), None),
-                )
-                .bearer_auth(&account_token)
-                .json(&serde_json::json!({}))
-                .send()
-                .await
-                .with_context(|| {
-                    format!("repos.{}: requesting a feed token from {url}", feed.name)
-                })?;
-
-            let status = resp.status();
-            if !status.is_success() {
-                let hint = match status.as_u16() {
-                    401 => {
-                        " — the stored credential was rejected. Run `avocado login` to refresh it."
-                    }
-                    403 => " — this account is not entitled to that org's private feed",
-                    404 => " — this Connect deployment does not serve feed tokens yet",
-                    _ => "",
-                };
-                bail!(
-                    "repos.{}: feed-token request returned {status}{hint}",
-                    feed.name
-                );
-            }
-            let minted: MintedFeedToken = resp
-                .json()
-                .await
-                .with_context(|| format!("repos.{}: parsing the feed-token response", feed.name))?;
-
-            // `connect://<org>/<path>` -> `<feed_url>/<path>`.
-            // Fail loudly. `unwrap_or_default()` here would yield an empty path and
-            // a baseurl pointing at the feed ROOT rather than the org's subtree —
-            // dnf would then read someone else's metadata, or nothing, and report
-            // it as a broken feed. A Connect feed reaching this point without its
-            // stand-in is a logic error in resolve, not a user mistake.
-            let prefix = format!("connect://{org}/");
-            let path = feed
-                .baseurl
-                .strip_prefix(&prefix)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "repos.{}: internal error — expected the placeholder {prefix:?} but found {:?}",
-                        feed.name,
-                        feed.baseurl
-                    )
-                })?
-                .to_string();
-            // The mint hands back a host the CLI can reach; dnf reaches it from
-            // inside the container, where loopback means the container itself.
-            // `url:` feeds are rewritten at resolve time, but a Connect feed has no
-            // URL until now, so it has to happen here or a local Connect silently
-            // resolves to nothing.
-            let minted_url = format!("{}/{path}", minted.feed_url.trim_end_matches('/'));
-            let (baseurl, rewritten) = if feed.rewrite_loopback {
-                rewrite_loopback(&minted_url)
+            // The distro feed and its add-ons are configured by `distro.org`;
+            // naming them `repos.<name>` would point at a block that isn't there.
+            let subject = if feed.kind == FeedKind::Connect {
+                format!("repos.{}", feed.name)
             } else {
-                (minted_url, false)
+                "distro.org".to_string()
             };
-            feed.baseurl = baseurl;
-            feed.loopback_rewritten = rewritten;
-            // The username is for log correlation only; the verifier reads the
-            // password. Using the same key id the User-Agent carries lets an
-            // operator join a feed request to the client that made it.
-            let key_id = short_sha256(account_token.as_bytes());
+            let minted = mint_feed_token(&org, &subject).await?;
+
+            // Only an `org:` feed takes its URL from the mint. The distro feed and
+            // its add-ons already point at the private base, through the SDK
+            // image's built-in repo files and `repo_url`, and need just the token.
+            if feed.kind == FeedKind::Connect {
+                // `connect://<org>/<path>` -> `<feed_url>/<path>`.
+                // Fail loudly. `unwrap_or_default()` here would yield an empty path and
+                // a baseurl pointing at the feed ROOT rather than the org's subtree —
+                // dnf would then read someone else's metadata, or nothing, and report
+                // it as a broken feed. A Connect feed reaching this point without its
+                // stand-in is a logic error in resolve, not a user mistake.
+                let prefix = format!("connect://{org}/");
+                let path = feed
+                    .baseurl
+                    .strip_prefix(&prefix)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "repos.{}: internal error — expected the placeholder {prefix:?} but found {:?}",
+                            feed.name,
+                            feed.baseurl
+                        )
+                    })?
+                    .to_string();
+                // The mint hands back a host the CLI can reach; dnf reaches it from
+                // inside the container, where loopback means the container itself.
+                // `url:` feeds are rewritten at resolve time, but a Connect feed has no
+                // URL until now, so it has to happen here or a local Connect silently
+                // resolves to nothing.
+                let minted_url = format!("{}/{path}", minted.feed_url.trim_end_matches('/'));
+                let (baseurl, rewritten) = if feed.rewrite_loopback {
+                    rewrite_loopback(&minted_url)
+                } else {
+                    (minted_url, false)
+                };
+                feed.baseurl = baseurl;
+                feed.loopback_rewritten = rewritten;
+            }
             // The identity header must name the credential that actually made the
             // request. `feed_key_id()` reads the default profile; an `org:` feed
             // may have resolved through a different one, and then the rate limiter
@@ -1475,12 +1596,12 @@ impl ResolvedFeedSet {
             // credential that never made it, so a disagreement clears the field
             // and the header falls back to the default profile.
             match &self_key_id {
-                None if !key_seen => self_key_id = Some(key_id.clone()),
-                Some(seen) if seen == &key_id => {}
+                None if !key_seen => self_key_id = Some(minted.key_id.clone()),
+                Some(seen) if seen == &minted.key_id => {}
                 _ => self_key_id = None,
             }
             key_seen = true;
-            feed.credential = Some((key_id, minted.token));
+            feed.credential = Some((minted.key_id, minted.token));
             if let Some(t) = minted.tier {
                 lowest = Some(lowest.map_or(t, |l: u32| l.min(t)));
             }
@@ -1599,7 +1720,18 @@ impl ResolvedFeedSet {
         }
         for feed in &self.feeds {
             match feed.kind {
-                FeedKind::Distro => continue,
+                FeedKind::Distro => {
+                    if feed.org.is_some() {
+                        let Some(cred) = &feed.credential else {
+                            bail!(
+                                "distro.org: no feed token was issued before materialization \
+                                 (internal error: resolve_connect_credentials did not run)"
+                            );
+                        };
+                        write_distro_auth(&stage_dir, &self.target, cred)?;
+                    }
+                    continue;
+                }
                 FeedKind::Builtin => {
                     if !feed.applies_to(stage) {
                         dnf_args.push(format!("--disablerepo={}", feed.baseurl));
@@ -1716,6 +1848,52 @@ impl ResolvedFeedSet {
             fingerprint,
         })
     }
+}
+
+/// File, in a stage's directory under the feeds mount, that carries the distro
+/// feed's credential to the entrypoint (see [`FEEDS_SETUP_SNIPPET`]).
+pub const DISTRO_AUTH_FILE: &str = "distro.auth";
+
+/// Repo ids of the distro's repos as the SDK image and the SDK metadata RPM
+/// write them. Listed rather than discovered because `sdk install` creates the
+/// target ones mid-run, after the entrypoint has looked. The entrypoint adds
+/// whatever else it finds in the built-in repo directories; dnf ignores a
+/// `--setopt` for a repo id it does not have.
+fn distro_repo_ids(target: &str) -> Vec<String> {
+    let mut ids = vec!["avocado-sdk".to_string()];
+    for suffix in ["sdk", "target", "target-ext"] {
+        ids.push(format!("{target}-{suffix}"));
+    }
+    ids
+}
+
+/// Write the distro feed's credential for the entrypoint, which hands it to dnf
+/// as per-repo `username`/`password` options on the built-in repos.
+///
+/// A file, not an environment variable: a container's environment is recorded
+/// in its configuration (`docker inspect`) and outlives the run when the
+/// container is reused, while this file lives in the per-run tempdir with the
+/// generated `.repo` files and goes when the invocation ends.
+///
+/// Line 1 is the username, line 2 the password, line 3 the repo ids.
+fn write_distro_auth(stage_dir: &Path, target: &str, cred: &(String, String)) -> Result<()> {
+    let (user, pass) = cred;
+    // Both values are read back by the shell and spliced into dnf options.
+    if !token_is_safe(user) || !token_is_safe(pass) {
+        bail!("distro.org: the feed credential has unexpected characters");
+    }
+    let path = stage_dir.join(DISTRO_AUTH_FILE);
+    fs::write(
+        &path,
+        format!("{user}\n{pass}\n{}\n", distro_repo_ids(target).join(" ")),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 /// One repository metadata index to probe before anything is downloaded.
@@ -1845,6 +2023,9 @@ pub async fn preflight_feeds(
     stages: &[FeedStage],
     needs_extension_repo: bool,
 ) -> Result<()> {
+    // The probes run before any stage mints, so the distro's org feed (and the
+    // add-ons beside it) are probed with the same process-wide token dnf gets.
+    let distro_cred = distro_credential(config).await?;
     for feed in feeds.into_iter().flat_map(|s| s.feeds.iter()) {
         // A feed scoped away from every stage the caller will run never reaches
         // its dnf, so its reachability cannot matter to this command.
@@ -1893,7 +2074,11 @@ pub async fn preflight_feeds(
             url: format!("{}/repodata/repomd.xml", locator.trim_end_matches('/')),
             ca: feed.ca.clone(),
             tls_verify: feed.tls_verify,
-            credential: feed.credential.as_ref(),
+            credential: feed.credential.as_ref().or(match feed.kind {
+                // An add-on of the org's distro feed: not minted yet.
+                FeedKind::Url if feed.org.is_some() => distro_cred.as_ref(),
+                _ => None,
+            }),
         }
         .run()
         .await?;
@@ -1923,7 +2108,7 @@ pub async fn preflight_feeds(
             url,
             ca: config.get_repo_ca().map(PathBuf::from),
             tls_verify: !config.get_repo_insecure(),
-            credential: None,
+            credential: distro_cred.as_ref(),
         }
         .run()
         .await?;
@@ -2153,6 +2338,22 @@ rm -f "${DNF_SDK_HOST_PREFIX}"/etc/yum.repos.d/avocado-feed-*.repo \
       "${DNF_SDK_HOST_PREFIX}"/etc/yum.repos.d/avocado-feed-*.ca.pem \
       "${DNF_SDK_TARGET_PREFIX}"/etc/yum.repos.d/avocado-feed-*.repo \
       "${DNF_SDK_TARGET_PREFIX}"/etc/yum.repos.d/avocado-feed-*.ca.pem 2>/dev/null
+# --- distro.org: the private distro feed's token on every built-in repo ---
+# The SDK image and the SDK metadata RPM write the distro's repos without
+# credentials. The CLI drops the token in the per-run feeds mount; hand it to
+# dnf as per-repo options for the listed ids and every id found in the
+# built-in repo directories (never the generated feeds, which carry their own).
+if [ -n "${AVOCADO_FEEDS_DIR:-}" ] && [ -r "${AVOCADO_FEEDS_DIR}/distro.auth" ]; then
+    { read -r _au; read -r _ap; read -r _aids; } < "${AVOCADO_FEEDS_DIR}/distro.auth"
+    for _f in "${DNF_SDK_HOST_PREFIX}"/etc/yum.repos.d/*.repo "${DNF_SDK_TARGET_PREFIX}"/etc/yum.repos.d/*.repo; do
+        [ -e "$_f" ] || continue
+        _aids="${_aids} $(grep -o '^\[[^]]*\]' "$_f" | tr -d '[]' | tr '\n' ' ')"
+    done
+    for _id in $(printf '%s\n' $_aids | sort -u); do
+        export DNF_SDK_HOST="${DNF_SDK_HOST} --setopt=${_id}.username=${_au} --setopt=${_id}.password=${_ap}"
+    done
+    unset _au _ap _aids _id _f
+fi
 if [ -n "${AVOCADO_DISTRO_PRIORITY_BASE:-}" ]; then
     # Something precedes the distro feed: lift every built-in repo above it,
     # preserving their relative order (sdk, target, tune, noarch, ext).
@@ -4146,5 +4347,429 @@ distro:
             "offline sent requests: {:?}",
             seen.lock().unwrap()
         );
+    }
+
+    // --- distro.org: the whole distro from an org's private feed ---
+
+    const ORG: &str = "0190a0b1-0000-7000-8000-00000000c0de";
+    const MINTED_TOKEN: &str = "eyJhbGciOi.payload-x_y.sig";
+
+    /// Answers every request with `200` and `body`, recording each request head.
+    async fn serve_json(body: String) -> (String, Seen) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Seen = Arc::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// A mint that hands out [`MINTED_TOKEN`] on every request.
+    async fn serve_counting_mint() -> (String, Seen) {
+        serve_json(format!(
+            r#"{{"token":"{MINTED_TOKEN}","tier":2,"feed_url":"https://repos.example/private"}}"#
+        ))
+        .await
+    }
+
+    /// Run `f` with the Connect credential pointed at `api`, and no ambient
+    /// `AVOCADO_DISTRO_ORG`.
+    async fn with_connect<T, F: std::future::Future<Output = T>>(api: &str, f: F) -> T {
+        std::env::set_var("AVOCADO_CONNECT_TOKEN", "account-token");
+        std::env::set_var("AVOCADO_CONNECT_URL", api);
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let out = f.await;
+        std::env::remove_var("AVOCADO_CONNECT_TOKEN");
+        std::env::remove_var("AVOCADO_CONNECT_URL");
+        out
+    }
+
+    fn org_config(extra: &str) -> Config {
+        load(&format!(
+            "distro:\n  release: 2026\n  channel: next\n  org: {ORG}\n{extra}"
+        ))
+    }
+
+    fn mints(seen: &Seen) -> usize {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with(&format!("POST /api/orgs/{ORG}/feed-tokens ")))
+            .count()
+    }
+
+    #[test]
+    fn distro_org_parses_and_derives_the_private_feed() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let c = org_config("");
+        assert_eq!(c.get_distro_org().as_deref(), Some(ORG));
+        assert_eq!(c.get_distro_channel().as_deref(), Some("next"));
+        assert_eq!(
+            c.get_distro_feed_channel().unwrap(),
+            format!("orgs/{ORG}/next")
+        );
+        assert_eq!(c.effective_repo_url(), Config::PRIVATE_REPO_URL);
+        assert_eq!(c.get_releasever().unwrap(), format!("2026/orgs/{ORG}/next"));
+
+        // Omitted: Avocado's public feed, exactly as before.
+        let public = load("distro:\n  release: 2026\n  channel: next\n");
+        assert_eq!(public.get_distro_org(), None);
+        assert_eq!(public.effective_repo_url(), Config::DEFAULT_REPO_URL);
+        assert_eq!(public.get_releasever().as_deref(), Some("2026/next"));
+
+        // An explicit base (a mirror, a staging host) still wins.
+        let mirrored = org_config("  repo:\n    url: https://mirror.example/private\n");
+        assert_eq!(
+            mirrored.effective_repo_url(),
+            "https://mirror.example/private"
+        );
+        assert_eq!(
+            mirrored.get_releasever().unwrap(),
+            format!("2026/orgs/{ORG}/next")
+        );
+    }
+
+    #[test]
+    fn distro_org_env_overrides_and_an_empty_value_clears_it() {
+        let c = org_config("");
+        std::env::set_var("AVOCADO_DISTRO_ORG", "other");
+        assert_eq!(c.get_distro_org().as_deref(), Some("other"));
+        std::env::set_var("AVOCADO_DISTRO_ORG", "");
+        assert_eq!(c.get_distro_org(), None);
+        assert_eq!(c.get_releasever().as_deref(), Some("2026/next"));
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+    }
+
+    #[test]
+    fn distro_org_must_be_one_url_safe_segment() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        for bad in ["a/b", "../x", "a b", "-a"] {
+            let c = load(&format!(
+                "distro:\n  release: 2026\n  channel: next\n  org: {bad:?}\n"
+            ));
+            let err = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("distro.org"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn distro_org_alone_yields_a_feed_set_that_records_the_org_not_a_token() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let set = ResolvedFeedSet::resolve(&org_config(""), "t", Path::new("."), None)
+            .unwrap()
+            .expect("distro.org needs the feed set to carry the token");
+        let distro = &set.feeds[0];
+        assert_eq!(distro.kind, FeedKind::Distro);
+        assert_eq!(distro.org.as_deref(), Some(ORG));
+        assert_eq!(distro.credential_identity, format!("connect:{ORG}"));
+        assert_eq!(
+            distro.baseurl,
+            format!("{}/2026/orgs/{ORG}/next", Config::PRIVATE_REPO_URL)
+        );
+        // The lock records the org's feed path.
+        let locked = set.locked_feeds();
+        assert_eq!(locked[0].url, distro.baseurl);
+    }
+
+    /// A snapshot pin under `distro.org` composes with the org path, and the
+    /// add-on index is the org channel's, not the public one's.
+    #[test]
+    fn distro_org_composes_with_a_snapshot_pin() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let c = org_config("  feeds: [ros2]\n");
+        let pin = format!("2026/orgs/{ORG}/next/snapshots/93");
+        let set = ResolvedFeedSet::resolve(&c, "t", Path::new("."), Some(&pin))
+            .unwrap()
+            .unwrap();
+        let base = Config::PRIVATE_REPO_URL;
+        assert_eq!(set.feeds[0].baseurl, format!("{base}/{pin}"));
+        let ros = set.feeds.iter().find(|f| f.name == "ros2").unwrap();
+        assert_eq!(ros.baseurl, format!("{base}/{pin}/target/t-ros2"));
+        assert_eq!(
+            set.addon_index_url.as_deref(),
+            Some(format!("{base}/2026/orgs/{ORG}/next/targets.json").as_str())
+        );
+        assert_eq!(
+            set.addon_pinned_root.as_deref(),
+            Some(format!("{base}/{pin}").as_str())
+        );
+    }
+
+    /// One mint, and its token reaches every repo kind the CLI drives: the
+    /// built-in repos (SDK host, SDK target repoconf, rootfs/runtime/initramfs/
+    /// extension sysroots) through `distro.auth`, and the distro's add-ons
+    /// through their generated `.repo`. A third-party feed gets nothing.
+    #[tokio::test]
+    #[serial_test::serial(offline)]
+    async fn distro_org_token_reaches_every_repo_kind_from_one_mint() {
+        let (api, seen) = serve_counting_mint().await;
+        let c = org_config(
+            "  feeds: [ros2, vendor]\nrepos:\n  vendor:\n    url: https://vendor.example/rpm\n",
+        );
+        let root = Arc::new(tempfile::tempdir().unwrap());
+        let mut set =
+            ResolvedFeedSet::resolve_with_loopback_isolated(&c, "t", Path::new("."), None, false)
+                .unwrap()
+                .unwrap();
+        let canonical_before = set.canonical_json().unwrap();
+        with_connect(&api, async {
+            for &stage in FeedStage::ALL {
+                set.resolve_connect_credentials(stage).await.unwrap();
+                set.materialize_in(stage, &root).unwrap();
+            }
+        })
+        .await;
+        assert_eq!(mints(&seen), 1, "one mint per invocation");
+
+        for &stage in FeedStage::ALL {
+            let dir = root.path().join(stage.dir_name());
+            let auth = fs::read_to_string(dir.join(DISTRO_AUTH_FILE))
+                .unwrap_or_else(|e| panic!("{stage:?}: no {DISTRO_AUTH_FILE}: {e}"));
+            let lines: Vec<&str> = auth.lines().collect();
+            assert_eq!(lines.len(), 3, "{auth}");
+            assert_eq!(lines[1], MINTED_TOKEN, "{stage:?}");
+            assert_eq!(lines[2], "avocado-sdk t-sdk t-target t-target-ext");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(dir.join(DISTRO_AUTH_FILE))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600, "{stage:?}");
+            }
+            // The add-on half this stage's dnf reads carries the token too.
+            let (scope, addon) = if stage.is_host() {
+                ("host", "ros2-sdk")
+            } else {
+                ("target", "ros2")
+            };
+            let repo = fs::read_to_string(
+                dir.join(scope)
+                    .join(format!("{GENERATED_PREFIX}{addon}.repo")),
+            )
+            .unwrap();
+            assert!(
+                repo.contains(&format!("password={MINTED_TOKEN}\n")),
+                "{stage:?}: {repo}"
+            );
+            let vendor = fs::read_to_string(
+                dir.join(scope)
+                    .join(format!("{GENERATED_PREFIX}vendor.repo")),
+            )
+            .unwrap();
+            assert!(!vendor.contains("password"), "{stage:?}: {vendor}");
+        }
+        // Nothing secret reaches the canonical document, before or after.
+        for doc in [canonical_before, set.canonical_json().unwrap()] {
+            assert!(!doc.contains(MINTED_TOKEN), "{doc}");
+            assert!(doc.contains(&format!("connect:{ORG}")), "{doc}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(offline)]
+    async fn a_public_distro_writes_no_distro_auth() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let c = load(&format!(
+            "{BASE}  feeds: [v]\nrepos:\n  v:\n    url: https://v.example\n"
+        ));
+        let mut set = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None)
+            .unwrap()
+            .unwrap();
+        set.resolve_connect_credentials(FeedStage::Rootfs)
+            .await
+            .unwrap();
+        let root = Arc::new(tempfile::tempdir().unwrap());
+        set.materialize_in(FeedStage::Rootfs, &root).unwrap();
+        assert!(!root.path().join("rootfs").join(DISTRO_AUTH_FILE).exists());
+    }
+
+    #[test]
+    fn materialize_refuses_an_org_distro_without_a_token() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let set = ResolvedFeedSet::resolve(&org_config(""), "t", Path::new("."), None)
+            .unwrap()
+            .unwrap();
+        let err = set.materialize(FeedStage::Sdk).unwrap_err().to_string();
+        assert!(err.contains("distro.org"), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(offline)]
+    async fn a_token_with_shell_or_ini_metacharacters_is_refused_and_not_printed() {
+        let (api, _seen) = serve_json(
+            r#"{"token":"abc\ndef; rm -rf /","feed_url":"https://r.example"}"#.to_string(),
+        )
+        .await;
+        let mut set = ResolvedFeedSet::resolve(&org_config(""), "t", Path::new("."), None)
+            .unwrap()
+            .unwrap();
+        let err = with_connect(&api, set.resolve_connect_credentials(FeedStage::Sdk))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unexpected characters"), "{err}");
+        assert!(!err.contains("rm -rf"), "{err}");
+    }
+
+    /// The entrypoint turns `distro.auth` into per-repo dnf options for the
+    /// listed ids and for every id in the built-in repo directories, once each.
+    #[test]
+    fn the_entrypoint_applies_distro_auth_to_every_builtin_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let target = tmp.path().join("target");
+        let feeds = tmp.path().join("feeds");
+        for d in [&host, &target] {
+            fs::create_dir_all(d.join("etc/yum.repos.d")).unwrap();
+        }
+        fs::create_dir_all(&feeds).unwrap();
+        fs::write(
+            host.join("etc/yum.repos.d/avocado-sdk.repo"),
+            "[avocado-sdk]\nbaseurl=${repo_url}/$releasever/sdk/all\n",
+        )
+        .unwrap();
+        fs::write(
+            target.join("etc/yum.repos.d/avocado-sdk-t.repo"),
+            "[t-sdk]\nbaseurl=x\n\n[t-target]\nbaseurl=x\n\n[t-tune]\nbaseurl=x\n",
+        )
+        .unwrap();
+        write_distro_auth(&feeds, "t", &("key".into(), MINTED_TOKEN.into())).unwrap();
+        let script = format!(
+            "DNF_SDK_HOST=dnf; DNF_SDK_HOST_PREFIX={}; DNF_SDK_TARGET_PREFIX={}; AVOCADO_FEEDS_DIR={}\n{FEEDS_SETUP_SNIPPET}\nprintf '%s' \"$DNF_SDK_HOST\"",
+            host.display(),
+            target.display(),
+            feeds.display()
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .expect("sh available");
+        assert!(out.status.success(), "{out:?}");
+        let cmd = String::from_utf8(out.stdout).unwrap();
+        for id in ["avocado-sdk", "t-sdk", "t-target", "t-target-ext", "t-tune"] {
+            let pass = format!("--setopt={id}.password={MINTED_TOKEN}");
+            assert_eq!(cmd.matches(&pass).count(), 1, "{id}: {cmd}");
+            assert!(
+                cmd.contains(&format!("--setopt={id}.username=key")),
+                "{cmd}"
+            );
+        }
+        // No feeds dir, no options.
+        let script = format!(
+            "DNF_SDK_HOST=dnf; DNF_SDK_HOST_PREFIX={}; DNF_SDK_TARGET_PREFIX={}\n{FEEDS_SETUP_SNIPPET}\nprintf '%s' \"$DNF_SDK_HOST\"",
+            host.display(),
+            target.display()
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "dnf");
+    }
+
+    /// The CLI's own requests to the private feed (here the snapshot pointer)
+    /// carry the same minted token dnf gets, on the org path, and the pin it
+    /// records names the org.
+    #[tokio::test]
+    #[serial_test::serial(offline)]
+    async fn snapshot_lookup_authenticates_and_the_pin_records_the_org() {
+        let (api, mint_seen) = serve_counting_mint().await;
+        let (repo, repo_seen) =
+            serve_json(r#"{"id":"93","created":"2026-12-05T00:00:00Z"}"#.to_string()).await;
+        let c = org_config(&format!("  repo:\n    url: {repo}\n"));
+        let pin = with_connect(&api, crate::utils::snapshot::resolve_latest(&c, "t"))
+            .await
+            .unwrap()
+            .expect("the pointer resolves");
+        assert_eq!(pin.org.as_deref(), Some(ORG));
+        assert_eq!(pin.channel, "next");
+        assert_eq!(pin.snapshot, "93");
+        assert_eq!(pin.feed_channel(), format!("orgs/{ORG}/next"));
+        let requests = repo_seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let req = &requests[0];
+        assert!(
+            req.starts_with(&format!(
+                "GET /2026/orgs/{ORG}/next/target/t/snapshots-latest.json "
+            )),
+            "{req}"
+        );
+        use base64::Engine as _;
+        let want = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{MINTED_TOKEN}", short_sha256(b"account-token")));
+        assert!(
+            req.to_ascii_lowercase().contains(&format!(
+                "authorization: basic {}",
+                want.to_ascii_lowercase()
+            )),
+            "{req}"
+        );
+        assert_eq!(mints(&mint_seen), 1);
+
+        // The recorded pin round-trips through the lock and names the org.
+        let lock = serde_json::to_string(&pin).unwrap();
+        assert!(lock.contains(&format!("\"org\":\"{ORG}\"")), "{lock}");
+    }
+
+    /// Rebuilding from the lock is deterministic: the recorded pin yields the
+    /// org's snapshot path, and a pin from another org (or the public feed) is
+    /// not reused.
+    #[test]
+    fn a_locked_org_pin_reproduces_the_org_snapshot_path() {
+        use crate::utils::lockfile::{LockFile, RepoSnapshot};
+        use crate::utils::snapshot::{pin_status, pinned_releasever, PinStatus};
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        std::env::remove_var("AVOCADO_RELEASEVER");
+        let c = org_config("");
+        let snap = |org: Option<&str>| RepoSnapshot {
+            release: "2026".into(),
+            channel: "next".into(),
+            snapshot: "93".into(),
+            repo_url: Some(Config::PRIVATE_REPO_URL.into()),
+            created: None,
+            org: org.map(str::to_string),
+        };
+        let mut lock = LockFile::new();
+        lock.set_repo_snapshot("t", snap(Some(ORG)));
+        assert_eq!(
+            pinned_releasever(&c, &lock, "t").as_deref(),
+            Some(format!("2026/orgs/{ORG}/next/snapshots/93").as_str())
+        );
+        for other in [None, Some("other-org")] {
+            assert_eq!(
+                pin_status(
+                    Some(&snap(other)),
+                    "2026",
+                    "next",
+                    Some(ORG),
+                    Config::PRIVATE_REPO_URL
+                ),
+                PinStatus::Mismatch,
+                "{other:?}"
+            );
+        }
     }
 }

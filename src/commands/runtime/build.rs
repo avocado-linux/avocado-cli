@@ -5387,6 +5387,7 @@ runtimes:
                 snapshot: "20260531T120000Z-qemux86-64".to_string(),
                 repo_url: None,
                 created: None,
+                org: None,
             },
         );
         lock.save(temp.path()).unwrap();
@@ -5467,6 +5468,7 @@ runtimes:
                 snapshot: "20260531T120000Z-qemux86-64".to_string(),
                 repo_url: None,
                 created: None,
+                org: None,
             },
         );
         lock.save(temp.path()).unwrap();
