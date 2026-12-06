@@ -779,7 +779,10 @@ fn remove_empty_tree(p: &Path) -> Result<()> {
         if e.file_type()?.is_dir() {
             remove_empty_tree(&e.path())?;
         } else {
-            bail!("{} is left in an interrupted upper swap; not deleting it", e.path().display());
+            bail!(
+                "{} is left in an interrupted upper swap; not deleting it",
+                e.path().display()
+            );
         }
     }
     fs::remove_dir(p).with_context(|| format!("rmdir {}", p.display()))
@@ -3056,7 +3059,8 @@ mod tests {
         st.commit_view("v", "moved", serde_json::json!({})).unwrap();
         check("after the commit");
         fs::write(m.join("usr/h"), vec![b'H'; 8192]).unwrap();
-        st.commit_view("v", "with-h", serde_json::json!({})).unwrap();
+        st.commit_view("v", "with-h", serde_json::json!({}))
+            .unwrap();
         fs::rename(m.join("usr/h"), m.join("runtimes/h")).unwrap();
         st.use_layer("v", EMPTY_KEY, &[]).unwrap();
         check("after the switch");
