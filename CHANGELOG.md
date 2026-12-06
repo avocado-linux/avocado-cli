@@ -19,7 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a seed dependency is missing from the scan, and when a dependency-seeded
   extension still reports at least half of the packages its seed's database
   held before subtraction, since either means inherited packages may still be
-  counted.
+  counted. A package the extension installs itself stays listed even when its
+  dependency holds the same name: a different version, release, architecture
+  or rebuild of that package is the extension's own.
 - **Deploy and build errors no longer send you to `connect trust promote-root`.**
   A Connect-signed deploy (`avocado deploy --connect-sign`) needs a local
   `signing.key` and `connect.server_key`, not a level 2 root promotion, which
