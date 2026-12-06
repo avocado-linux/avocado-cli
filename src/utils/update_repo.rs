@@ -51,10 +51,19 @@ pub fn generate_content_only_metadata(
     runtime_uuid: &str,
     content_signer: &TufSigner,
 ) -> Result<ContentOnlyMetadata> {
-    let delegated_targets_json =
-        generate_delegated_targets_json(runtime_uuid, targets, content_signer)?;
+    generate_content_only_metadata_at(targets, runtime_uuid, content_signer, chrono::Utc::now())
+}
 
-    let targets_json = generate_unsigned_targets_json(runtime_uuid, content_signer)?;
+fn generate_content_only_metadata_at(
+    targets: &[TargetFileInfo],
+    runtime_uuid: &str,
+    content_signer: &TufSigner,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<ContentOnlyMetadata> {
+    let delegated_targets_json =
+        generate_delegated_targets_json(runtime_uuid, targets, content_signer, now)?;
+
+    let targets_json = generate_unsigned_targets_json(runtime_uuid, content_signer, now)?;
 
     Ok(ContentOnlyMetadata {
         targets_json,
@@ -77,10 +86,35 @@ pub fn generate_repo_metadata(
     signer: &TufSigner,
     content_signer: &TufSigner,
 ) -> Result<RepoMetadata> {
-    let delegated_targets_json =
-        generate_delegated_targets_json(runtime_uuid, targets, content_signer)?;
+    generate_repo_metadata_at(
+        targets,
+        runtime_uuid,
+        signer,
+        content_signer,
+        chrono::Utc::now(),
+    )
+}
 
-    let targets_json = generate_targets_json(runtime_uuid, content_signer, signer)?;
+/// Same as [`generate_repo_metadata`] with the generation time supplied.
+/// Every metadata `version` is `now.timestamp()`, so a later generation always
+/// carries a strictly greater version.
+///
+/// The clock is the build host's, read when `avocado build` signs. A device
+/// that sets `versions = "enforce"` therefore refuses an older build (a
+/// deliberate downgrade) and a build from a host whose clock is behind;
+/// installing an older build means re-signing it so it carries a newer
+/// version.
+fn generate_repo_metadata_at(
+    targets: &[TargetFileInfo],
+    runtime_uuid: &str,
+    signer: &TufSigner,
+    content_signer: &TufSigner,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<RepoMetadata> {
+    let delegated_targets_json =
+        generate_delegated_targets_json(runtime_uuid, targets, content_signer, now)?;
+
+    let targets_json = generate_targets_json(runtime_uuid, content_signer, signer, now)?;
 
     let delegation_path = format!("delegations/runtime-{runtime_uuid}.json");
     let snapshot_json = generate_snapshot_json(
@@ -88,9 +122,10 @@ pub fn generate_repo_metadata(
         &delegated_targets_json,
         &delegation_path,
         signer,
+        now,
     )?;
 
-    let timestamp_json = generate_timestamp_json(&snapshot_json, signer)?;
+    let timestamp_json = generate_timestamp_json(&snapshot_json, signer, now)?;
 
     Ok(RepoMetadata {
         targets_json,
@@ -106,9 +141,10 @@ pub fn generate_delegated_targets_json(
     runtime_uuid: &str,
     targets: &[TargetFileInfo],
     content_signer: &TufSigner,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String> {
     // 5-year TTL for delegated content
-    let expires = chrono::Utc::now() + chrono::Duration::days(365 * 5);
+    let expires = now + chrono::Duration::days(365 * 5);
     let expires_str = expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let mut targets_map = serde_json::Map::new();
@@ -132,7 +168,7 @@ pub fn generate_delegated_targets_json(
         "expires": expires_str,
         "spec_version": "1.0.0",
         "targets": targets_map,
-        "version": 1,
+        "version": now.timestamp(),
         "_delegation_name": format!("runtime-{runtime_uuid}")
     });
 
@@ -145,9 +181,10 @@ fn generate_targets_json(
     runtime_uuid: &str,
     content_signer: &TufSigner,
     signer: &TufSigner,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String> {
     // 5-year TTL for top-level targets
-    let expires = chrono::Utc::now() + chrono::Duration::days(365 * 5);
+    let expires = now + chrono::Duration::days(365 * 5);
     let expires_str = expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let signed: serde_json::Value = serde_json::json!({
@@ -173,7 +210,7 @@ fn generate_targets_json(
                 }
             ]
         },
-        "version": 1
+        "version": now.timestamp()
     });
 
     sign_metadata(&signed, signer)
@@ -185,8 +222,9 @@ fn generate_targets_json(
 fn generate_unsigned_targets_json(
     runtime_uuid: &str,
     content_signer: &TufSigner,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String> {
-    let expires = chrono::Utc::now() + chrono::Duration::days(365 * 5);
+    let expires = now + chrono::Duration::days(365 * 5);
     let expires_str = expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let signed: serde_json::Value = serde_json::json!({
@@ -212,7 +250,7 @@ fn generate_unsigned_targets_json(
                 }
             ]
         },
-        "version": 1
+        "version": now.timestamp()
     });
 
     // Wrap in TUF envelope format (unsigned — signatures array is empty)
@@ -230,9 +268,10 @@ fn generate_snapshot_json(
     delegated_targets_json: &str,
     delegation_path: &str,
     signer: &TufSigner,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<String> {
     // 90-day TTL for snapshot
-    let expires = chrono::Utc::now() + chrono::Duration::days(90);
+    let expires = now + chrono::Duration::days(90);
     let expires_str = expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let targets_hash = sha256_hex(targets_json.as_bytes());
@@ -248,24 +287,28 @@ fn generate_snapshot_json(
             "targets.json": {
                 "hashes": { "sha256": targets_hash },
                 "length": targets_len,
-                "version": 1
+                "version": now.timestamp()
             },
             delegation_path: {
                 "hashes": { "sha256": delegation_hash },
                 "length": delegation_len,
-                "version": 1
+                "version": now.timestamp()
             }
         },
         "spec_version": "1.0.0",
-        "version": 1
+        "version": now.timestamp()
     });
 
     sign_metadata(&signed, signer)
 }
 
 /// Generate `timestamp.json` covering `snapshot.json`. 7-day TTL.
-fn generate_timestamp_json(snapshot_json: &str, signer: &TufSigner) -> Result<String> {
-    let expires = chrono::Utc::now() + chrono::Duration::days(7);
+fn generate_timestamp_json(
+    snapshot_json: &str,
+    signer: &TufSigner,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<String> {
+    let expires = now + chrono::Duration::days(7);
     let expires_str = expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let snapshot_hash = sha256_hex(snapshot_json.as_bytes());
@@ -278,11 +321,11 @@ fn generate_timestamp_json(snapshot_json: &str, signer: &TufSigner) -> Result<St
             "snapshot.json": {
                 "hashes": { "sha256": snapshot_hash },
                 "length": snapshot_len,
-                "version": 1
+                "version": now.timestamp()
             }
         },
         "spec_version": "1.0.0",
-        "version": 1
+        "version": now.timestamp()
     });
 
     sign_metadata(&signed, signer)
@@ -486,6 +529,241 @@ mod tests {
 
     const TEST_UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
 
+    fn gen_time(secs: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    fn sample_targets() -> Vec<TargetFileInfo> {
+        vec![TargetFileInfo {
+            name: "manifest.json".to_string(),
+            sha256: "ab".repeat(32),
+            size: 10,
+        }]
+    }
+
+    fn versions_at(secs: i64) -> [i64; 4] {
+        let signer = test_signer();
+        let repo = generate_repo_metadata_at(
+            &sample_targets(),
+            TEST_UUID,
+            &signer,
+            &signer,
+            gen_time(secs),
+        )
+        .unwrap();
+        let v = |s: &str| {
+            serde_json::from_str::<serde_json::Value>(s).unwrap()["signed"]["version"]
+                .as_i64()
+                .unwrap()
+        };
+        [
+            v(&repo.timestamp_json),
+            v(&repo.snapshot_json),
+            v(&repo.targets_json),
+            v(&repo.delegated_targets_json),
+        ]
+    }
+
+    #[test]
+    fn metadata_version_increases_with_generation_time() {
+        let first = versions_at(1_800_000_000);
+        let second = versions_at(1_800_000_001);
+        for (a, b) in first.iter().zip(second.iter()) {
+            assert_eq!(*a, 1_800_000_000);
+            assert_eq!(*b, 1_800_000_001);
+        }
+    }
+
+    #[test]
+    fn metadata_version_snapshot_and_timestamp_entries_match_files() {
+        let signer = test_signer();
+        let repo = generate_repo_metadata_at(
+            &sample_targets(),
+            TEST_UUID,
+            &signer,
+            &signer,
+            gen_time(1_800_000_000),
+        )
+        .unwrap();
+        let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        let targets = parse(&repo.targets_json);
+        let delegated = parse(&repo.delegated_targets_json);
+        let snapshot = parse(&repo.snapshot_json);
+        let timestamp = parse(&repo.timestamp_json);
+        let meta = &snapshot["signed"]["meta"];
+        assert_eq!(
+            meta["targets.json"]["version"],
+            targets["signed"]["version"]
+        );
+        assert_eq!(
+            meta[format!("delegations/runtime-{TEST_UUID}.json")]["version"],
+            delegated["signed"]["version"]
+        );
+        assert_eq!(
+            timestamp["signed"]["meta"]["snapshot.json"]["version"],
+            snapshot["signed"]["version"]
+        );
+    }
+
+    #[test]
+    fn metadata_version_content_only_uses_generation_time() {
+        let signer = test_signer();
+        let out = generate_content_only_metadata_at(
+            &sample_targets(),
+            TEST_UUID,
+            &signer,
+            gen_time(1_800_000_007),
+        )
+        .unwrap();
+        let delegated: serde_json::Value =
+            serde_json::from_str(&out.delegated_targets_json).unwrap();
+        let targets: serde_json::Value = serde_json::from_str(&out.targets_json).unwrap();
+        assert_eq!(delegated["signed"]["version"], 1_800_000_007);
+        assert_eq!(targets["signed"]["version"], 1_800_000_007);
+    }
+
+    /// Runtime id inside the fixture manifest. Must equal the id avocadoctl's
+    /// `TestRepo` serves so the interop test and the harness agree.
+    const FIXTURE_RUNTIME_ID: &str = "2f0f6a1e-6e2a-4c0e-9b86-1d8a3c5e7a10";
+
+    /// 2026-11-30T12:00:00Z
+    const FIXTURE_TIME: i64 = 1_796_040_000;
+
+    /// `generate_root_json` stamps `now + 365d` as the expiry, so its bytes
+    /// change on every run. Pin the expiry to the fixed generation time and
+    /// re-sign, so the fixture is reproducible.
+    fn fixed_root_json(signer: &crate::utils::update_signing::TufSigner, now: i64) -> String {
+        let root = crate::utils::update_signing::generate_root_json(signer).unwrap();
+        let mut root: serde_json::Value = serde_json::from_str(&root).unwrap();
+        let expires = gen_time(now) + chrono::Duration::days(365);
+        root["signed"]["expires"] = expires
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            .into();
+        let canonical = serde_jcs::to_string(&root["signed"]).unwrap();
+        let sig = (signer.sign_fn)(canonical.as_bytes()).unwrap();
+        root["signatures"][0]["sig"] = hex_encode(&sig).into();
+        serde_json::to_string_pretty(&root).unwrap()
+    }
+
+    /// Every file of the fixture repository, keyed by its path under the
+    /// repository directory.
+    fn fixture_files() -> Vec<(String, Vec<u8>)> {
+        // `test_signer()` draws a random seed; the fixture needs fixed keys.
+        let fixed = |byte: u8| {
+            let kp = KeyPair::from_seed(Seed::from([byte; 32]));
+            tuf_signer_from_parts(kp.sk, kp.pk)
+        };
+        let signer = fixed(7);
+        let content_signer = fixed(99);
+
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "manifest_version": 2,
+            "id": FIXTURE_RUNTIME_ID,
+            "built_at": "2026-01-01T00:00:00Z",
+            "runtime": { "name": "harness", "version": "1.0.0" },
+            "extensions": []
+        }))
+        .unwrap();
+        let targets = vec![TargetFileInfo {
+            name: "manifest.json".to_string(),
+            sha256: sha256_hex(&manifest),
+            size: manifest.len() as u64,
+        }];
+        let repo = generate_repo_metadata_at(
+            &targets,
+            TEST_UUID,
+            &signer,
+            &content_signer,
+            gen_time(FIXTURE_TIME),
+        )
+        .unwrap();
+
+        vec![
+            (
+                "root.json".to_string(),
+                fixed_root_json(&signer, FIXTURE_TIME).into_bytes(),
+            ),
+            (
+                "metadata/timestamp.json".to_string(),
+                repo.timestamp_json.into_bytes(),
+            ),
+            (
+                "metadata/snapshot.json".to_string(),
+                repo.snapshot_json.into_bytes(),
+            ),
+            (
+                "metadata/targets.json".to_string(),
+                repo.targets_json.into_bytes(),
+            ),
+            (
+                format!("metadata/delegations/runtime-{TEST_UUID}.json"),
+                repo.delegated_targets_json.into_bytes(),
+            ),
+            ("targets/manifest.json".to_string(), manifest),
+            (
+                "clock.txt".to_string(),
+                format!("{}\n", FIXTURE_TIME + 86_400).into_bytes(),
+            ),
+        ]
+    }
+
+    /// Writes the repository avocadoctl's interop test reads. The directory
+    /// is `$AVOCADO_WRITE_UPDATE_FIXTURE` when set, a temporary one otherwise;
+    /// the files are read back from disk and checked against each other.
+    #[test]
+    fn interop_fixture_generates_a_linked_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = match std::env::var_os("AVOCADO_WRITE_UPDATE_FIXTURE") {
+            Some(d) => std::path::PathBuf::from(d),
+            None => tmp.path().to_path_buf(),
+        };
+        for (path, bytes) in fixture_files() {
+            let full = dir.join(&path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, bytes).unwrap();
+        }
+
+        let read = |p: &str| std::fs::read(dir.join(p)).unwrap();
+        let json = |p: &str| serde_json::from_slice::<serde_json::Value>(&read(p)).unwrap();
+        let delegation_file = format!("metadata/delegations/runtime-{TEST_UUID}.json");
+        let delegation_key = format!("delegations/runtime-{TEST_UUID}.json");
+
+        let timestamp = json("metadata/timestamp.json");
+        let snapshot = json("metadata/snapshot.json");
+        let snap_entry = &timestamp["signed"]["meta"]["snapshot.json"];
+        let snapshot_bytes = read("metadata/snapshot.json");
+        assert_eq!(snap_entry["hashes"]["sha256"], sha256_hex(&snapshot_bytes));
+        assert_eq!(snap_entry["length"], snapshot_bytes.len());
+        assert_eq!(snap_entry["version"], snapshot["signed"]["version"]);
+
+        for (meta_key, file) in [
+            ("targets.json", "metadata/targets.json"),
+            (delegation_key.as_str(), delegation_file.as_str()),
+        ] {
+            let bytes = read(file);
+            let entry = &snapshot["signed"]["meta"][meta_key];
+            assert_eq!(entry["hashes"]["sha256"], sha256_hex(&bytes), "{file}");
+            assert_eq!(entry["length"], bytes.len(), "{file}");
+            assert_eq!(entry["version"], json(file)["signed"]["version"], "{file}");
+        }
+
+        let manifest = read("targets/manifest.json");
+        let entry = &json(&delegation_file)["signed"]["targets"]["manifest.json"];
+        assert_eq!(entry["hashes"]["sha256"], sha256_hex(&manifest));
+        assert_eq!(entry["length"], manifest.len());
+
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(manifest["manifest_version"], 2);
+        assert_eq!(manifest["extensions"], serde_json::json!([]));
+        assert!(manifest.get("os_bundle").is_none());
+
+        let clock = String::from_utf8(read("clock.txt")).unwrap();
+        assert_eq!(clock.trim().parse::<i64>().unwrap(), FIXTURE_TIME + 86_400);
+
+        // Same bytes on a second generation: the fixture is reproducible.
+        assert_eq!(fixture_files(), fixture_files());
+    }
+
     #[test]
     fn test_generate_repo_metadata_valid_json() {
         let signer = test_signer();
@@ -514,7 +792,7 @@ mod tests {
 
         // targets.json must have empty inline targets
         assert_eq!(targets_parsed["signed"]["_type"], "targets");
-        assert_eq!(targets_parsed["signed"]["version"], 1);
+        assert!(targets_parsed["signed"]["version"].as_i64().unwrap() >= 1);
         let inline_targets = targets_parsed["signed"]["targets"].as_object().unwrap();
         assert!(
             inline_targets.is_empty(),
@@ -570,7 +848,9 @@ mod tests {
             },
         ];
 
-        let json = generate_delegated_targets_json(TEST_UUID, &targets, &signer).unwrap();
+        let json =
+            generate_delegated_targets_json(TEST_UUID, &targets, &signer, chrono::Utc::now())
+                .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
 
         assert_eq!(parsed["signed"]["_type"], "targets");

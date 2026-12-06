@@ -378,7 +378,8 @@ pub struct CreateClaimTokenParams {
     pub cohort_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_uses: Option<i64>,
-    /// Set to a far-future date for no expiration, or omit for default (24h).
+    /// Set to a far-future date for no expiration. When omitted, Connect sets
+    /// the expiry to 1 year after creation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1075,7 +1076,7 @@ impl ConnectClient {
     ) -> Result<Vec<ReclaimRequest>> {
         let mut url = format!("{}/api/orgs/{}/reclaim-requests", self.api_url, org);
 
-        // Manual query-string construction — safe here because both filter
+        // Manual query-string construction is safe here because both filter
         // values are validated at the clap layer before reaching this method:
         //   * `status` is a `ReclaimStatusFilter::as_str()` mapping (always a
         //     known short lowercase ASCII identifier).
@@ -1588,7 +1589,7 @@ impl ConnectClient {
 
     /// Sign TUF deploy metadata via the Connect platform.
     ///
-    /// `runtime_uuid` is required — the server uses it to name the per-runtime
+    /// `runtime_uuid` is required: the server uses it to name the per-runtime
     /// delegation role (`runtime-<uuid>`) so the returned `delegated_targets_json`
     /// matches the path this CLI writes it to locally
     /// (`delegations/runtime-<uuid>.json`), which is where the device's TUF
@@ -2159,7 +2160,7 @@ fn format_reclaim_error(http_status: reqwest::StatusCode, body: &str) -> String 
             "--device-id must be a valid UUID".to_string()
         }
         (401, _) => "not authenticated (run 'avocado connect auth login')".to_string(),
-        (403, _) => "not authorized for this organization (your CLI token is scoped to a different org — check 'avocado connect auth status' or run 'avocado connect auth login' for the right org)".to_string(),
+        (403, _) => "not authorized for this organization (your CLI token is scoped to a different org; check 'avocado connect auth status' or run 'avocado connect auth login' for the right org)".to_string(),
         (404, _) => "reclaim request not found".to_string(),
         _ => format!("HTTP {http_status}: {body}"),
     }

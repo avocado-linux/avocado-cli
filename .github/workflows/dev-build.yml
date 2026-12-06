@@ -1,0 +1,106 @@
+name: Dev Build
+
+# Unreleased binaries for trying a change before it is released. These are
+# workflow artifacts, never GitHub Releases, so the updater, the install scripts
+# and the Homebrew tap cannot see them.
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      all_targets:
+        description: Also build macOS x86_64 and Windows
+        type: boolean
+        default: false
+
+concurrency:
+  group: dev-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: Select targets
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.select.outputs.include }}
+    steps:
+      - id: select
+        env:
+          ALL_TARGETS: ${{ inputs.all_targets }}
+        run: |
+          base='{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","suffix":""},{"os":"ubuntu-22.04","target":"x86_64-unknown-linux-musl","suffix":""},{"os":"ubuntu-22.04","target":"aarch64-unknown-linux-musl","suffix":""},{"os":"macos-15","target":"aarch64-apple-darwin","suffix":""}'
+          extra='{"os":"macos-latest","target":"x86_64-apple-darwin","suffix":""},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","suffix":".exe"}'
+          if [ "$ALL_TARGETS" = "true" ]; then
+            echo "include=[$base,$extra]" >> "$GITHUB_OUTPUT"
+          else
+            echo "include=[$base]" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    needs: [matrix]
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.include) }}
+
+    steps:
+      - name: Install build pre-reqs (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        run: |
+          choco install nasm cmake -y
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install cmake (macOS)
+        if: ${{ runner.os == 'macOS' }}
+        run: brew install cmake
+
+      - name: Install cmake (Linux)
+        if: ${{ runner.os == 'Linux' }}
+        run: sudo apt-get update && sudo apt-get install -y cmake
+
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          target: ${{ matrix.target }}
+
+      - uses: taiki-e/install-action@v2
+        if: ${{ contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
+        with:
+          tool: cross
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo build release
+        if: ${{ !contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: cross build release
+        if: ${{ contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
+        run: cross build --release --target ${{ matrix.target }}
+
+      # The tarball keeps the executable bit, which a bare artifact upload drops.
+      # macOS builds are not signed or notarized: the signing secrets belong to
+      # the release workflow only.
+      - name: Package
+        shell: bash
+        run: |
+          mv ./target/${{ matrix.target }}/release/avocado${{ matrix.suffix }} ./avocado${{ matrix.suffix }}
+          tar -czf avocado-cli-dev_${{ matrix.target }}.tar.gz ./avocado${{ matrix.suffix }}
+          echo "commit ${{ github.sha }}" > avocado-cli-dev_${{ matrix.target }}.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avocado-cli-dev-${{ matrix.target }}
+          path: |
+            avocado-cli-dev_${{ matrix.target }}.tar.gz
+            avocado-cli-dev_${{ matrix.target }}.txt
+          retention-days: 30
+          if-no-files-found: error

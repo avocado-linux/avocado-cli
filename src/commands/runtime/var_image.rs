@@ -495,6 +495,7 @@ STONE_INPUT_DIR="$AVOCADO_PREFIX/runtimes/$RUNTIME_NAME"
 STONE_BUILD_DIR="$AVOCADO_PREFIX/output/runtimes/$RUNTIME_NAME/stone"
 # Clean previous stone build artifacts to prevent stale image reuse
 rm -rf "$STONE_BUILD_DIR"
+export STONE_BUILD_DIR
 STONE_AOS_OUTPUT="$AVOCADO_PREFIX/output/runtimes/$RUNTIME_NAME/os-bundle.aos"
 export STONE_AOS_OUTPUT
 
@@ -673,6 +674,17 @@ if os_build_id:
     os_bundle["os_build_id"] = os_build_id
 if initramfs_build_id:
     os_bundle["initramfs_build_id"] = initramfs_build_id
+# stone archives bundle.json unchanged as the first entry, so the digest of the
+# file is the digest of the entry a streaming update authenticates against.
+bundle_json_path = os.path.join(os.environ.get("STONE_BUILD_DIR", ""), "bundle.json")
+if os.path.isfile(bundle_json_path):
+    bj_h = hashlib.sha256()
+    with open(bundle_json_path, "rb") as f:
+        for chunk in iter(lambda: f.read(HASH_CHUNK), b""):
+            bj_h.update(chunk)
+    os_bundle["bundle_json_sha256"] = bj_h.hexdigest()
+else:
+    print("WARNING: no bundle.json found at " + bundle_json_path + "; streaming updates of the runtime will be refused.")
 manifest["os_bundle"] = os_bundle
 with open(manifest_path, "w") as f:
     json.dump(manifest, f, indent=2)
@@ -1774,5 +1786,87 @@ extensions:
         assert!(ok, "{stderr}");
         assert_eq!(image_len, 4, "the real var image step did not run");
         assert_eq!(scratch_left, 0, "scratch directory left behind");
+    }
+
+    /// Runs the `os_bundle` manifest-patch heredoc of the OTA tail against a
+    /// scratch tree; returns the patched manifest and the heredoc's stdout.
+    /// `bundle_json`: contents for `$STONE_BUILD_DIR/bundle.json`, if any;
+    /// `aos`: whether the `.aos` output exists.
+    #[cfg(unix)]
+    fn run_manifest_patch(bundle_json: Option<&[u8]>, aos: bool) -> (serde_json::Value, String) {
+        let script = ota_half(BASE);
+        let marker = script.find("os_bundle = dict(").expect("patch present");
+        let start_tag = "python3 << 'PYEOF'\n";
+        let start = script[..marker].rfind(start_tag).expect("heredoc start") + start_tag.len();
+        let end = start + script[start..].find("\nPYEOF").expect("heredoc end");
+        let py = &script[start..end];
+
+        let dir = TempDir::new().unwrap();
+        let build_dir = dir.path().join("stone");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        if let Some(b) = bundle_json {
+            std::fs::write(build_dir.join("bundle.json"), b).unwrap();
+        }
+        let aos_path = dir.path().join("os-bundle.aos");
+        if aos {
+            std::fs::write(&aos_path, "bundle bytes").unwrap();
+        }
+        let images = dir.path().join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        let manifest = dir.path().join("manifest.json");
+        std::fs::write(&manifest, r#"{"extensions": []}"#).unwrap();
+
+        let out = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(py)
+            .env("STONE_AOS_OUTPUT", &aos_path)
+            .env("STONE_BUILD_DIR", &build_dir)
+            .env("AVOCADO_NS_UUID", "6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+            .env("AVOCADO_IMAGES_DIR", &images)
+            .env("AVOCADO_MANIFEST_PATH", &manifest)
+            .output()
+            .expect("python3 runs");
+        assert!(
+            out.status.success(),
+            "heredoc failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let patched = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        (patched, String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_json_sha256_manifest_patch() {
+        use sha2::{Digest, Sha256};
+        let bytes = br#"{"verify": {"expected": "abc"}}"#;
+        let (m, _) = run_manifest_patch(Some(bytes), true);
+        assert_eq!(
+            m["os_bundle"]["bundle_json_sha256"],
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_json_sha256_omitted_with_warning_when_bundle_json_is_missing() {
+        let (m, stdout) = run_manifest_patch(None, true);
+        assert!(m["os_bundle"].get("image_id").is_some());
+        assert!(m["os_bundle"].get("bundle_json_sha256").is_none());
+        assert!(
+            stdout.contains("streaming updates of the runtime will be refused"),
+            "stdout: {stdout}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_json_sha256_absent_without_an_os_bundle() {
+        let (m, _) = run_manifest_patch(Some(b"{}"), false);
+        assert!(m.get("os_bundle").is_none());
+        assert!(!m.to_string().contains("bundle_json_sha256"));
     }
 }

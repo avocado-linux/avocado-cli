@@ -64,6 +64,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   install commit nothing shared. See docs/layer-sharing.md.
 
 ### Changed
+- **An extension's SBOM excludes packages inherited from its seed dependency.**
+  When an extension's package database was seeded from the extension it
+  `depends_on`, the SBOM now lists only the packages the extension itself adds,
+  not the ones it inherited. This applies to both scope forms the scan emits:
+  `ext:<runtime>/<name>` for each runtime's extension and the runtime-less
+  `ext:<name>` for the install tree. SBOM contents change for every project
+  whose extensions use `depends_on`: an extension that depends on another
+  extension lists far fewer packages than before. The SBOM step also warns when
+  a seed dependency is missing from the scan, and when a dependency-seeded
+  extension still reports at least half of the packages its seed's database
+  held before subtraction, since either means inherited packages may still be
+  counted.
+- **Deploy and build errors no longer send you to `connect trust promote-root`.**
+  A Connect-signed deploy (`avocado deploy --connect-sign`) needs a local
+  `signing.key` and `connect.server_key`, not a level 2 root promotion, which
+  hands the organization's root role to a key you hold. The "No root.json found"
+  error and the `--connect-sign` help now name `signing.key`,
+  `connect.server_key` and `--connect-sign`. The build error for a missing
+  `connect.server_key` now points at `avocado connect server-key`, which prints
+  the value to copy, since `promote-root` does not write that setting.
 - **`provision --bundle` stubs a missing `path:` feed.** A replay on a machine
   that lacks a `path:` feed directory writes an empty, valid repo there and
   prints a warning, instead of failing on the missing `repodata/repomd.xml`.
@@ -73,6 +93,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   helps only when the SDK needs nothing from that feed: a lock that pins
   locally built SDK packages from the `path:` feed still fails, now with an
   error naming the stubbed feeds.
+- **Update metadata versions follow the build host's generation time.** Every
+  TUF metadata `version` is the time `avocado build` signs, so a later build
+  always carries a greater version. A device that sets `versions = "enforce"`
+  refuses an older build (a deliberate downgrade) and a build from a host whose
+  clock is behind; installing an older build means re-signing it.
+- **The runtime manifest records the OS bundle digest.** It gains
+  `os_bundle.bundle_json_sha256`, and the build warns when `bundle.json` is
+  missing so the field cannot be written. avocadoctl refuses to stream a
+  runtime without that field, so until a release carries this change, a runtime
+  built by an earlier CLI cannot stream to a device running that avocadoctl.
 
 ### Fixed
 - **`--offline` reaches the replay's `sdk install`.** `provision --bundle`
@@ -95,6 +125,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   you pass wins; it was always `1`. `AVOCADO_AGENT_SOCK` is also set when the
   run is routed through the avocado-vm, not only when the socket exists on
   the host.
+- **A file removed from `var_files` leaves var staging.** Var staging persists
+  between builds and the var image is made from it, so a file dropped from an
+  extension's or a runtime's `var_files` stayed and reached the device on the
+  next provision. `runtime build` now records what the `var_files` copies
+  place, in `.stamps/runtime/<runtime>/var-staging.files`, and on the next
+  build removes what the current `var_files` no longer provide. A directory
+  goes only when it is empty, and files that `var_files` did not place stay.
+  The first build with this version has no record, so it removes nothing:
+  files that an earlier version left stay. To remove them once, run
+  `avocado runtime clean <runtime>`, then `avocado install` and
+  `avocado build`.
 
 ### Added
 - **`live_devices` in a provision profile's `container` block.** Set to

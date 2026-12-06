@@ -115,6 +115,31 @@ Every [GitHub Release](https://github.com/avocado-linux/avocado-cli/releases) at
 
 For other install options, see the [installation guide](https://docs.peridio.com/developer-reference/avocado-cli/installation).
 
+### Development builds
+
+Every push to `main` builds unreleased binaries you can use to try a change before it is released. They are workflow artifacts, not releases, so `avocado upgrade` and Homebrew never offer them and an installed release is not touched. Downloading needs the [GitHub CLI](https://cli.github.com/) signed in to GitHub, and artifacts expire after 30 days.
+
+```bash
+# Download the newest successful build for your platform (here: Linux x86_64)
+run=$(gh run list --repo avocado-linux/avocado-cli --workflow "Dev Build" \
+  --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+gh run download "$run" --repo avocado-linux/avocado-cli \
+  --name avocado-cli-dev-x86_64-unknown-linux-gnu
+
+# Install it next to your release under its own name
+tar -xzf avocado-cli-dev_x86_64-unknown-linux-gnu.tar.gz
+install -m 0755 avocado ~/.local/bin/avocado-cli-dev
+avocado-cli-dev --version
+```
+
+Use the artifact name that matches your platform from the table above, such as `avocado-cli-dev-aarch64-apple-darwin`. The build carries the version in `Cargo.toml`, so the `.txt` file in the download names the commit it was built from. The macOS builds are not signed or notarized, so macOS may block the first run. To try a branch other than `main`, or to also build macOS Intel and Windows, run the workflow by hand:
+
+```bash
+gh workflow run "Dev Build" --repo avocado-linux/avocado-cli --ref <branch> -f all_targets=true
+```
+
+Don't run `avocado-cli-dev upgrade`: it replaces the binary with the latest release.
+
 ### Stay current
 
 ```bash
