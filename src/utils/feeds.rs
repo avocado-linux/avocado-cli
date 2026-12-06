@@ -1005,6 +1005,26 @@ impl ResolvedFeedSet {
                 bail!("repos.{name}: `password` requires `username`");
             }
         }
+        // Under `distro.org` the built-in repos carry the org's token. A named
+        // feed is written as a repo of the same id, so one that shares a
+        // built-in id would shadow or be shadowed by it: refuse the ids the
+        // SDK image and the SDK metadata RPM use.
+        if distro_org.is_some() {
+            let target_prefix = format!("{target}-");
+            let mut names: Vec<&String> = repos.keys().collect();
+            names.sort();
+            if let Some(name) = names
+                .into_iter()
+                .filter(|n| n.as_str() != BUILTIN_EXT_FEED)
+                .find(|n| n.as_str() == "avocado-sdk" || n.starts_with(&target_prefix))
+            {
+                bail!(
+                    "repos.{name}: with `distro.org` set, the names `avocado-sdk` and \
+                     `{target_prefix}*` belong to the distro's own repositories, which \
+                     carry the org's feed token; rename this feed"
+                );
+            }
+        }
         if distro_name != DEFAULT_DISTRO_FEED_NAME && !repos.contains_key(distro_name) {
             bail!("distro.repo names '{distro_name}' but repos: does not define it");
         }
@@ -1728,7 +1748,7 @@ impl ResolvedFeedSet {
                                  (internal error: resolve_connect_credentials did not run)"
                             );
                         };
-                        write_distro_auth(&stage_dir, &self.target, cred)?;
+                        write_distro_auth(&stage_dir, cred)?;
                     }
                     continue;
                 }
@@ -1854,40 +1874,25 @@ impl ResolvedFeedSet {
 /// feed's credential to the entrypoint (see [`FEEDS_SETUP_SNIPPET`]).
 pub const DISTRO_AUTH_FILE: &str = "distro.auth";
 
-/// Repo ids of the distro's repos as the SDK image and the SDK metadata RPM
-/// write them. Listed rather than discovered because `sdk install` creates the
-/// target ones mid-run, after the entrypoint has looked. The entrypoint adds
-/// whatever else it finds in the built-in repo directories; dnf ignores a
-/// `--setopt` for a repo id it does not have.
-fn distro_repo_ids(target: &str) -> Vec<String> {
-    let mut ids = vec!["avocado-sdk".to_string()];
-    for suffix in ["sdk", "target", "target-ext"] {
-        ids.push(format!("{target}-{suffix}"));
-    }
-    ids
-}
-
-/// Write the distro feed's credential for the entrypoint, which hands it to dnf
-/// as per-repo `username`/`password` options on the built-in repos.
+/// Write the distro feed's credential for the entrypoint, which adds it to
+/// private copies of the built-in repo files (never to dnf's argv, which dnf
+/// logs).
 ///
 /// A file, not an environment variable: a container's environment is recorded
 /// in its configuration (`docker inspect`) and outlives the run when the
 /// container is reused, while this file lives in the per-run tempdir with the
 /// generated `.repo` files and goes when the invocation ends.
 ///
-/// Line 1 is the username, line 2 the password, line 3 the repo ids.
-fn write_distro_auth(stage_dir: &Path, target: &str, cred: &(String, String)) -> Result<()> {
+/// Line 1 is the username, line 2 the password.
+fn write_distro_auth(stage_dir: &Path, cred: &(String, String)) -> Result<()> {
     let (user, pass) = cred;
     // Both values are read back by the shell and spliced into dnf options.
     if !token_is_safe(user) || !token_is_safe(pass) {
         bail!("distro.org: the feed credential has unexpected characters");
     }
     let path = stage_dir.join(DISTRO_AUTH_FILE);
-    fs::write(
-        &path,
-        format!("{user}\n{pass}\n{}\n", distro_repo_ids(target).join(" ")),
-    )
-    .with_context(|| format!("writing {}", path.display()))?;
+    fs::write(&path, format!("{user}\n{pass}\n"))
+        .with_context(|| format!("writing {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2340,19 +2345,63 @@ rm -f "${DNF_SDK_HOST_PREFIX}"/etc/yum.repos.d/avocado-feed-*.repo \
       "${DNF_SDK_TARGET_PREFIX}"/etc/yum.repos.d/avocado-feed-*.ca.pem 2>/dev/null
 # --- distro.org: the private distro feed's token on every built-in repo ---
 # The SDK image and the SDK metadata RPM write the distro's repos without
-# credentials. The CLI drops the token in the per-run feeds mount; hand it to
-# dnf as per-repo options for the listed ids and every id found in the
-# built-in repo directories (never the generated feeds, which carry their own).
+# credentials, and the token must never reach dnf's argv: dnf logs its command
+# line to dnf.log and history.sqlite in the SDK volume, and argv is visible in
+# ps. So DNF_SDK_HOST runs a wrapper from a container-private directory. On
+# every call it copies each built-in repo directory named in reposdir, adds
+# username/password to the sections whose baseurl hangs off $repo_url (the
+# distro's own repos, never a repo some package dropped in, never a generated
+# feed), and runs dnf on the copies. Copying per call picks up repo files a
+# run creates mid-way, like the target repos `sdk install` writes.
 if [ -n "${AVOCADO_FEEDS_DIR:-}" ] && [ -r "${AVOCADO_FEEDS_DIR}/distro.auth" ]; then
-    { read -r _au; read -r _ap; read -r _aids; } < "${AVOCADO_FEEDS_DIR}/distro.auth"
-    for _f in "${DNF_SDK_HOST_PREFIX}"/etc/yum.repos.d/*.repo "${DNF_SDK_TARGET_PREFIX}"/etc/yum.repos.d/*.repo; do
-        [ -e "$_f" ] || continue
-        _aids="${_aids} $(grep -o '^\[[^]]*\]' "$_f" | tr -d '[]' | tr '\n' ' ')"
+    _shm=/dev/shm; [ -d "$_shm" ] && [ -w "$_shm" ] || _shm=/tmp
+    _auth_dir=$(umask 077; mktemp -d "$_shm/avocado-distro-auth.XXXXXX")
+    (umask 077; cp "${AVOCADO_FEEDS_DIR}/distro.auth" "$_auth_dir/auth")
+    cat > "$_auth_dir/dnf" <<'AVOCADO_DNF_WRAPPER'
+#!/bin/sh
+# dnf with the private distro feed's credential on the distro's own repos.
+umask 077
+d=$(dirname "$0")
+{ read -r u; read -r p; } < "$d/auth"
+mirror() {
+    rm -rf "$2"; mkdir -p "$2"
+    for f in "$1"/*.repo; do
+        [ -e "$f" ] || continue
+        awk -v u="$u" -v p="$p" '
+            function flush() { if (sec && auth) { print "username=" u; print "password=" p } }
+            /^[ \t]*\[/ { flush(); sec = 1; auth = 0; print; next }
+            /^[ \t]*baseurl[ \t]*=/ && (index($0, "$repo_url") || index($0, "${repo_url}")) { auth = 1 }
+            { print }
+            END { flush() }' "$f" > "$2/${f##*/}"
     done
-    for _id in $(printf '%s\n' $_aids | sort -u); do
-        export DNF_SDK_HOST="${DNF_SDK_HOST} --setopt=${_id}.username=${_au} --setopt=${_id}.password=${_ap}"
-    done
-    unset _au _ap _aids _id _f
+}
+n=0
+first=1
+for a do
+    if [ "$first" = 1 ]; then set --; first=0; fi
+    case "$a" in
+        --setopt=reposdir=*)
+            out=""
+            rest="${a#--setopt=reposdir=},"
+            while [ -n "$rest" ]; do
+                dir="${rest%%,*}"; rest="${rest#*,}"
+                case "$dir" in
+                    */etc/yum.repos.d)
+                        n=$((n + 1)); mirror "$dir" "$d/r$n"; dir="$d/r$n" ;;
+                esac
+                out="${out:+$out,}$dir"
+            done
+            a="--setopt=reposdir=$out" ;;
+    esac
+    set -- "$@" "$a"
+done
+exec dnf "$@"
+AVOCADO_DNF_WRAPPER
+    # Run through sh: docker mounts /dev/shm noexec.
+    case "$DNF_SDK_HOST" in
+        dnf\ *) export DNF_SDK_HOST="sh $_auth_dir/dnf ${DNF_SDK_HOST#dnf }" ;;
+    esac
+    unset _shm _auth_dir
 fi
 if [ -n "${AVOCADO_DISTRO_PRIORITY_BASE:-}" ]; then
     # Something precedes the distro feed: lift every built-in repo above it,
@@ -4545,9 +4594,8 @@ distro:
             let auth = fs::read_to_string(dir.join(DISTRO_AUTH_FILE))
                 .unwrap_or_else(|e| panic!("{stage:?}: no {DISTRO_AUTH_FILE}: {e}"));
             let lines: Vec<&str> = auth.lines().collect();
-            assert_eq!(lines.len(), 3, "{auth}");
+            assert_eq!(lines.len(), 2, "{auth}");
             assert_eq!(lines[1], MINTED_TOKEN, "{stage:?}");
-            assert_eq!(lines[2], "avocado-sdk t-sdk t-target t-target-ext");
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -4632,34 +4680,45 @@ distro:
         assert!(!err.contains("rm -rf"), "{err}");
     }
 
-    /// The entrypoint turns `distro.auth` into per-repo dnf options for the
-    /// listed ids and for every id in the built-in repo directories, once each.
-    #[test]
-    fn the_entrypoint_applies_distro_auth_to_every_builtin_repo() {
-        let tmp = tempfile::tempdir().unwrap();
-        let host = tmp.path().join("host");
-        let target = tmp.path().join("target");
-        let feeds = tmp.path().join("feeds");
-        for d in [&host, &target] {
-            fs::create_dir_all(d.join("etc/yum.repos.d")).unwrap();
-        }
+    /// Run the entrypoint snippet with `distro.auth` in place and a stand-in
+    /// `dnf` first on PATH, then call `$DNF_SDK_HOST` with `args`. The stand-in
+    /// records its argv and the repo files it was pointed at.
+    fn run_dnf_through_snippet(tmp: &Path, with_auth: bool, args: &str) -> (String, String) {
+        let bin = tmp.join("bin");
+        let feeds = tmp.join("feeds");
+        fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&feeds).unwrap();
+        let fake = bin.join("dnf");
         fs::write(
-            host.join("etc/yum.repos.d/avocado-sdk.repo"),
-            "[avocado-sdk]\nbaseurl=${repo_url}/$releasever/sdk/all\n",
+            &fake,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$OUT/argv\"\n\
+             for a do case \"$a\" in --setopt=reposdir=*)\n\
+               rest=\"${a#--setopt=reposdir=},\"\n\
+               while [ -n \"$rest\" ]; do d=\"${rest%%,*}\"; rest=\"${rest#*,}\"\n\
+                 for f in \"$d\"/*.repo; do [ -e \"$f\" ] && { echo \"== $f\"; cat \"$f\"; }; done\n\
+               done;; esac; done > \"$OUT/repos\"\n",
         )
         .unwrap();
-        fs::write(
-            target.join("etc/yum.repos.d/avocado-sdk-t.repo"),
-            "[t-sdk]\nbaseurl=x\n\n[t-target]\nbaseurl=x\n\n[t-tune]\nbaseurl=x\n",
-        )
-        .unwrap();
-        write_distro_auth(&feeds, "t", &("key".into(), MINTED_TOKEN.into())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        if with_auth {
+            write_distro_auth(&feeds, &("key".into(), MINTED_TOKEN.into())).unwrap();
+        }
         let script = format!(
-            "DNF_SDK_HOST=dnf; DNF_SDK_HOST_PREFIX={}; DNF_SDK_TARGET_PREFIX={}; AVOCADO_FEEDS_DIR={}\n{FEEDS_SETUP_SNIPPET}\nprintf '%s' \"$DNF_SDK_HOST\"",
-            host.display(),
-            target.display(),
-            feeds.display()
+            "PATH={bin}:$PATH; OUT={out}; export OUT\n\
+             DNF_SDK_HOST=\"dnf --releasever=2026 --best \"\n\
+             DNF_SDK_HOST_PREFIX={host}; DNF_SDK_TARGET_PREFIX={target}; AVOCADO_FEEDS_DIR={feeds}\n\
+             {FEEDS_SETUP_SNIPPET}\n\
+             printf '%s' \"$DNF_SDK_HOST\" > {out}/host_var\n\
+             $DNF_SDK_HOST {args}",
+            bin = bin.display(),
+            out = tmp.display(),
+            host = tmp.join("host").display(),
+            target = tmp.join("target").display(),
+            feeds = feeds.display(),
         );
         let out = std::process::Command::new("sh")
             .arg("-c")
@@ -4667,27 +4726,158 @@ distro:
             .output()
             .expect("sh available");
         assert!(out.status.success(), "{out:?}");
-        let cmd = String::from_utf8(out.stdout).unwrap();
-        for id in ["avocado-sdk", "t-sdk", "t-target", "t-target-ext", "t-tune"] {
-            let pass = format!("--setopt={id}.password={MINTED_TOKEN}");
-            assert_eq!(cmd.matches(&pass).count(), 1, "{id}: {cmd}");
-            assert!(
-                cmd.contains(&format!("--setopt={id}.username=key")),
-                "{cmd}"
-            );
+        (
+            fs::read_to_string(tmp.join("argv")).unwrap(),
+            fs::read_to_string(tmp.join("repos")).unwrap(),
+        )
+    }
+
+    /// The token reaches the distro's own repos through private copies of the
+    /// built-in repo files, never through argv, which dnf logs. A repo some
+    /// package dropped into the same directory, a generated feed, and the
+    /// original files all stay without it.
+    #[test]
+    #[cfg(unix)]
+    fn the_entrypoint_gives_the_token_to_distro_repos_through_private_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host/etc/yum.repos.d");
+        let target = tmp.path().join("target/etc/yum.repos.d");
+        let generated = tmp.path().join("gen");
+        for d in [&host, &target, &generated] {
+            fs::create_dir_all(d).unwrap();
         }
-        // No feeds dir, no options.
-        let script = format!(
-            "DNF_SDK_HOST=dnf; DNF_SDK_HOST_PREFIX={}; DNF_SDK_TARGET_PREFIX={}\n{FEEDS_SETUP_SNIPPET}\nprintf '%s' \"$DNF_SDK_HOST\"",
+        let sdk_repo =
+            "[avocado-sdk]\nname=Avocado SDK\nbaseurl=${repo_url}/$releasever/sdk/all\nenabled=1\n";
+        fs::write(host.join("avocado-sdk.repo"), sdk_repo).unwrap();
+        let target_repo = "[t-sdk]\nbaseurl=${repo_url}/$releasever/sdk/t\n\n\
+                           [t-target]\nbaseurl=$repo_url/$releasever/target/t\npriority=2\n";
+        fs::write(target.join("avocado-sdk-t.repo"), target_repo).unwrap();
+        fs::write(
+            target.join("vendor.repo"),
+            "[vendor]\nbaseurl=https://vendor.example/rpm\n",
+        )
+        .unwrap();
+        fs::write(
+            generated.join("avocado-feed-x.repo"),
+            "[x]\nbaseurl=https://x.example\n",
+        )
+        .unwrap();
+
+        let args = format!(
+            "--setopt=reposdir={},{},{} install foo",
             host.display(),
-            target.display()
+            target.display(),
+            generated.display()
         );
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&script)
-            .output()
+        let (argv, repos) = run_dnf_through_snippet(tmp.path(), true, &args);
+        let host_var = fs::read_to_string(tmp.path().join("host_var")).unwrap();
+
+        // Nothing secret on the command line or in the exported variable.
+        assert!(!argv.contains(MINTED_TOKEN), "{argv}");
+        assert!(!host_var.contains(MINTED_TOKEN), "{host_var}");
+        assert!(argv.contains("--releasever=2026\n"), "{argv}");
+        assert!(argv.ends_with("install\nfoo\n"), "{argv}");
+
+        // The built-in directories were swapped for private copies; the
+        // generated feed directory was not.
+        let reposdir = argv
+            .lines()
+            .find_map(|l| l.strip_prefix("--setopt=reposdir="))
             .unwrap();
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), "dnf");
+        let dirs: Vec<&str> = reposdir.split(',').collect();
+        assert_eq!(dirs.len(), 3, "{reposdir}");
+        assert!(
+            !dirs[0].starts_with(tmp.path().to_str().unwrap()),
+            "{reposdir}"
+        );
+        assert!(
+            !dirs[1].starts_with(tmp.path().to_str().unwrap()),
+            "{reposdir}"
+        );
+        assert_eq!(dirs[2], generated.to_str().unwrap());
+        for d in &dirs[..2] {
+            let mode = fs::metadata(d).unwrap().permissions();
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(mode.mode() & 0o077, 0, "{d} is private");
+        }
+
+        // Each distro section carries the credential exactly once.
+        let section = |id: &str| -> String {
+            let start = repos.find(&format!("[{id}]")).unwrap();
+            let rest = &repos[start + 1..];
+            let end = rest
+                .find("\n[")
+                .or_else(|| rest.find("\n=="))
+                .unwrap_or(rest.len());
+            rest[..end].to_string()
+        };
+        for id in ["avocado-sdk", "t-sdk", "t-target"] {
+            let sec = section(id);
+            assert_eq!(
+                sec.matches(&format!("password={MINTED_TOKEN}")).count(),
+                1,
+                "{id}: {sec}"
+            );
+            assert!(sec.contains("username=key"), "{id}: {sec}");
+        }
+        assert!(section("t-target").contains("priority=2"));
+        for id in ["vendor", "x"] {
+            assert!(!section(id).contains("password"), "{id}: {repos}");
+        }
+
+        // The originals are untouched.
+        assert_eq!(
+            fs::read_to_string(host.join("avocado-sdk.repo")).unwrap(),
+            sdk_repo
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("avocado-sdk-t.repo")).unwrap(),
+            target_repo
+        );
+
+        // A repo file that appears after the entrypoint ran (as the target
+        // repos do during `sdk install`) is picked up by the next call.
+        fs::write(
+            target.join("late.repo"),
+            "[t-target-ext]\nbaseurl=${repo_url}/$releasever/target/t-ext\n",
+        )
+        .unwrap();
+        let (_, repos) = run_dnf_through_snippet(tmp.path(), true, &args);
+        assert!(repos.contains("[t-target-ext]"), "{repos}");
+        let late = &repos[repos.find("[t-target-ext]").unwrap()..];
+        assert!(late.contains(&format!("password={MINTED_TOKEN}")), "{late}");
+    }
+
+    #[test]
+    fn without_distro_auth_the_entrypoint_leaves_dnf_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (argv, _) = run_dnf_through_snippet(tmp.path(), false, "repolist");
+        let host_var = fs::read_to_string(tmp.path().join("host_var")).unwrap();
+        assert_eq!(host_var, "dnf --releasever=2026 --best ");
+        assert_eq!(argv, "--releasever=2026\n--best\nrepolist\n");
+    }
+
+    #[test]
+    fn under_distro_org_a_named_feed_cannot_take_a_distro_repo_id() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        for name in ["avocado-sdk", "t-target", "t-target-ext", "t-anything"] {
+            let c = org_config(&format!(
+                "  feeds: [{name}]\nrepos:\n  {name}:\n    url: https://v.example\n"
+            ));
+            let err = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&format!("repos.{name}")), "{err}");
+            assert!(err.contains("distro.org"), "{err}");
+        }
+        // The public feed keeps accepting them, as before.
+        let public = load(&format!(
+            "{BASE}  feeds: [t-target]\nrepos:\n  t-target:\n    url: https://v.example\n"
+        ));
+        assert!(ResolvedFeedSet::resolve(&public, "t", Path::new("."), None).is_ok());
+        // Another target's prefix is fine.
+        let other = org_config("  feeds: [u-x]\nrepos:\n  u-x:\n    url: https://v.example\n");
+        assert!(ResolvedFeedSet::resolve(&other, "t", Path::new("."), None).is_ok());
     }
 
     /// The CLI's own requests to the private feed (here the snapshot pointer)

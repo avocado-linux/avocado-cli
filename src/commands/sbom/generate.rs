@@ -1896,11 +1896,20 @@ impl SbomCommand {
                 .as_deref()
                 .map(|c| format!(", minted {c}"))
                 .unwrap_or_default();
+            // An org's private feed is not "the Avocado feed", and its subtree
+            // sits under `orgs/<org>/`; `feed_channel` carries that.
+            let feed = match &snap.org {
+                Some(org) => format!(
+                    "organization {org}'s private {}/{} feed",
+                    snap.release, snap.channel
+                ),
+                None => format!("Avocado {}/{} feed", snap.release, snap.channel),
+            };
             el.insert(
                 "description".into(),
                 serde_json::json!(format!(
-                    "Packages resolved from the Avocado {}/{} feed, snapshot {}{}.",
-                    snap.release, snap.channel, snap.snapshot, minted
+                    "Packages resolved from the {feed}, snapshot {}{}.",
+                    snap.snapshot, minted
                 )),
             );
             if let Some(repo) = &snap.repo_url {
@@ -1913,7 +1922,7 @@ impl SbomCommand {
                             "{}/{}/{}/snapshots/{}/target/{target}/",
                             repo.trim_end_matches('/'),
                             snap.release,
-                            snap.channel,
+                            snap.feed_channel(),
                             snap.snapshot
                         )],
                         "comment": "Immutable feed subtree these packages were resolved from.",
@@ -2944,6 +2953,35 @@ mod tests {
             .clone();
         assert!(bare.get("description").is_none());
         assert!(bare.get("externalRef").is_none());
+
+        // An org pin names the org and points at the org's subtree, which is
+        // where the private host serves the snapshot.
+        let org_snap = RepoSnapshot {
+            org: Some("acme-org".into()),
+            repo_url: Some("https://repos.peridio.com/private".into()),
+            ..snap.clone()
+        };
+        let doc = c.build_document(
+            &c.parse_scopes(&dump),
+            "qemuarm64",
+            Some(&org_snap),
+            None,
+            None,
+        );
+        let sbom = doc["@graph"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["type"] == "software_Sbom")
+            .unwrap()
+            .clone();
+        let description = sbom["description"].as_str().unwrap();
+        assert!(description.contains("acme-org"), "{description}");
+        assert!(!description.contains("Avocado"), "{description}");
+        assert_eq!(
+            sbom["externalRef"][0]["locator"][0],
+            "https://repos.peridio.com/private/2024/orgs/acme-org/edge/snapshots/5/target/qemuarm64/"
+        );
     }
 
     #[test]

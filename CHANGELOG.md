@@ -15,9 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   token per run, from your login or `AVOCADO_CONNECT_TOKEN`/`AVOCADO_CONNECT_URL`
   in CI, and sends it to every distro repository: the SDK host and target
   repositories, the rootfs, initramfs, runtime and extension sysroots, add-on
-  feeds, and the CLI's own snapshot and preflight requests. Third-party
-  `repos:` feeds never get it. Snapshot pinning works as on the public feed,
-  and the lock's `repo-snapshot` records the `org`. `AVOCADO_DISTRO_ORG`
+  feeds, and the CLI's own snapshot and preflight requests. The token never
+  reaches dnf's command line, logs or the SDK volume: dnf reads it from private,
+  in-memory copies of the distro's repo files. Third-party `repos:` feeds never
+  get it, and under `distro.org` a `repos:` feed may not take a distro repo name
+  (`avocado-sdk`, `<target>-*`). Snapshot pinning works as on the public feed,
+  and the lock's `repo-snapshot` and the SBOM's feed provenance record the `org`. `AVOCADO_DISTRO_ORG`
   overrides the key; an empty value clears it. Omit `org` for Avocado's
   public feed, which is unchanged.
 
