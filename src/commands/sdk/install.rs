@@ -93,6 +93,26 @@ fn part_lock_sections(part: Part) -> &'static [&'static str] {
     }
 }
 
+/// What a part's layer records for the projects that reuse it: its lock sections, plus the
+/// `providers` entries of the sysroots those sections hold (`rootfs`, `kernels/<v>`, ...), so a
+/// project that reuses the layer gets the same lock as one that built it. Not part of the key:
+/// providers follow from what was installed, which the key's own sections already pin.
+fn layer_lock(saved: &serde_json::Value, part: Part) -> serde_json::Value {
+    let sections = part_lock_sections(part);
+    let mut v = lock_sections(saved, sections);
+    let providers: serde_json::Map<String, serde_json::Value> = saved["providers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| sections.contains(&k.split('/').next().unwrap_or("")))
+        .map(|(k, p)| (k.clone(), p.clone()))
+        .collect();
+    if !providers.is_empty() {
+        v["providers"] = serde_json::Value::Object(providers);
+    }
+    v
+}
+
 /// A target's lock section as the layer keys read it, without the target-sysroot's kernel pin:
 /// the resolver pins it before the key is computed, but the lock only keeps it once a
 /// target-sysroot installs, so a project without one would key differently on every re-run.
@@ -1904,7 +1924,7 @@ $DNF_SDK_HOST $DNF_NO_SCRIPTS $DNF_SDK_TARGET_REPO_CONF \
             // the layer gets the pins of what it now has.
             let saved = serde_json::to_value(LockFile::load(src_dir)?.targets.get(target))
                 .unwrap_or_default();
-            Ok::<serde_json::Value, anyhow::Error>(lock_sections(&saved, part_lock_sections(part)))
+            Ok::<serde_json::Value, anyhow::Error>(layer_lock(&saved, part))
         };
         let key = match l1_inputs {
             Some((s, ref v)) => {
@@ -4086,6 +4106,53 @@ runtimes:
         let mut c2 = serde_json::json!({"rootfs": {}});
         crate::utils::stacks::fill_missing(&mut c2, &sparse);
         let _: crate::utils::lockfile::TargetLocks = serde_json::from_value(c2).unwrap();
+    }
+
+    /// A project that reuses a layer gets the `providers` entries of the sysroots that layer
+    /// installed, the same lock a build would have written, and those entries never move a key.
+    #[test]
+    fn a_layer_lock_carries_its_sysroots_providers_outside_the_key() {
+        let mut saved = a_lock();
+        saved["providers"] = serde_json::json!({
+            "rootfs": {"kernel-module-foo": ["kernel-module-foo-6.6.1 1-r0.x86_64"]},
+            "initramfs": {"kernel-module-bar": ["kernel-module-bar-6.6.1 1-r0.x86_64"]},
+            "target-sysroot": {"libbar-dev": ["libbar-dev 1-r0.x86_64"]},
+            "extensions/app": {"virt-app": ["app 0.1.0-r0.x86_64"]},
+        });
+        let names = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v["providers"]
+                .as_object()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            k.sort();
+            k
+        };
+        let base = layer_lock(&saved, Part::Base);
+        assert_eq!(names(&base), ["initramfs", "rootfs"]);
+        assert_eq!(
+            names(&layer_lock(&saved, Part::Project)),
+            ["target-sysroot"]
+        );
+        assert!(layer_lock(&a_lock(), Part::Base).get("providers").is_none());
+
+        let mut reused = serde_json::json!({});
+        crate::utils::stacks::fill_missing(&mut reused, &base);
+        let t: crate::utils::lockfile::TargetLocks =
+            serde_json::from_value(reused).expect("a filled lock deserializes");
+        assert_eq!(
+            t.providers["rootfs"]["kernel-module-foo"],
+            ["kernel-module-foo-6.6.1 1-r0.x86_64"]
+        );
+
+        let (sdk, ext, feeds) = (None, HashMap::new(), serde_yaml::Value::Null);
+        for part in [Part::Base, Part::Project] {
+            let key = |lock: &serde_json::Value| {
+                crate::utils::stacks::key_of(&part_layer_inputs(&key_inputs(
+                    part, lock, &sdk, &ext, &feeds,
+                )))
+            };
+            assert_eq!(key(&saved), key(&a_lock()), "{part:?}");
+        }
     }
 
     /// The key-table for the parts: each input moves its own part's key and only that one.
