@@ -76,7 +76,12 @@ jobs:
         with:
           tool: cross
 
+      # Keyed per target: the Linux legs otherwise share one cache, and build
+      # scripts compiled in the x86_64 musl cross image (glibc 2.31) cannot run
+      # in the aarch64 one (glibc 2.27).
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
       - name: cargo build release
         if: ${{ !contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
