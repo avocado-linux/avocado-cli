@@ -67,6 +67,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   built by an earlier CLI cannot stream to a device running that avocadoctl.
 
 ### Fixed
+- **`avocado unlock -e` no longer leaves a stale extension definition in
+  charge.** A package extension's definition is cached under the SDK's
+  `includes/<name>` the first time it is fetched, and `install` kept that
+  cached copy without checking which version it came from. After `unlock -e`,
+  the next `install` therefore resolved the old version again even though the
+  feed had a newer one, and nothing said so; only `ext fetch -f` fixed it. A
+  cached package extension that the lock does not pin to a version is now
+  fetched again. A pinned one, a path or git extension, and any extension under
+  `--offline` keep the cached copy.
 - **`--offline` reaches the replay's `sdk install`.** `provision --bundle`
   passes `AVOCADO_OFFLINE=1` to the `sdk install` child it runs when the
   replay is offline, so that child makes no snapshot or feed request either.

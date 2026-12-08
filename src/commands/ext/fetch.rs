@@ -210,10 +210,23 @@ impl ExtFetchCommand {
             .implied_extension_sources(&target)
             .iter()
             .any(|(name, pin)| !first_round_packages.contains(name) && pin.version.is_some());
+        let offline = crate::utils::offline::is_offline();
         let installed_and_kept = |name: &str| {
-            !self.force
-                && !self.locked
-                && ExtensionFetcher::is_extension_installed(&extensions_dir, name)
+            extensions_to_fetch
+                .iter()
+                .find(|(declared, _)| declared == name)
+                .is_some_and(|(_, source)| {
+                    cached_definition_kept(
+                        self.force,
+                        self.locked,
+                        offline,
+                        ExtensionFetcher::is_extension_installed(&extensions_dir, name),
+                        source,
+                        lock_file
+                            .get_extension_source(&target, name)
+                            .and_then(|s| s.version.as_deref()),
+                    )
+                })
         };
         if needs_package_transaction(
             &extensions_to_fetch,
@@ -322,10 +335,16 @@ impl ExtFetchCommand {
                 // after a failed --locked run (installroot already mutated)
                 // would see everything installed and pass with the lock still
                 // stale. Re-requesting an installed exact NEVRA is a dnf no-op.
-                if !force_this_round
-                    && !self.locked
-                    && ExtensionFetcher::is_extension_installed(&extensions_dir, ext_name)
-                {
+                if cached_definition_kept(
+                    force_this_round,
+                    self.locked,
+                    offline,
+                    ExtensionFetcher::is_extension_installed(&extensions_dir, ext_name),
+                    source,
+                    lock_file
+                        .get_extension_source(&target, ext_name)
+                        .and_then(|s| s.version.as_deref()),
+                ) {
                     if self.verbose {
                         print_info(
                         &format!("Extension '{ext_name}' is already installed, skipping (use --force to re-fetch)"),
@@ -808,6 +827,30 @@ fn package_source_names(extensions: &[(String, ExtensionSource)]) -> HashSet<Str
         .collect()
 }
 
+/// Whether an extension whose definition is already in the includes directory is
+/// kept as it is instead of fetched again.
+///
+/// Not under `--force`, and not under `--locked` (see the comment at the call
+/// site). A package extension the lock does not pin is fetched again: the cached
+/// definition says nothing about which version it came from, so after
+/// `avocado unlock -e` it would win over a newer feed version and nothing would
+/// say so. Offline there is nowhere to fetch from, so the cache stays. A path or
+/// git extension is never resolved from the feed and stays too.
+fn cached_definition_kept(
+    force: bool,
+    locked: bool,
+    offline: bool,
+    installed: bool,
+    source: &ExtensionSource,
+    lock_version: Option<&str>,
+) -> bool {
+    if force || locked || !installed {
+        return false;
+    }
+    let pinned = matches!(lock_version, Some(v) if v != "*");
+    !matches!(source, ExtensionSource::Package { .. }) || pinned || offline
+}
+
 /// Declared package-source extensions the lock does not pin — the ones a
 /// fetch would resolve from the feed instead of the lock. A `"*"` entry
 /// counts: an older CLI wrote the request back instead of the resolved NEVRA,
@@ -952,6 +995,113 @@ mod tests {
 
     fn none_installed(_: &str) -> bool {
         false
+    }
+
+    fn git_source() -> ExtensionSource {
+        ExtensionSource::Git {
+            url: "https://example.invalid/x.git".to_string(),
+            git_ref: None,
+            sparse_checkout: None,
+            include: None,
+        }
+    }
+
+    fn path_source() -> ExtensionSource {
+        ExtensionSource::Path {
+            path: "../x".to_string(),
+            include: None,
+        }
+    }
+
+    fn pkg_source() -> ExtensionSource {
+        package("pkg").1
+    }
+
+    /// `cached_definition_kept(force, locked, offline, installed, source, lock_version)`.
+    #[test]
+    fn a_cached_package_definition_with_no_lock_pin_is_fetched_again() {
+        // After `avocado unlock -e`, the cached definition would otherwise win over a newer
+        // feed version without a word.
+        assert!(!cached_definition_kept(
+            false,
+            false,
+            false,
+            true,
+            &pkg_source(),
+            None
+        ));
+    }
+
+    #[test]
+    fn a_cached_package_definition_locked_as_a_star_is_fetched_again() {
+        // A "*" in the lock pins nothing, the same rule unlocked_declared applies.
+        assert!(!cached_definition_kept(
+            false,
+            false,
+            false,
+            true,
+            &pkg_source(),
+            Some("*")
+        ));
+    }
+
+    #[test]
+    fn a_cached_package_definition_with_a_lock_pin_is_kept() {
+        assert!(cached_definition_kept(
+            false,
+            false,
+            false,
+            true,
+            &pkg_source(),
+            Some("0.1.7-r0")
+        ));
+    }
+
+    #[test]
+    fn offline_keeps_a_cached_package_definition_that_has_no_lock_pin() {
+        assert!(cached_definition_kept(
+            false,
+            false,
+            true,
+            true,
+            &pkg_source(),
+            None
+        ));
+    }
+
+    #[test]
+    fn a_cached_git_or_path_definition_is_kept_without_a_lock_pin() {
+        for source in [git_source(), path_source()] {
+            assert!(cached_definition_kept(
+                false, false, false, true, &source, None
+            ));
+        }
+    }
+
+    #[test]
+    fn force_and_locked_never_keep_a_cached_definition() {
+        for (force, locked) in [(true, false), (false, true)] {
+            assert!(!cached_definition_kept(
+                force,
+                locked,
+                false,
+                true,
+                &pkg_source(),
+                Some("0.1.7-r0")
+            ));
+        }
+    }
+
+    #[test]
+    fn nothing_is_kept_that_is_not_installed() {
+        assert!(!cached_definition_kept(
+            false,
+            false,
+            false,
+            false,
+            &pkg_source(),
+            Some("0.1.7-r0")
+        ));
     }
 
     #[test]
