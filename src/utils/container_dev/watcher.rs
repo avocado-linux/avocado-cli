@@ -345,7 +345,7 @@ pub fn build_ingest_plan(event: &TagEvent) -> IngestPlan {
 ///
 /// PUSH re-tags the image onto the embedded registry and pushes it with the
 /// host-only write token — injected via an ephemeral `DOCKER_CONFIG` (docker) or
-/// `--creds` (podman), NEVER a persisted `docker login` against the user's real
+/// `--authfile` (podman), NEVER a persisted `docker login` against the user's real
 /// config (design M-E). INGEST is the O(full-image) fallback export.
 pub struct EngineSyncer {
     driver: Box<dyn EngineDriver>,
@@ -382,34 +382,55 @@ impl EngineSyncer {
         );
         let binary = self.driver.binary();
 
-        run_engine(binary, &plan.tag_argv, None).await?;
+        let secret = self.write_token.secret();
+        run_engine(binary, &plan.tag_argv, None, secret).await?;
 
-        match &plan.credential {
+        // Both engines read the credential from an owner-only auth file in an
+        // owner-only ephemeral dir under the per-project dir, deleted when `dir`
+        // drops after the push (also on failure or cancellation). The token is
+        // never a process argument, and NEVER merged into the user's real
+        // ~/.docker/config.json (M-E). The file's `auths` key is byte-identical
+        // to the tagged registry host:port (H-3).
+        let (registry, username, token) = match &plan.credential {
             WriteCredential::DockerConfigEnv {
                 registry,
                 username,
                 token,
-            } => {
-                // Write an ephemeral DOCKER_CONFIG whose auths key is byte-identical
-                // to the tagged registry host:port (H-3), 0600, under the per-project
-                // dir — deleted when `dir` drops after the push. NEVER merged into
-                // the user's real ~/.docker/config.json (M-E).
-                let dir = tempfile::Builder::new()
-                    .prefix("docker-config-")
-                    .tempdir_in(&self.project_dir)
-                    .context("creating ephemeral DOCKER_CONFIG dir")?;
-                write_docker_config(dir.path(), registry, username, token)?;
-                run_engine(binary, &plan.push_argv, Some(("DOCKER_CONFIG", dir.path()))).await?;
-            }
+            } => (registry.as_str(), username.as_str(), token.as_str()),
+            // podman reads the same `auths` JSON through `--authfile`.
             WriteCredential::PodmanCreds { username, token } => {
-                // podman takes the credential per-invocation on argv (design A10).
+                (self.registry.as_str(), username.as_str(), token.as_str())
+            }
+        };
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("docker-config-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder
+            .tempdir_in(&self.project_dir)
+            .context("creating ephemeral registry auth dir")?;
+        let auth_path = write_docker_config(dir.path(), registry, username, token)?;
+        match &plan.credential {
+            WriteCredential::DockerConfigEnv { .. } => {
+                run_engine(
+                    binary,
+                    &plan.push_argv,
+                    Some(("DOCKER_CONFIG", dir.path())),
+                    secret,
+                )
+                .await?;
+            }
+            WriteCredential::PodmanCreds { .. } => {
                 let argv = vec![
                     "push".to_string(),
-                    "--creds".to_string(),
-                    format!("{username}:{token}"),
+                    "--authfile".to_string(),
+                    auth_path.to_string_lossy().into_owned(),
                     plan.target_ref.clone(),
                 ];
-                run_engine(binary, &argv, None).await?;
+                run_engine(binary, &argv, None, secret).await?;
             }
         }
         Ok(())
@@ -456,33 +477,42 @@ impl Syncer for EngineSyncer {
 }
 
 /// Write an ephemeral docker `config.json` with a single `auths` entry keyed to
-/// `registry`, mode 0600.
+/// `registry`, created exclusively with mode 0600 from the first byte. Returns
+/// its path.
 fn write_docker_config(
     dir: &std::path::Path,
     registry: &str,
     username: &str,
     token: &str,
-) -> Result<()> {
+) -> Result<PathBuf> {
+    use std::io::Write as _;
     let auth = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{token}"));
     let body = serde_json::json!({ "auths": { registry: { "auth": auth } } });
     let path = dir.join("config.json");
-    std::fs::write(&path, serde_json::to_vec(&body)?)
-        .with_context(|| format!("writing ephemeral docker config to {}", path.display()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .context("chmod 0600 on ephemeral docker config")?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    Ok(())
+    let mut file = opts
+        .open(&path)
+        .with_context(|| format!("creating ephemeral registry auth file {}", path.display()))?;
+    file.write_all(&serde_json::to_vec(&body)?)
+        .with_context(|| format!("writing ephemeral registry auth file {}", path.display()))?;
+    Ok(path)
 }
 
 /// Run `<binary> <argv...>` with an optional single env override, failing on a
-/// non-zero exit.
+/// non-zero exit. The tool's stderr is captured so the failure can quote it, and
+/// `secret` is scrubbed from every message so a tool that echoes its credential
+/// cannot put it in a warning.
 async fn run_engine(
     binary: &str,
     argv: &[String],
     env: Option<(&str, &std::path::Path)>,
+    secret: &str,
 ) -> Result<()> {
     let mut cmd = Command::new(binary);
     cmd.args(argv);
@@ -493,15 +523,38 @@ async fn run_engine(
     // the write listener answers 401 "no basic auth credentials". Tie the child's
     // lifetime to the future so cancelling a sync actually cancels its push.
     cmd.kill_on_drop(true);
+    cmd.stdout(std::process::Stdio::inherit());
+    cmd.stderr(std::process::Stdio::piped());
     if let Some((key, val)) = env {
         cmd.env(key, val);
     }
-    let status = cmd
-        .status()
+    let redact = |text: &str| {
+        if secret.is_empty() {
+            text.to_string()
+        } else {
+            text.replace(secret, "[redacted]")
+        }
+    };
+    let output = cmd
+        .output()
         .await
-        .with_context(|| format!("running `{binary} {}`", argv.join(" ")))?;
-    if !status.success() {
-        anyhow::bail!("`{binary} {}` exited with {status}", argv.join(" "));
+        .with_context(|| redact(&format!("running `{binary} {}`", argv.join(" "))))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        let tail = if stderr.is_empty() {
+            String::new()
+        } else {
+            format!(": {stderr}")
+        };
+        anyhow::bail!(
+            "{}",
+            redact(&format!(
+                "`{binary} {}` exited with {}{tail}",
+                argv.join(" "),
+                output.status
+            ))
+        );
     }
     Ok(())
 }
@@ -1551,7 +1604,7 @@ mod tests {
             // genuinely spawned, then cancel by letting the future drop. The
             // scope is what drops it — `tokio::pin!` keeps the future in a hidden
             // local, so dropping the `Pin` binding alone would cancel nothing.
-            let work = run_engine("sh", &argv, None);
+            let work = run_engine("sh", &argv, None, "");
             tokio::pin!(work);
             let _ = timeout(Duration::from_millis(300), &mut work).await;
         }
@@ -1561,5 +1614,195 @@ mod tests {
             !marker.exists(),
             "a cancelled sync must kill its engine child, not leave it running"
         );
+    }
+
+    // ---- the write token never reaches a process argument or a warning ----
+
+    const SECRET: &str = "TOKEN123SECRET";
+
+    /// Delegates to a real driver but names a recording shell script as the
+    /// engine binary, so the push is observable without a real engine.
+    #[cfg(unix)]
+    struct ScriptDriver {
+        inner: Box<dyn EngineDriver>,
+        binary: &'static str,
+    }
+
+    #[cfg(unix)]
+    impl EngineDriver for ScriptDriver {
+        fn binary(&self) -> &'static str {
+            self.binary
+        }
+        fn events_argv(&self) -> Vec<String> {
+            self.inner.events_argv()
+        }
+        fn parse_tag_event(&self, line: &str) -> Option<TagEvent> {
+            self.inner.parse_tag_event(line)
+        }
+        fn write_credential(&self, registry: &str, token: &WriteToken) -> WriteCredential {
+            self.inner.write_credential(registry, token)
+        }
+    }
+
+    /// Write a fake engine that records, per call, its argv, its environment and,
+    /// for a push, the auth file it was handed (path, content, file and dir mode)
+    /// while that file still exists. With `fail_stderr` set, `push` prints it to
+    /// stderr and exits 1.
+    #[cfg(unix)]
+    fn fake_engine(rec: &std::path::Path, fail_stderr: Option<&str>) -> &'static str {
+        use std::os::unix::fs::PermissionsExt;
+        let fail = match fail_stderr {
+            Some(msg) => format!("echo '{msg}' >&2; exit 1"),
+            None => "exit 0".to_string(),
+        };
+        let script = format!(
+            r#"#!/bin/sh
+out='{rec}'
+n=$(ls "$out" | wc -l)
+c="$out/call-$n"
+mkdir "$c"
+for a in "$@"; do printf '%s\n' "$a" >> "$c/argv"; done
+env > "$c/env"
+if [ "$1" = push ]; then
+  af=""; prev=""
+  for a in "$@"; do [ "$prev" = --authfile ] && af=$a; prev=$a; done
+  if [ -z "$af" ] && [ -n "${{DOCKER_CONFIG:-}}" ]; then af=$DOCKER_CONFIG/config.json; fi
+  if [ -n "$af" ]; then
+    echo "$af" > "$c/af_path"
+    cat "$af" > "$c/af_content"
+    (stat -c %a "$af" || stat -f %Lp "$af") > "$c/file_mode" 2>/dev/null
+    d=$(dirname "$af")
+    (stat -c %a "$d" || stat -f %Lp "$d") > "$c/dir_mode" 2>/dev/null
+  fi
+  {fail}
+fi
+exit 0
+"#,
+            rec = rec.display()
+        );
+        // Beside the recorder dir, so the script is not counted as a call.
+        let path = rec.parent().unwrap().join("fake-engine.sh");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Box::leak(path.to_string_lossy().into_owned().into_boxed_str())
+    }
+
+    /// Run one push through `EngineSyncer` against a recording engine.
+    /// Returns the push result, the per-call record dirs, the project dir and the
+    /// recorder root (kept alive by the caller).
+    #[cfg(unix)]
+    async fn run_push(
+        inner: Box<dyn EngineDriver>,
+        fail_stderr: Option<&str>,
+    ) -> (
+        Result<()>,
+        Vec<PathBuf>,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let rec = root.path().join("rec");
+        std::fs::create_dir(&rec).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let binary = fake_engine(&rec, fail_stderr);
+        let syncer = EngineSyncer::new(
+            Box::new(ScriptDriver { inner, binary }),
+            "127.0.0.1:5599",
+            WriteToken::new(SECRET),
+            project.path(),
+        );
+        let result = syncer.sync(SyncMode::Push, &ev("my-app:dev")).await;
+        let mut calls: Vec<PathBuf> = std::fs::read_dir(&rec)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        calls.sort();
+        (result, calls, project, root)
+    }
+
+    #[cfg(unix)]
+    fn assert_token_free_and_authfile_protected(calls: &[PathBuf], project: &std::path::Path) {
+        use base64::Engine as _;
+        assert_eq!(calls.len(), 2, "one tag call and one push call");
+        for c in calls {
+            for f in ["argv", "env"] {
+                let text = std::fs::read_to_string(c.join(f)).unwrap();
+                assert!(
+                    !text.contains(SECRET),
+                    "the write token leaked into {f} of {}: {text}",
+                    c.display()
+                );
+            }
+        }
+        let push = &calls[1];
+        let argv = std::fs::read_to_string(push.join("argv")).unwrap();
+        assert!(!argv.contains(&format!("--{}", "creds")), "argv: {argv}");
+        let content = std::fs::read_to_string(push.join("af_content")).unwrap();
+        let want =
+            base64::engine::general_purpose::STANDARD.encode(format!("{WRITE_USERNAME}:{SECRET}"));
+        assert!(
+            content.contains(&want) && content.contains("127.0.0.1:5599"),
+            "the auth file must carry the credential keyed to the registry: {content}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(push.join("file_mode"))
+                .unwrap()
+                .trim(),
+            "600"
+        );
+        assert_eq!(
+            std::fs::read_to_string(push.join("dir_mode"))
+                .unwrap()
+                .trim(),
+            "700"
+        );
+        let af = std::path::PathBuf::from(
+            std::fs::read_to_string(push.join("af_path"))
+                .unwrap()
+                .trim(),
+        );
+        assert!(
+            af.starts_with(project),
+            "auth file outside the project dir: {af:?}"
+        );
+        assert!(
+            !af.exists() && !af.parent().unwrap().exists(),
+            "the auth file and its directory must be gone after the push"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn podman_push_hands_the_token_over_in_an_owner_only_authfile() {
+        let (res, calls, project, _root) = run_push(Box::new(PodmanDriver), None).await;
+        res.unwrap();
+        assert_token_free_and_authfile_protected(&calls, project.path());
+        let argv = std::fs::read_to_string(calls[1].join("argv")).unwrap();
+        assert!(argv.contains("--authfile"), "argv: {argv}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn docker_push_keeps_the_token_in_an_owner_only_config() {
+        let (res, calls, project, _root) = run_push(Box::new(DockerDriver), None).await;
+        res.unwrap();
+        assert_token_free_and_authfile_protected(&calls, project.path());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_push_warning_holds_no_token_and_leaves_no_auth_file() {
+        for inner in [
+            Box::new(PodmanDriver) as Box<dyn EngineDriver>,
+            Box::new(DockerDriver),
+        ] {
+            let msg = format!("denied: bad credentials {SECRET}");
+            let (res, calls, _project, _root) = run_push(inner, Some(&msg)).await;
+            let err = format!("{:#}", res.expect_err("the scripted push fails"));
+            assert!(!err.contains(SECRET), "the error leaked the token: {err}");
+            assert!(err.contains("denied"), "stderr context is kept: {err}");
+            let af = std::fs::read_to_string(calls[1].join("af_path")).unwrap();
+            assert!(!std::path::Path::new(af.trim()).exists());
+        }
     }
 }
