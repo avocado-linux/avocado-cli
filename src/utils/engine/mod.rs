@@ -170,7 +170,7 @@ fn command_line_len<S: AsRef<str>>(argv: &[S]) -> usize {
 ///
 /// That script rides as `bash -c <script>` and runs to tens of kilobytes,
 /// more than a Windows command line can hold. With the built-in client the
-/// argv never has to be one: past [`COMMAND_LINE_BUDGET`] on Windows it is
+/// argv never has to be one: past `COMMAND_LINE_BUDGET` on Windows it is
 /// written to a temporary file and the child is started as
 /// `avocado __docker @<file>`; the script then travels in the Engine API
 /// request body, which has no such limit. Keep the returned file alive
