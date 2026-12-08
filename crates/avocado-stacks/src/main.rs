@@ -1,5 +1,5 @@
 use anyhow::{bail, Result};
-use avocado_stacks::{free_bytes, write_out, Stacks, EMPTY_KEY};
+use avocado_stacks::{free_bytes, is_mounted, write_out, Stacks, EMPTY_KEY};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::path::PathBuf;
@@ -74,6 +74,12 @@ enum Cmd {
         /// The upper's content was deleted (a clean): it holds no step's tree any more.
         #[arg(long)]
         forget: bool,
+        /// A step is about to build on the tree of this key: forget every later step's.
+        #[arg(long)]
+        rebuild_on: Option<String>,
+        /// OTHER=KEY: OTHER names the same tree as KEY's step (repeatable).
+        #[arg(long, value_parser = parse_alias)]
+        alias: Vec<(String, String)>,
     },
     /// Mount every recorded, unmounted view whose name starts with PREFIX.
     Remount {
@@ -239,8 +245,10 @@ fn main() -> Result<()> {
             let v = stacks.view(&view)?;
             let dirty = v.as_ref().is_some_and(|v| v.dirty);
             let built = v.as_ref().map(|v| stacks.built_in(v)).unwrap_or_default();
+            let mounted = v.as_ref().is_some_and(|v| is_mounted(&stacks.merged(v)));
             write_out(&json!({
                 "current": current, "ancestors": ancestors, "dirty": dirty, "built": built,
+                "mounted": mounted,
                 "has": stacks.has_layer(&key), "canonical": stacks.canonical(&key),
             }));
         }
@@ -283,9 +291,19 @@ fn main() -> Result<()> {
             view,
             built,
             forget,
+            rebuild_on,
+            alias,
         } => {
             let _l = stacks.view_lock(&view)?;
-            stacks.taint_with(&view, &built, forget)?
+            stacks.taint_with(
+                &view,
+                &avocado_stacks::Taint {
+                    forget,
+                    rebuild_on,
+                    built,
+                    aliases: alias,
+                },
+            )?
         }
         Cmd::Remount { prefix } => {
             let (mounted, blocked) = stacks.remount(&prefix)?;
@@ -381,6 +399,13 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_alias(s: &str) -> std::result::Result<(String, String), String> {
+    s.split_once('=')
+        .filter(|(a, k)| !a.is_empty() && !k.is_empty())
+        .map(|(a, k)| (a.to_string(), k.to_string()))
+        .ok_or_else(|| format!("'{s}' is not OTHER=KEY"))
 }
 
 #[cfg(test)]

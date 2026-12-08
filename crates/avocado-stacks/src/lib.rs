@@ -578,12 +578,27 @@ pub struct ViewRecord {
     /// view is not "on" its layer until it next switches layers, which empties the upper.
     #[serde(default)]
     pub dirty: bool,
-    /// Keys of the steps that ran in this view without committing (`commit: false`), in
-    /// order: the upper holds their trees, so a re-run of the same step has nothing to do.
-    /// Meaningful only while `dirty`; a switch to a layer leaves the list stale, and the next
-    /// `taint` starts it over.
+    /// The steps that ran in this view without committing (`commit: false`), in order: each
+    /// stage is one step's key and the other keys that name the same tree (what the next run
+    /// computes once the lock has pins). The upper holds their trees, so a re-run of the same
+    /// step has nothing to do. Meaningful only while `dirty`; a switch to a layer leaves them
+    /// stale, and the next `taint` starts over.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<Vec<String>>,
+}
+
+/// What a `taint` records about a dirty view's upper (see `ViewRecord::stages`).
+#[derive(Clone, Debug, Default)]
+pub struct Taint {
+    /// The upper's content was deleted (a clean): it holds no step's tree any more.
+    pub forget: bool,
+    /// A step is about to build on the stage holding this key: every later stage is about to
+    /// be overwritten, so it no longer names what the upper holds. Not a stage: all of them.
+    pub rebuild_on: Option<String>,
+    /// Steps that just ran here without committing: each a new stage.
     pub built: Vec<String>,
+    /// `(other, key)`: `other` names the same tree as `key`'s stage.
+    pub aliases: Vec<(String, String)>,
 }
 
 pub struct Stacks {
@@ -1216,32 +1231,46 @@ impl Stacks {
     /// Mark a view's upper as holding uncommitted work (see `ViewRecord::dirty`).
     /// No view yet (a clean before the first install) has nothing to mark.
     pub fn taint(&self, name: &str) -> Result<()> {
-        self.taint_with(name, &[], false)
+        self.taint_with(name, &Taint::default())
     }
 
     /// `taint`, and record what the upper now holds: `built` are keys whose steps just ran
     /// here (`ViewRecord::built`). `forget`: the upper's content was deleted (a clean), so it
     /// holds no step's tree any more.
-    pub fn taint_with(&self, name: &str, built: &[String], forget: bool) -> Result<()> {
+    pub fn taint_with(&self, name: &str, t: &Taint) -> Result<()> {
         let Some(mut v) = self.view(name)? else {
             return Ok(());
         };
-        if !v.dirty || forget {
-            v.built.clear();
+        if !v.dirty || t.forget {
+            v.stages.clear();
         }
         v.dirty = true;
-        for k in built {
-            if !v.built.contains(k) {
-                v.built.push(k.clone());
+        if let Some(on) = &t.rebuild_on {
+            let keep = v
+                .stages
+                .iter()
+                .position(|s| s.contains(on))
+                .map_or(0, |i| i + 1);
+            v.stages.truncate(keep);
+        }
+        for k in &t.built {
+            v.stages.retain(|s| !s.contains(k));
+            v.stages.push(vec![k.clone()]);
+        }
+        for (other, key) in &t.aliases {
+            if let Some(s) = v.stages.iter_mut().find(|s| s.contains(key)) {
+                if !s.contains(other) {
+                    s.push(other.clone());
+                }
             }
         }
         self.save_view(&v)
     }
 
-    /// The keys a dirty view's upper holds (empty for a clean view: see `ViewRecord::built`).
+    /// The keys a dirty view's upper holds (none for a clean view: see `ViewRecord::stages`).
     pub fn built_in(&self, v: &ViewRecord) -> Vec<String> {
         if v.dirty {
-            v.built.clone()
+            v.stages.concat()
         } else {
             Vec::new()
         }
@@ -1286,7 +1315,7 @@ impl Stacks {
             at: None,
             meta: serde_json::Value::Null,
             dirty: false,
-            built: Vec::new(),
+            stages: Vec::new(),
         });
         if !private.is_empty() {
             v.private = private.to_vec();
@@ -2228,23 +2257,83 @@ mod tests {
         .unwrap();
         st.save_view(&v).unwrap();
         let built = |st: &Stacks| st.built_in(&st.view(&v.name).unwrap().unwrap());
+        let taint = |t: Taint| st.taint_with(&v.name, &t).unwrap();
+        let built_one = |k: &str| Taint {
+            built: vec![k.into()],
+            ..Default::default()
+        };
         st.taint(&v.name).unwrap();
-        st.taint_with(&v.name, &["k0".into()], false).unwrap();
+        taint(built_one("k0"));
         st.taint(&v.name).unwrap();
-        st.taint_with(&v.name, &["k1".into(), "k0".into()], false)
-            .unwrap();
-        assert_eq!(built(&st), ["k0", "k1"]);
+        taint(built_one("k1"));
+        taint(Taint {
+            aliases: vec![("n0".into(), "k0".into()), ("n1".into(), "k1".into())],
+            ..Default::default()
+        });
+        assert_eq!(built(&st), ["k0", "n0", "k1", "n1"]);
         // A clean deleted what they built.
-        st.taint_with(&v.name, &[], true).unwrap();
+        taint(Taint {
+            forget: true,
+            ..Default::default()
+        });
         assert!(built(&st).is_empty());
-        // Switched to a layer since: the old list says nothing.
-        st.taint_with(&v.name, &["k2".into()], false).unwrap();
+        // Switched to a layer since: the old stages say nothing.
+        taint(built_one("k2"));
         let mut r = st.view(&v.name).unwrap().unwrap();
         r.dirty = false;
         st.save_view(&r).unwrap();
         assert!(built(&st).is_empty());
-        st.taint_with(&v.name, &["k3".into()], false).unwrap();
+        taint(built_one("k3"));
         assert_eq!(built(&st), ["k3"]);
+        let _ = fs::remove_dir_all(&st.root);
+    }
+
+    /// `commit: false`: L2 built for config A, then rebuilt on the same upper for config B.
+    /// The upper now holds B's packages, so A's key (and its aliases) must no longer read as
+    /// built there, or going back to A would skip L2 over B's tree. Stages below the one being
+    /// rebuilt stay.
+    #[test]
+    fn a_rebuild_forgets_the_stage_it_overwrites_and_every_later_one() {
+        let st = bare_store();
+        fs::create_dir_all(st.root.join("views")).unwrap();
+        let v: ViewRecord = serde_json::from_value(serde_json::json!({
+            "name": "avo-1-qemux86-64", "layer": EMPTY_KEY, "private": [], "updated": 0,
+        }))
+        .unwrap();
+        st.save_view(&v).unwrap();
+        let built = || st.built_in(&st.view(&v.name).unwrap().unwrap());
+        let taint = |t: Taint| st.taint_with(&v.name, &t).unwrap();
+        for (k, parent) in [("l1", None), ("l2a", Some("l1")), ("l3", Some("l2a"))] {
+            taint(Taint {
+                rebuild_on: parent.map(String::from),
+                ..Default::default()
+            });
+            taint(Taint {
+                built: vec![k.into()],
+                ..Default::default()
+            });
+        }
+        taint(Taint {
+            aliases: vec![("l2a-pinned".into(), "l2a".into())],
+            ..Default::default()
+        });
+        // B changes L2: it builds on L1's tree, over A's L2 and L3.
+        taint(Taint {
+            rebuild_on: Some("l1".into()),
+            ..Default::default()
+        });
+        assert_eq!(built(), ["l1"]);
+        taint(Taint {
+            built: vec!["l2b".into()],
+            ..Default::default()
+        });
+        assert_eq!(built(), ["l1", "l2b"]);
+        // A step whose parent is not in the upper at all (rebuilt from scratch).
+        taint(Taint {
+            rebuild_on: Some("gone".into()),
+            ..Default::default()
+        });
+        assert!(built().is_empty());
         let _ = fs::remove_dir_all(&st.root);
     }
 

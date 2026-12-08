@@ -1337,9 +1337,10 @@ impl Stacks {
             if next.is_empty() {
                 return Ok(());
             }
+            let pairs: Vec<String> = next.iter().map(|(n, k)| format!("{n}={k}")).collect();
             let mut a = vec!["taint", self.view.as_str()];
-            for (n, _) in &next {
-                a.extend(["--built", n.as_str()]);
+            for p in &pairs {
+                a.extend(["--alias", p.as_str()]);
             }
             self.helper.json(&a).await?;
             return Ok(());
@@ -1372,7 +1373,7 @@ impl Stacks {
             .unwrap()
             .push((parent.to_string(), inputs.clone(), key.clone()));
         if self.uncommitted.load(std::sync::atomic::Ordering::Relaxed) {
-            return self.build_uncommitted(label, key, step).await;
+            return self.build_uncommitted(label, parent, key, step).await;
         }
         let c = self.helper.json(&["check", &self.view, &key]).await?;
         // `commit: false`: a step an earlier run built here (and did not commit) is done, as
@@ -1424,11 +1425,11 @@ impl Stacks {
         if !self.commit && built_in_view(&c, parent) {
             // The parent is this view's own uncommitted build, not a layer to switch to: build
             // on the view as it is.
-            return self.build_uncommitted(label, key, step).await;
+            return self.build_uncommitted(label, parent, key, step).await;
         }
         self.helper.json(&["use", &self.view, parent]).await?;
         if !self.commit {
-            return self.build_uncommitted(label, key, step).await;
+            return self.build_uncommitted(label, parent, key, step).await;
         }
         // Dirty until the commit clears it: a step that changes the upper and then fails must
         // not leave the view recorded as clean on `parent`.
@@ -1486,6 +1487,7 @@ impl Stacks {
     async fn build_uncommitted<F, Fut>(
         &self,
         label: &str,
+        parent: &str,
         key: String,
         step: F,
     ) -> Result<StepResult>
@@ -1495,7 +1497,11 @@ impl Stacks {
     {
         self.uncommitted
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.helper.json(&["taint", &self.view]).await?;
+        // The step overwrites whatever later steps left on top of `parent`'s tree: those no
+        // longer name what the upper holds (config A, then B, then A again must not skip).
+        self.helper
+            .json(&["taint", &self.view, "--rebuild-on", parent])
+            .await?;
         step().await?;
         if !self.commit {
             // Recorded only once the step succeeded: a failed one left a partial tree.
@@ -1753,10 +1759,15 @@ esac
         assert_eq!(r.outcome, Outcome::Built);
         let calls = helper_call_lines(dir.path());
         assert!(!calls.iter().any(|c| c.starts_with("use ")), "{calls:?}");
-        assert!(
-            calls.contains(&format!("taint v --built {}", r.key)),
-            "{calls:?}"
-        );
+        // It overwrites the old L1's tree: the view forgets every step above L0 first, so a
+        // later return to the old L1 inputs builds again rather than skipping over this tree.
+        let forget = calls
+            .iter()
+            .position(|c| *c == format!("taint v --rebuild-on {k0}"));
+        let built = calls
+            .iter()
+            .position(|c| *c == format!("taint v --built {}", r.key));
+        assert!(forget.is_some() && forget < built, "{calls:?}");
     }
 
     /// The first `commit: false` run computes its keys before the lock has pins; the next run
@@ -1778,7 +1789,7 @@ esac
         s.alias_for_lock(&lock).await.unwrap();
         let calls = helper_call_lines(dir.path());
         assert!(
-            calls.contains(&format!("taint v --built {}", next[0].0)),
+            calls.contains(&format!("taint v --alias {}={}", next[0].0, next[0].1)),
             "{calls:?}"
         );
         assert!(!calls.iter().any(|c| c.starts_with("alias ")), "{calls:?}");
