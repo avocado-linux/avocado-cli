@@ -26,6 +26,10 @@ pub struct SignCommand {
     pub container_args: Option<Vec<String>>,
     /// Additional arguments to pass to DNF commands
     pub dnf_args: Option<Vec<String>>,
+    /// Skip stamp validation and writing, as `runtime sign` does
+    no_stamps: bool,
+    /// SDK container architecture for cross-arch emulation
+    sdk_arch: Option<String>,
     /// Pre-composed configuration to avoid reloading
     composed_config: Option<Arc<ComposedConfig>>,
 }
@@ -47,8 +51,22 @@ impl SignCommand {
             target,
             container_args,
             dnf_args,
+            no_stamps: false,
+            sdk_arch: None,
             composed_config: None,
         }
+    }
+
+    /// Set the no_stamps flag
+    pub fn with_no_stamps(mut self, no_stamps: bool) -> Self {
+        self.no_stamps = no_stamps;
+        self
+    }
+
+    /// Set the SDK container architecture
+    pub fn with_sdk_arch(mut self, sdk_arch: Option<String>) -> Self {
+        self.sdk_arch = sdk_arch;
+        self
     }
 
     /// Set pre-composed configuration to avoid reloading
@@ -104,6 +122,8 @@ impl SignCommand {
             self.container_args.clone(),
             self.dnf_args.clone(),
         )
+        .with_no_stamps(self.no_stamps)
+        .with_sdk_arch(self.sdk_arch.clone())
         .with_composed_config(composed);
 
         sign_cmd
@@ -209,6 +229,8 @@ impl SignCommand {
                 self.container_args.clone(),
                 self.dnf_args.clone(),
             )
+            .with_no_stamps(self.no_stamps)
+            .with_sdk_arch(self.sdk_arch.clone())
             .with_composed_config(Arc::clone(composed));
 
             sign_cmd
