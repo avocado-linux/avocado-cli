@@ -239,32 +239,38 @@ impl RunsOnContext {
 
         // Generate unique session ID for volume names
         let session_id = Uuid::new_v4().to_string()[..8].to_string();
-        let src_volume_name = format!("avocado-src-{session_id}");
-        let state_volume_name = format!("avocado-state-{session_id}");
 
-        // Create NFS-backed volumes on remote (use ControlMaster client)
-        print_info(
-            "Creating NFS volumes on remote host...",
-            OutputLevel::Normal,
-        );
-        let remote_vm =
-            RemoteVolumeManager::new(ssh_master.create_client(), container_tool.to_string());
+        // The context owns the NFS server container and ControlMaster from here
+        // on, so a failure below can tear them down through `teardown`; the
+        // remote volume names are recorded only once each volume exists.
+        let mut context = Self {
+            remote_host,
+            ssh_master: Some(ssh_master),
+            ssh,
+            nfs_server: Some(nfs_server),
+            nfs_port: port,
+            local_ip: local_ip.to_string(),
+            container_tool: container_tool.to_string(),
+            session_id,
+            remote_src_volume: None,
+            remote_state_volume: None,
+            #[cfg(unix)]
+            signing_tunnel: None,
+            #[cfg(unix)]
+            remote_helper_script: None,
+            verbose,
+        };
 
-        // Create source volume
-        remote_vm
-            .create_nfs_volume(&src_volume_name, &local_ip.to_string(), port, "/src")
-            .await
-            .with_context(|| {
-                format!("Failed to create NFS volume '{src_volume_name}' on remote")
-            })?;
-
-        // Create state volume
-        remote_vm
-            .create_nfs_volume(&state_volume_name, &local_ip.to_string(), port, "/state")
-            .await
-            .with_context(|| {
-                format!("Failed to create NFS volume '{state_volume_name}' on remote")
-            })?;
+        if let Err(e) = context.create_remote_volumes(port).await {
+            // Without this the privileged NFS container, its published port and
+            // any remote volume already created outlive the failed command.
+            if let Err(cleanup) = context.teardown().await {
+                print_warning_above(&format!(
+                    "Failed to clean up after a failed remote setup: {cleanup:#}"
+                ));
+            }
+            return Err(e);
+        }
 
         print_success("Remote NFS volumes ready.", OutputLevel::Normal);
         println!();
@@ -281,23 +287,46 @@ impl RunsOnContext {
         );
         println!();
 
-        Ok(Self {
-            remote_host,
-            ssh_master: Some(ssh_master),
-            ssh,
-            nfs_server: Some(nfs_server),
-            nfs_port: port,
-            local_ip: local_ip.to_string(),
-            container_tool: container_tool.to_string(),
-            session_id,
-            remote_src_volume: Some(src_volume_name),
-            remote_state_volume: Some(state_volume_name),
-            #[cfg(unix)]
-            signing_tunnel: None,
-            #[cfg(unix)]
-            remote_helper_script: None,
-            verbose,
-        })
+        Ok(context)
+    }
+
+    /// Create the NFS-backed source and state volumes on the remote host,
+    /// recording each name as soon as that volume exists.
+    async fn create_remote_volumes(&mut self, port: u16) -> Result<()> {
+        let src_volume_name = format!("avocado-src-{}", self.session_id);
+        let state_volume_name = format!("avocado-state-{}", self.session_id);
+
+        // Create NFS-backed volumes on remote (use ControlMaster client)
+        print_info(
+            "Creating NFS volumes on remote host...",
+            OutputLevel::Normal,
+        );
+        let master = self
+            .ssh_master
+            .as_ref()
+            .context("SSH ControlMaster is not running")?;
+        let remote_vm =
+            RemoteVolumeManager::new(master.create_client(), self.container_tool.clone());
+
+        // Create source volume
+        remote_vm
+            .create_nfs_volume(&src_volume_name, &self.local_ip, port, "/src")
+            .await
+            .with_context(|| {
+                format!("Failed to create NFS volume '{src_volume_name}' on remote")
+            })?;
+        self.remote_src_volume = Some(src_volume_name);
+
+        // Create state volume
+        remote_vm
+            .create_nfs_volume(&state_volume_name, &self.local_ip, port, "/state")
+            .await
+            .with_context(|| {
+                format!("Failed to create NFS volume '{state_volume_name}' on remote")
+            })?;
+        self.remote_state_volume = Some(state_volume_name);
+
+        Ok(())
     }
 
     /// Get the NFS port being used
