@@ -64,3 +64,6 @@ docs/_build/
 __pycache__/
 *.pyc
 /target-install/
+
+# Profiling output (contains home-directory paths)
+/prof/
