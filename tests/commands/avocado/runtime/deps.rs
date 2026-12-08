@@ -13,9 +13,19 @@ fn test_short_help() {
 }
 
 #[test]
-fn test_runtime_deps_for_target() {
+fn test_runtime_deps_unknown_runtime_fails() {
     let result =
         common::run_cli_in_temp_with_config(&["runtime", "deps", "x86_64-unknown-linux-gnu"]);
-    // May succeed or fail depending on configuration
-    common::assert_command_completes(&result);
+    assert_eq!(
+        result.exit_code, 1,
+        "stdout: {}\nstderr: {}",
+        result.stdout, result.stderr
+    );
+    assert!(
+        result.stderr.contains(
+            "Runtime 'x86_64-unknown-linux-gnu' (from CLI argument (--runtime)) is not defined. Available: default"
+        ),
+        "stderr: {}",
+        result.stderr
+    );
 }
