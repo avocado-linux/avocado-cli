@@ -1,73 +1,131 @@
-//! Guard: which commands run the feed preflight, and where.
+//! Behavior: which commands run the feed preflight, and before what.
 //!
 //! The preflight probes the configured feeds before the first download so a
-//! dead feed fails fast with one clear error instead of mid-fetch. Deleting the
-//! call from an installing command leaves the unit suite green, and moving it
-//! after `materialize_feeds` makes the Connect token mint happen before the
-//! probe. Passthrough commands (dnf, run) and `update` must stay free of it.
+//! dead feed fails fast with one clear error instead of mid-fetch. Each command
+//! below runs for real, through the recording fake `docker`, against a project
+//! whose plain feed points at a refused loopback port, beside a Connect feed
+//! (`org:`) with no credentials. The probe names the unreachable feed; a
+//! command that minted the Connect token first would fail with a feed-token
+//! error naming `repos.conn` instead. The recorded engine calls must be empty:
+//! the command stopped before any container started.
 //!
-//! The scan lives here rather than in a `mod tests` inside those files because
-//! the needle would then appear in the file it scans (same reason as
-//! `source_date_epoch_wiring.rs`).
+//! Passthrough commands (dnf, run) and `update` must stay free of the probe:
+//! they run against the same dead feed and must never print the probe error.
 //!
-//! ponytail: pins the call's spelling and order, not its effect. The effect is
-//! covered by the `preflight_feeds_once` unit tests in `utils::config`.
+//! `feed_preflight_behavior.rs` covers the same ordering with no engine on
+//! `PATH` at all; this file adds the engine-call and no-probe assertions.
 
-use std::fs;
-use std::path::PathBuf;
+#[path = "common/fake_engine.rs"]
+mod fake_engine;
 
-const CALL: &str = "preflight_feeds_once(";
-const MINT: &str = "materialize_feeds";
+use fake_engine::FakeEngine;
 
-/// (module, must_call, must_precede_materialize). Extend this table when a
-/// command gains or loses the preflight.
-const TABLE: &[(&str, bool, bool)] = &[
-    ("src/commands/ext/install.rs", true, true),
-    ("src/commands/runtime/install.rs", true, true),
-    ("src/commands/rootfs/install.rs", true, true),
-    ("src/commands/initramfs/install.rs", true, true),
-    ("src/commands/install.rs", true, false),
-    ("src/commands/sdk/install.rs", true, false),
-    ("src/commands/fetch.rs", true, true),
-    ("src/commands/ext/fetch.rs", true, true),
-    ("src/commands/sdk/dnf.rs", false, false),
-    ("src/commands/runtime/dnf.rs", false, false),
-    ("src/commands/ext/dnf.rs", false, false),
-    ("src/commands/sdk/run.rs", false, false),
-    ("src/commands/update.rs", false, false),
-];
+const CONFIG: &str = "default_target: qemux86-64
+distro:
+  release: 2026
+  feeds: [conn, local]
+repos:
+  conn:
+    org: acme
+  local:
+    url: http://127.0.0.1:9/feed
+sdk:
+  image: test-image
+runtimes:
+  default:
+    target: qemux86-64
+extensions:
+  app:
+    version: '1.0.0'
+    source:
+      type: package
+      version: '*'
+";
 
-/// The module's code with comment lines removed, so a needle inside a comment
-/// (a commented-out call, a doc line naming `materialize_feeds`) cannot satisfy
-/// or move the checks below.
-fn source(relative: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative);
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
-    text.lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n")
+const PROBE_ERROR: &str = "feed 'local': cannot connect to http://127.0.0.1:9/feed";
+
+/// Run `avocado --offline --no-stamps <args>` in a fresh project; return the
+/// exit success flag, combined output and the number of recorded engine calls.
+fn run(args: &[&str]) -> (bool, String, usize) {
+    let engine = FakeEngine::new();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("avocado.yaml"), CONFIG).unwrap();
+    let mut argv = vec!["--no-stamps"];
+    argv.extend_from_slice(args);
+    let out = engine
+        .command(env!("CARGO_BIN_EXE_avocado"), &argv)
+        .env("AVOCADO_REPO_URL", "http://127.0.0.1:9")
+        .current_dir(project.path())
+        .output()
+        .expect("run avocado");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text, engine.calls().len())
 }
 
 #[test]
-fn preflight_wiring_matches_table() {
-    for (module, must_call, before_mint) in TABLE {
-        let src = source(module);
-        let call = src.find(CALL);
-        if *must_call {
-            let call = call.unwrap_or_else(|| panic!("{module} must call {CALL}"));
-            if *before_mint {
-                let mint = src
-                    .find(MINT)
-                    .unwrap_or_else(|| panic!("{module} must call {MINT}"));
-                assert!(
-                    call < mint,
-                    "{module}: {CALL} must come before {MINT} so the probe runs before the Connect mint"
-                );
-            }
-        } else {
-            assert!(call.is_none(), "{module} must not call {CALL}");
-        }
+fn installing_and_fetching_commands_stop_at_the_probe() {
+    let commands: &[&[&str]] = &[
+        &["ext", "fetch"],
+        &["fetch"],
+        &["ext", "install"],
+        &["install"],
+        &["sdk", "install"],
+        &["runtime", "install"],
+        &["rootfs", "install"],
+        &["initramfs", "install"],
+    ];
+    for args in commands {
+        let name = args.join(" ");
+        let (ok, text, calls) = run(args);
+        assert!(
+            !ok,
+            "`avocado {name}` succeeded against a dead feed:\n{text}"
+        );
+        assert!(
+            text.contains(PROBE_ERROR),
+            "`avocado {name}` did not stop at the probe:\n{text}"
+        );
+        assert!(
+            !text.contains("repos.conn") && !text.contains("feed-token"),
+            "`avocado {name}` minted the Connect token before the probe:\n{text}"
+        );
+        assert_eq!(
+            calls, 0,
+            "`avocado {name}` started a container before the probe:\n{text}"
+        );
     }
+}
+
+#[test]
+fn passthrough_commands_and_update_do_not_probe() {
+    // dnf and run reach the Connect mint (the private feed has no login) and
+    // never the probe; `update` rewrites the lock and touches no feed at all.
+    let minting: &[&[&str]] = &[
+        &["sdk", "dnf", "--", "--version"],
+        &["runtime", "dnf", "-r", "default", "--", "--version"],
+        &["ext", "dnf", "-e", "app", "--", "--version"],
+        &["sdk", "run", "--", "true"],
+    ];
+    for args in minting {
+        let name = args.join(" ");
+        let (ok, text, _) = run(args);
+        assert!(!ok, "`avocado {name}` succeeded without a login:\n{text}");
+        assert!(
+            text.contains("repos.conn"),
+            "`avocado {name}` did not reach the feed mint:\n{text}"
+        );
+        assert!(
+            !text.contains("cannot connect to"),
+            "`avocado {name}` ran the feed probe:\n{text}"
+        );
+    }
+    let (_, text, _) = run(&["update"]);
+    assert!(
+        !text.contains("cannot connect to"),
+        "`avocado update` ran the feed probe:\n{text}"
+    );
 }

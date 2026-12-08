@@ -7,6 +7,12 @@
 //! pieces. This keeps a build from quietly growing provisioning work and a
 //! provision from depending on build-only state.
 //!
+//! Source scan, deliberately: the rule is structural (which modules may name
+//! these functions), not behavioral. A behavior test would need a full
+//! build-capable SDK container to observe that `build` never renders a var
+//! image, and it would pass for any future caller it does not happen to run.
+//! The call-site allowlist covers every command at once.
+//!
 //! If this fails: call `ProvisionCommand` (or `RuntimeProvisionCommand`)
 //! instead of the function named below. Don't add an exemption.
 
