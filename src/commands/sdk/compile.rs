@@ -104,7 +104,7 @@ pub struct SdkCompileCommand {
     pub sdk_arch: Option<String>,
     /// Working directory for compile scripts (container path).
     /// If set, scripts are executed from this directory instead of /opt/src.
-    /// Used for remote extensions where scripts are in $AVOCADO_PREFIX/includes/<ext>/
+    /// Used for remote extensions where scripts are in $AVOCADO_PREFIX/includes/`<ext>`/
     pub workdir: Option<String>,
     /// Under `ext build`: every extension that names the section, the
     /// calling extension first, each node resolved for the target as `ext
