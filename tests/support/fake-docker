@@ -15,13 +15,19 @@
 #     stdin   everything piped to the call (empty when stdin is a terminal)
 #
 # Rules: $FAKE_DOCKER_DIR/rules (optional), one rule per line, TAB-separated:
-#     PREFIX <TAB> EXIT <TAB> STDOUT_FILE [<TAB> STDERR_FILE]
+#     PREFIX <TAB> EXIT <TAB> STDOUT_FILE [<TAB> STDERR_FILE [<TAB> NEEDLE]]
 #   PREFIX       space-separated leading arguments, e.g. `volume create` or
 #                `run`; a rule matches when the call's arguments equal PREFIX or
 #                start with PREFIX followed by a space. First match wins.
 #   EXIT         exit status returned to the caller.
 #   STDOUT_FILE  file under $FAKE_DOCKER_DIR whose bytes go to stdout, or `-`.
 #   STDERR_FILE  same for stderr; omitted or `-` for none.
+#   NEEDLE       optional literal substring (no TAB or newline); when set, the
+#                rule also requires the call's arguments or stdin to contain it,
+#                so a test can fail one script among the many `run` calls that
+#                share a prefix. Omitted or `-` for no extra condition. Write
+#                `-` for an unused STDOUT_FILE or STDERR_FILE before a NEEDLE:
+#                an empty field between TABs would be collapsed by `read`.
 # With no matching rule the call exits 0; `run -d ...` prints a fake container
 # id on stdout, anything else prints nothing.
 set -eu
@@ -54,12 +60,22 @@ fi
 joined=$*
 tab=$(printf '\t')
 if [ -f "$dir/rules" ]; then
-  while IFS=$tab read -r prefix code out err || [ -n "$prefix" ]; do
+  while IFS=$tab read -r prefix code out err needle || [ -n "$prefix" ]; do
     [ -n "$prefix" ] || continue
     case $joined in
       "$prefix" | "$prefix "*) ;;
       *) continue ;;
     esac
+    if [ -n "${needle:-}" ] && [ "$needle" != "-" ]; then
+      hit=0
+      case $joined in
+        *"$needle"*) hit=1 ;;
+      esac
+      if [ "$hit" = 0 ] && grep -qF -- "$needle" "$call/stdin"; then
+        hit=1
+      fi
+      [ "$hit" = 1 ] || continue
+    fi
     if [ -n "${out:-}" ] && [ "$out" != "-" ]; then
       cat "$dir/$out"
     fi
