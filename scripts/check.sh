@@ -44,16 +44,6 @@ skipped() { # skipped NAME: is NAME listed in CHECK_SKIP
   return 1
 }
 
-# devtool-debt: removes a stale .avocado-state before each test run.
-# Ceiling: any other test that leaves state in the crate root.
-# Upgrade trigger: task 2.2 runs the CLI from a tempdir cwd; delete these lines then.
-clear_stale_state() {
-  if [[ -e "$ROOT/.avocado-state" ]]; then
-    rm -f "$ROOT/.avocado-state"
-    echo "removed stale $ROOT/.avocado-state"
-  fi
-}
-
 # run NAME CMD...: execute one check; its own stdout and stderr go to files.
 run() {
   local name=$1 rc
@@ -94,9 +84,7 @@ report() {
 
 run fmt cargo fmt --all -- --check
 run clippy scripts/test-sandbox.sh cargo clippy --locked --all-targets --all-features -- -D warnings
-clear_stale_state
 run test scripts/test-sandbox.sh cargo test --locked
-clear_stale_state
 run coverage scripts/coverage-production.sh
 
 report
