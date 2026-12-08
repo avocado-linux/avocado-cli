@@ -1356,6 +1356,9 @@ case "$*" in
     if [ -e "{d}/labels/$3" ]; then cat "{d}/labels/$3"; fi
     exit 0 ;;
   "info "*) echo /fake-docker; exit 0 ;;
+  "image inspect"*) if [ -e "{d}/helper_image" ]; then exit 0; fi; exit 1 ;;
+  "image ls"*) exit 0 ;;
+  *"--entrypoint cat"*) cat "{d}/daemon_mountinfo" 2>/dev/null; exit 0 ;;
   "run "*) if [ -e "{d}/helper_fails" ]; then exit 1; fi; echo '{{}}'; exit 0 ;;
   *"name=avocado-explorer-"*) cat "{d}/explorers"; exit 0 ;;
   ps*)
@@ -1485,8 +1488,39 @@ exit 0
         fn helper_calls(&self) -> usize {
             self.calls()
                 .lines()
-                .filter(|l| l.starts_with("run "))
+                .filter(|l| l.starts_with("run ") && !l.contains("--entrypoint cat"))
                 .count()
+        }
+
+        /// A stacks helper image is on the daemon, and from a container the
+        /// volume shows `mounts` (view mount points) inside it.
+        fn daemon_shows(&self, mounts: &[&str]) {
+            fs::write(self.dir.path().join("helper_image"), "").unwrap();
+            let info: String = mounts
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    format!(
+                        "{} 1 0:{i} / /avocado-volume/{m} rw - overlay overlay rw\n",
+                        100 + i
+                    )
+                })
+                .collect();
+            fs::write(
+                self.dir.path().join("daemon_mountinfo"),
+                format!("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n{info}"),
+            )
+            .unwrap();
+        }
+
+        /// Stacks are off (or were never configured), and this process cannot
+        /// see the mounts where docker runs (avocado-vm on macOS).
+        fn with_stacks_off_on_a_vm(&self) -> &Self {
+            crate::utils::stacks::set_test_host(
+                &self.dir.path().join("docker").display().to_string(),
+                crate::utils::stacks::TestHost::default(),
+            );
+            self
         }
 
         fn volume_rm_calls(&self) -> usize {
@@ -1682,6 +1716,7 @@ exit 0
         // The helper can still drop it: dropped, then removed.
         let tool = FakeTool::new(&[], &[], 0);
         tool.with_stacks_unreachable();
+        tool.daemon_shows(&[]);
         tool.listed_volume("avo-x", &project.path().display().to_string());
         tool.manager().remove_volume("avo-x").await.unwrap();
         assert_eq!(tool.helper_calls(), 1, "{}", tool.calls());
@@ -1709,6 +1744,46 @@ exit 0
         tool.manager().remove_volume("avo-x").await.unwrap();
         assert_eq!(tool.helper_calls(), 0, "{}", tool.calls());
         assert_eq!(tool.volume_rm_calls(), 1);
+    }
+
+    /// The project the volume's label names is not found (the checkout
+    /// moved), stacks are off, and avocado-vm still has a view mounted inside
+    /// the volume. Nothing here says the project is on stacks, so the check
+    /// is on the docker host itself: the removal is refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_view_still_mounted_where_docker_runs_refuses_the_removal() {
+        let tool = FakeTool::new(&[], &[], 0);
+        tool.with_stacks_off_on_a_vm();
+        tool.listed_volume("avo-x", "/moved/away");
+        tool.daemon_shows(&["qemux86-64"]);
+        let err = tool.manager().remove_volume("avo-x").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("/avocado-volume/qemux86-64"),
+            "{err:#}"
+        );
+        assert_eq!(tool.volume_rm_calls(), 0, "{}", tool.calls());
+
+        // Stacks on, but at another root than the one that mounted the view: its `drop`
+        // finds nothing, and the view is still there.
+        let tool = FakeTool::new(&[], &[], 0);
+        tool.with_stacks();
+        tool.daemon_shows(&["qemux86-64"]);
+        tool.manager().remove_volume("avo-x").await.unwrap_err();
+        assert_eq!(tool.helper_calls(), 1, "{}", tool.calls());
+        assert_eq!(tool.volume_rm_calls(), 0, "{}", tool.calls());
+
+        // Nothing mounted: removed. With no stacks image on the daemon (stacks never used
+        // there), nothing is checked and the volume goes as it always did.
+        for shows in [true, false] {
+            let tool = FakeTool::new(&[], &[], 0);
+            tool.with_stacks_off_on_a_vm();
+            if shows {
+                tool.daemon_shows(&[]);
+            }
+            tool.manager().remove_volume("avo-x").await.unwrap();
+            assert_eq!(tool.volume_rm_calls(), 1, "{}", tool.calls());
+        }
     }
 
     /// A volume that is already gone still counts as removed (ENG-2761).

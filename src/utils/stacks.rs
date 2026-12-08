@@ -821,45 +821,141 @@ pub async fn drop_volume_views(tool: &str, volume: &str) -> Result<Vec<String>> 
             .unwrap_or_default()
     };
     let drop_args = ["drop", "--prefix", &format!("{volume}-")];
+    let mut views = Vec::new();
+    let mut helper_error = None;
+    let mut on_stacks = None;
     if let Some(root) = active_root(tool).await {
         let h = Helper::new(tool, &root, &settings()?);
         let r = h
             .json(&drop_args)
             .await
             .with_context(|| format!("drop the stack views of {volume}"))?;
-        return Ok(dropped(r));
-    }
-    let on_stacks = volume_project_on_stacks(tool, volume).await;
-    let mut helper_error = None;
-    if on_stacks == Some(true) {
-        if let Some(root) = configured_root(tool) {
-            let h = Helper::new(tool, &root, &settings().unwrap_or_default());
-            match h.json(&drop_args).await {
-                Ok(r) => return Ok(dropped(r)),
-                Err(e) => helper_error = Some(format!("{e:#}")),
+        views = dropped(r);
+    } else {
+        let p = volume_project_on_stacks(tool, volume).await;
+        on_stacks = Some(p);
+        if p == Some(true) {
+            if let Some(root) = configured_root(tool) {
+                let h = Helper::new(tool, &root, &settings().unwrap_or_default());
+                match h.json(&drop_args).await {
+                    Ok(r) => views = dropped(r),
+                    Err(e) => helper_error = Some(format!("{e:#}")),
+                }
             }
         }
     }
-    let mounted = mounts_inside_volume(volume);
-    if !mounted.is_empty() {
-        bail!(
-            "volume {volume} has stack views mounted ({}) but stacks cannot run here \
-             now (see `avocado stack config`); fix that so they can be dropped first",
-            mounted.join(", ")
-        );
+    // Whatever was dropped, nothing may still be mounted inside the volume where docker runs:
+    // a view mounted from another stacks root, or one whose project the volume's label no
+    // longer finds (the checkout moved), would be deleted through.
+    let remaining = if daemon_mounts_visible(tool) {
+        Some(mounts_inside_volume(volume))
+    } else {
+        mounts_on_daemon(tool, volume).await
+    };
+    match remaining {
+        Some(m) if !m.is_empty() => bail!(
+            "volume {volume} still has stack views mounted inside it where docker runs ({}){}. \
+             Removing it would delete through them. Fix stacks so they can be dropped \
+             (`avocado stack config` checks again; turn them back on, at the root that mounted \
+             them) and retry, or restart avocado-vm (or the docker host), which unmounts them.",
+            m.join(", "),
+            helper_error
+                .map(|e| format!("; stacks could not drop them: {e}"))
+                .unwrap_or_default()
+        ),
+        Some(_) => Ok(views),
+        None => {
+            let on_stacks = match on_stacks {
+                Some(p) => p,
+                None => volume_project_on_stacks(tool, volume).await,
+            };
+            if on_stacks == Some(true) {
+                bail!(
+                    "volume {volume} holds this project's stack view, which may still be mounted \
+                     where docker runs, and stacks cannot drop it now{}. Removing the volume \
+                     would delete through the view. Fix stacks (`avocado stack config` checks \
+                     again; turn them back on if they are off) and retry. If nothing can have \
+                     mounted the view since (avocado-vm or the docker host restarted), remove \
+                     the volume by hand with `{tool} volume rm {volume}` and delete the \
+                     project's .avocado-state.",
+                    helper_error.map(|e| format!(" ({e})")).unwrap_or_default()
+                );
+            }
+            Ok(views)
+        }
     }
-    if on_stacks == Some(true) && !daemon_mounts_visible(tool) {
-        bail!(
-            "volume {volume} holds this project's stack view, which may still be mounted where \
-             docker runs, and stacks cannot drop it now{}. Removing the volume would delete \
-             through the view. Fix stacks (`avocado stack config` checks again; turn them back \
-             on if they are off) and retry. If nothing can have mounted the view since \
-             (avocado-vm or the docker host restarted), remove the volume by hand with \
-             `{tool} volume rm {volume}` and delete the project's .avocado-state.",
-            helper_error.map(|e| format!(" ({e})")).unwrap_or_default()
-        );
+}
+
+/// Mount points inside `volume` as the docker host sees them, read from a container that
+/// mounts it (volume mounts carry the mounts below them). `None` when no stacks helper image
+/// is on the daemon to read with: then no stacks helper can have mounted views there either,
+/// unless its image was removed since.
+async fn mounts_on_daemon(tool: &str, volume: &str) -> Option<Vec<String>> {
+    let image = probe_image(tool).await?;
+    let name = format!("avocado-mountcheck-{}", uuid::Uuid::new_v4());
+    let o = crate::utils::engine::command(tool)
+        .args([
+            "run",
+            "--name",
+            &name,
+            "--pull=never",
+            "--network=none",
+            "-v",
+            &format!("{volume}:/avocado-volume:ro"),
+            "--entrypoint",
+            "cat",
+            &image,
+            "/proc/self/mountinfo",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await;
+    // Not `--rm`: that removal can finish after `run` returns, and the volume would read as
+    // in use. `rm` returns once the container is gone.
+    let _ = crate::utils::engine::command(tool)
+        .args(["rm", "-f", &name])
+        .output()
+        .await;
+    let o = o.ok().filter(|o| o.status.success())?;
+    Some(
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|l| l.split(' ').nth(4))
+            .filter(|m| m.starts_with("/avocado-volume/"))
+            .map(String::from)
+            .collect(),
+    )
+}
+
+/// A stacks helper image already on the daemon: the configured one, else any tag of the
+/// published one (an older CLI's). Never pulled: this only reads what is there.
+async fn probe_image(tool: &str) -> Option<String> {
+    let configured = settings().unwrap_or_default().helper_image();
+    let present = crate::utils::engine::command(tool)
+        .args(["image", "inspect", &configured])
+        .output()
+        .await
+        .is_ok_and(|o| o.status.success());
+    if present {
+        return Some(configured);
     }
-    Ok(Vec::new())
+    let o = crate::utils::engine::command(tool)
+        .args([
+            "image",
+            "ls",
+            "--format",
+            "{{.Repository}}:{{.Tag}}",
+            "ghcr.io/avocado-linux/avocado-stacks",
+        ])
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())?;
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.ends_with(":<none>"))
+        .map(String::from)
 }
 
 /// The configured stacks root, whether or not stacks can run here.
