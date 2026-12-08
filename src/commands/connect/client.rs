@@ -2230,9 +2230,15 @@ mod tests {
             cfg.default_profile, "dev",
             "a second login keeps the default"
         );
+        cfg.upsert_profile("zulu", profile_at("https://onprem", "z"));
         assert!(cfg.remove_profile("dev"));
-        assert_eq!(cfg.default_profile, "bethlehem");
+        assert_eq!(
+            cfg.default_profile, "bethlehem",
+            "the first remaining profile by name, not the last or HashMap order"
+        );
         assert!(cfg.remove_profile("bethlehem"));
+        assert_eq!(cfg.default_profile, "zulu");
+        assert!(cfg.remove_profile("zulu"));
         cfg.upsert_profile("default", profile_at("https://connect.example", "p"));
         assert_eq!(cfg.default_profile, "default");
         assert_eq!(cfg.resolve_profile(None, None).unwrap().0, "default");
