@@ -153,6 +153,7 @@ name = "avocado-cli"
 version = "1.2.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
  "base64",
  "blake3",
