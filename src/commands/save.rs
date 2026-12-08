@@ -88,7 +88,8 @@ impl SaveCommand {
         })?;
         // After a reboot or an avocado-vm restart nothing has remounted the views yet, and the
         // archive would hold an empty SDK.
-        crate::utils::stacks::mount_views_for_read(&self.container_tool, &volume_state).await?;
+        crate::utils::stacks::mount_views_for_read(&self.container_tool, &volume_state, &target)
+            .await?;
 
         if self.verbose {
             print_info(

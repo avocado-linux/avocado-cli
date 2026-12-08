@@ -93,7 +93,8 @@ impl ProfilesListCommand {
         };
 
         if let Err(e) =
-            crate::utils::stacks::mount_views_for_read(&volume.container_tool, &volume).await
+            crate::utils::stacks::mount_views_for_read(&volume.container_tool, &volume, &target)
+                .await
         {
             return self.bail_unavailable(Some(&target), &format!("{e:#}"));
         }

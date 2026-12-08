@@ -739,10 +739,12 @@ pub async fn remount_volume_views(tool: &str, volume: &str, on_stacks: bool) -> 
 /// Before a command reads a project's volume directly (`save`, `profiles`), not through
 /// `get_or_create_volume`: put its stack views back (a reboot or an avocado-vm restart drops
 /// the mounts), or fail when they cannot be, since the volume's own directory would read as an
-/// empty SDK.
+/// empty SDK. A remount that found nothing to mount is not enough (the stacks root moved since,
+/// say): the helper must report `target`'s view mounted.
 pub async fn mount_views_for_read(
     tool: &str,
     state: &crate::utils::volume::VolumeState,
+    target: &str,
 ) -> Result<()> {
     if !state.stacks {
         return Ok(());
@@ -754,7 +756,26 @@ pub async fn mount_views_for_read(
              (`avocado stack config` checks again)."
         );
     }
-    remount_volume_views(tool, &state.volume_name, true).await
+    remount_volume_views(tool, &state.volume_name, true).await?;
+    let root = active_root(tool).await.unwrap_or_default();
+    let view = view_name(&state.volume_name, target)?;
+    let c = Helper::new(tool, &root, &settings().unwrap_or_default())
+        .json(&["check", &view, "-"])
+        .await
+        .with_context(|| format!("check that stack view {view} is mounted"))?;
+    if c["mounted"].as_bool() != Some(true) {
+        bail!(
+            "this project's SDK lives in stack view {view}, which the stacks at {root} {}, so \
+             its SDK would read as empty. Point stacks back at the root that holds it, or run \
+             `avocado clean` and install again.",
+            if c["current"].is_null() {
+                "do not hold"
+            } else {
+                "could not mount"
+            }
+        );
+    }
+    Ok(())
 }
 
 /// Before a plain install into a project whose SDK lives in a stack view: refuse when stacks
@@ -1954,12 +1975,51 @@ esac
         let mut state =
             crate::utils::volume::VolumeState::new(dir.path().to_path_buf(), s.helper.tool.clone());
         state.stacks = true;
-        mount_views_for_read(&s.helper.tool, &state).await.unwrap();
-        assert!(
-            helper_call_lines(dir.path()).contains(&format!("remount {}-", state.volume_name)),
-            "{:?}",
-            helper_call_lines(dir.path())
+        std::fs::write(
+            dir.path().join("check.json"),
+            r#"{"current":"l1","canonical":"x","ancestors":[],"mounted":true}"#,
+        )
+        .unwrap();
+        mount_views_for_read(&s.helper.tool, &state, "qemux86-64")
+            .await
+            .unwrap();
+        let calls = helper_call_lines(dir.path());
+        let remount = calls
+            .iter()
+            .position(|c| *c == format!("remount {}-", state.volume_name));
+        let check = calls
+            .iter()
+            .position(|c| *c == format!("check {}-qemux86-64 -", state.volume_name));
+        assert!(remount.is_some() && remount < check, "{calls:?}");
+    }
+
+    /// After a restart with stacks at another root, the remount succeeds with nothing to
+    /// mount. `save` must not take that as the view being there and archive an empty SDK.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_direct_read_needs_the_targets_view_mounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fake_stacks(dir.path(), false, Vec::new());
+        set_test_host(
+            &s.helper.tool,
+            TestHost {
+                active: Some("/other-stacks".into()),
+                ..Default::default()
+            },
         );
+        let mut state =
+            crate::utils::volume::VolumeState::new(dir.path().to_path_buf(), s.helper.tool.clone());
+        state.stacks = true;
+        // The other root holds no record of the view.
+        std::fs::write(
+            dir.path().join("check.json"),
+            r#"{"current":null,"canonical":"x","ancestors":[],"mounted":false}"#,
+        )
+        .unwrap();
+        let err = mount_views_for_read(&s.helper.tool, &state, "qemux86-64")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("do not hold"), "{err:#}");
     }
 
     #[test]
