@@ -2360,21 +2360,23 @@ if [ -n "${AVOCADO_FEEDS_DIR:-}" ] && [ -r "${AVOCADO_FEEDS_DIR}/distro.auth" ];
     cat > "$_auth_dir/dnf" <<'AVOCADO_DNF_WRAPPER'
 #!/bin/sh
 # dnf with the private distro feed's credential on the distro's own repos.
-umask 077
+# The credential never reaches an argv (awk reads it from the file), and only
+# the copies get the private umask; dnf runs with the caller's.
 d=$(dirname "$0")
-{ read -r u; read -r p; } < "$d/auth"
-mirror() {
+mirror() (
+    umask 077
     rm -rf "$2"; mkdir -p "$2"
     for f in "$1"/*.repo; do
         [ -e "$f" ] || continue
-        awk -v u="$u" -v p="$p" '
+        awk -v a="$d/auth" '
+            BEGIN { getline u < a; getline p < a; close(a) }
             function flush() { if (sec && auth) { print "username=" u; print "password=" p } }
             /^[ \t]*\[/ { flush(); sec = 1; auth = 0; print; next }
             /^[ \t]*baseurl[ \t]*=/ && (index($0, "$repo_url") || index($0, "${repo_url}")) { auth = 1 }
             { print }
             END { flush() }' "$f" > "$2/${f##*/}"
     done
-}
+)
 n=0
 first=1
 for a do
@@ -4691,7 +4693,7 @@ distro:
         let fake = bin.join("dnf");
         fs::write(
             &fake,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$OUT/argv\"\n\
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$OUT/argv\"\numask > \"$OUT/umask\"\n\
              for a do case \"$a\" in --setopt=reposdir=*)\n\
                rest=\"${a#--setopt=reposdir=},\"\n\
                while [ -n \"$rest\" ]; do d=\"${rest%%,*}\"; rest=\"${rest#*,}\"\n\
@@ -4699,16 +4701,27 @@ distro:
                done;; esac; done > \"$OUT/repos\"\n",
         )
         .unwrap();
+        // An awk that records its argv, which `ps` would show, before running
+        // the real one.
+        let awk_shim = bin.join("awk");
+        fs::write(
+            &awk_shim,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$OUT/awk_argv\"\nexec \"$REAL_AWK\" \"$@\"\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+            for f in [&fake, &awk_shim] {
+                fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         if with_auth {
             write_distro_auth(&feeds, &("key".into(), MINTED_TOKEN.into())).unwrap();
         }
         let script = format!(
-            "PATH={bin}:$PATH; OUT={out}; export OUT\n\
+            "umask 022; REAL_AWK=$(command -v awk); export REAL_AWK\n\
+             PATH={bin}:$PATH; OUT={out}; export OUT\n\
              DNF_SDK_HOST=\"dnf --releasever=2026 --best \"\n\
              DNF_SDK_HOST_PREFIX={host}; DNF_SDK_TARGET_PREFIX={target}; AVOCADO_FEEDS_DIR={feeds}\n\
              {FEEDS_SETUP_SNIPPET}\n\
@@ -4772,8 +4785,18 @@ distro:
         let (argv, repos) = run_dnf_through_snippet(tmp.path(), true, &args);
         let host_var = fs::read_to_string(tmp.path().join("host_var")).unwrap();
 
-        // Nothing secret on the command line or in the exported variable.
+        // Nothing secret on any command line (dnf's, or awk's while it writes
+        // the copies) or in the exported variable.
         assert!(!argv.contains(MINTED_TOKEN), "{argv}");
+        let awk_argv = fs::read_to_string(tmp.path().join("awk_argv")).unwrap();
+        assert!(!awk_argv.is_empty(), "the awk shim ran");
+        assert!(!awk_argv.contains(MINTED_TOKEN), "{awk_argv}");
+        // dnf runs with the caller's umask, so the sysroot directories it
+        // creates stay 0755; only the credential copies are private.
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("umask")).unwrap().trim(),
+            "0022"
+        );
         assert!(!host_var.contains(MINTED_TOKEN), "{host_var}");
         assert!(argv.contains("--releasever=2026\n"), "{argv}");
         assert!(argv.ends_with("install\nfoo\n"), "{argv}");
