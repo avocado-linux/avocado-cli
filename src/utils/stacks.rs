@@ -960,6 +960,18 @@ async fn probe_image(tool: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// The helper for the configured stacks, whether or not they can run here (`avocado stack`
+/// works on them either way), or `None` when none are configured.
+pub fn configured_helper(tool: &str) -> Result<Option<Helper>> {
+    #[cfg(test)]
+    if let Some(h) = test_host(tool) {
+        return Ok(h
+            .configured
+            .map(|r| Helper::new(tool, &r, &Settings::default())));
+    }
+    Helper::configured(tool)
+}
+
 /// The configured stacks root, whether or not stacks can run here.
 fn configured_root(tool: &str) -> Option<String> {
     #[cfg(test)]

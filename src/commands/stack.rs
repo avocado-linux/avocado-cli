@@ -158,7 +158,7 @@ impl StackCommand {
     }
 
     fn helper(&self) -> Result<Helper> {
-        match Helper::configured(&self.container_tool)? {
+        match crate::utils::stacks::configured_helper(&self.container_tool)? {
             Some(h) => Ok(h),
             None => bail!(
                 "stacks are not configured. Set `stacks.root` in {} (see `avocado stack config`)",
@@ -250,6 +250,13 @@ impl StackCommand {
         err.contains("no such volume").then_some(false)
     }
 
+    /// The containers holding `volume`. Dropping a view unmounts it only in the helper's
+    /// namespace and deletes its upper: a build or `sdk run` with its own copy of the mount
+    /// would lose its tree mid-run.
+    async fn holders(&self, volume: &str) -> Result<Vec<String>> {
+        crate::utils::volume::containers_holding(&self.container_tool, volume).await
+    }
+
     /// Drop views whose project or volume is gone (a project deleted without `avocado clean`,
     /// a volume removed by hand). Their layers then become reclaimable by `gc`.
     pub async fn prune(&self, dry_run: bool) -> Result<()> {
@@ -299,6 +306,20 @@ impl StackCommand {
                 state_volume.as_deref(),
             );
             let Some(reason) = reason else { continue };
+            if volume_exists && !dry_run {
+                let held = self.holders(&volume).await?;
+                if !held.is_empty() {
+                    print_info(
+                        &format!(
+                            "keeping view {name} ({reason}): volume {volume} is in use by \
+                             container(s) {}",
+                            held.join(", ")
+                        ),
+                        OutputLevel::Normal,
+                    );
+                    continue;
+                }
+            }
             print_info(
                 &format!(
                     "{} view {name} ({}): {reason}",
@@ -359,6 +380,19 @@ impl StackCommand {
             print_info("No stack views for this project.", OutputLevel::Normal);
             return Ok(());
         }
+        if !dry_run {
+            let held = self.holders(&state.volume_name).await?;
+            if !held.is_empty() {
+                bail!(
+                    "volume {} is in use by container(s) {}: an avocado command (a build, an \
+                     `sdk run` shell) is using this project's SDK, and dropping its view would \
+                     delete the tree under it. Wait for it to finish (or stop those containers) \
+                     and retry.",
+                    state.volume_name,
+                    held.join(", ")
+                );
+            }
+        }
         for v in &mine {
             let name = v["name"].as_str().unwrap_or("");
             print_info(
@@ -388,6 +422,35 @@ impl StackCommand {
                  reinstalls its SDK next time. Re-run with --yes to proceed",
                 r["root"].as_str().unwrap_or(""),
                 bytes(&r["total_bytes"])
+            );
+        }
+        let mut busy = Vec::new();
+        let mut volumes: Vec<String> = r["views"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| {
+                let name = v["name"].as_str().unwrap_or("");
+                v["meta"]["volume"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| (name.len() > 40).then(|| name[..40].to_string()))
+            })
+            .collect();
+        volumes.sort();
+        volumes.dedup();
+        for volume in &volumes {
+            let held = self.holders(volume).await?;
+            if !held.is_empty() {
+                busy.push(format!("{volume} ({})", held.join(", ")));
+            }
+        }
+        if !busy.is_empty() {
+            bail!(
+                "project volumes are in use: {}. Destroying stacks would delete the SDK trees \
+                 under those containers. Wait for them to finish (or stop them) and retry.",
+                busy.join("; ")
             );
         }
         h.json(&["destroy"]).await?;
@@ -486,6 +549,132 @@ fn drop_selects(name: &str, prefix: &str, exact: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A stand-in docker: the stacks helper answers `report` with `views` and logs its other
+    /// subcommands; `ps` lists `holders` for every volume; `volume inspect` finds every volume.
+    #[cfg(unix)]
+    fn fake_docker(dir: &Path, views: Value, holders: &[&str]) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            dir.join("report.json"),
+            json!({"views": views, "root": "/stacks", "total_bytes": 0}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("holders"), holders.join("\n")).unwrap();
+        let d = dir.display();
+        let script = format!(
+            r#"#!/bin/sh
+case "$1" in
+  info) echo /fake; exit 0 ;;
+  ps) cat '{d}/holders'; exit 0 ;;
+  volume) exit 0 ;;
+  run) ;;
+  *) exit 0 ;;
+esac
+while [ "$1" != --root ]; do shift; done
+shift 2
+echo "$*" >> '{d}/calls'
+case "$1" in
+  report) cat '{d}/report.json' ;;
+  *) echo '{{}}' ;;
+esac
+"#
+        );
+        let tool = dir.join("docker");
+        std::fs::write(&tool, script).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        const ETXTBSY: i32 = 26;
+        for _ in 0..100 {
+            match std::process::Command::new(&tool).arg("info").output() {
+                Err(e) if e.raw_os_error() == Some(ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                r => {
+                    r.unwrap();
+                    break;
+                }
+            }
+        }
+        let tool = tool.display().to_string();
+        crate::utils::stacks::set_test_host(
+            &tool,
+            crate::utils::stacks::TestHost {
+                configured: Some("/stacks".into()),
+                ..Default::default()
+            },
+        );
+        tool
+    }
+
+    #[cfg(unix)]
+    fn helper_calls(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.split_whitespace().next().unwrap_or("").to_string())
+            .collect()
+    }
+
+    /// Dropping a view unmounts it only in the helper's namespace and deletes its upper: a
+    /// build holding the project's volume would lose its SDK tree mid-run. `stack drop`,
+    /// `prune` and `destroy` leave a volume a container holds alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stack_commands_leave_a_view_a_container_is_using() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut state = VolumeState::new(project.clone(), "docker".into());
+        let volume = state.volume_name.clone();
+        state.stacks = true;
+        state.save_to_dir(&project).unwrap();
+        let view = format!("{volume}-qemux86-64");
+        let views = |project: &Path| {
+            json!([{"name": view, "upper_bytes": 0,
+                    "meta": {"volume": volume, "project": project, "target": "qemux86-64"}}])
+        };
+
+        // A build is running in the project.
+        let tool = fake_docker(dir.path(), views(&project), &["c0ffee"]);
+        let cmd = StackCommand::new(tool);
+        let err = cmd.drop_project(&project, None, false).await.unwrap_err();
+        assert!(format!("{err:#}").contains("c0ffee"), "{err:#}");
+        let err = cmd.destroy(true).await.unwrap_err();
+        assert!(format!("{err:#}").contains("c0ffee"), "{err:#}");
+        // An orphan (its project dir is gone) whose volume a container still holds.
+        let gone = dir.path().join("gone");
+        std::fs::write(
+            dir.path().join("report.json"),
+            json!({"views": views(&gone), "root": "/stacks", "total_bytes": 0}).to_string(),
+        )
+        .unwrap();
+        cmd.prune(false).await.unwrap();
+        let calls = helper_calls(dir.path());
+        assert!(
+            !calls.iter().any(|c| c == "drop" || c == "destroy"),
+            "{calls:?}"
+        );
+
+        // Nothing holds it: each goes ahead.
+        let dir = tempfile::tempdir().unwrap();
+        let tool = fake_docker(dir.path(), views(&project), &[]);
+        let cmd = StackCommand::new(tool);
+        cmd.drop_project(&project, None, false).await.unwrap();
+        cmd.destroy(true).await.unwrap();
+        std::fs::write(
+            dir.path().join("report.json"),
+            json!({"views": views(&gone), "root": "/stacks", "total_bytes": 0}).to_string(),
+        )
+        .unwrap();
+        cmd.prune(false).await.unwrap();
+        let calls = helper_calls(dir.path());
+        assert_eq!(
+            calls.iter().filter(|c| *c == "drop").count(),
+            2,
+            "{calls:?}"
+        );
+        assert!(calls.contains(&"destroy".to_string()), "{calls:?}");
+    }
 
     /// Another daemon's volume in the state file says nothing about this daemon's view.
     #[test]

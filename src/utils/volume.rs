@@ -58,6 +58,35 @@ pub fn source_path_verdict(recorded: &Path, here: &Path, volume_name: &str) -> S
     }
 }
 
+/// The containers (running or not) that use `volume_name`. A failed `ps` is an error: this
+/// guards steps that delete data (dropping a stack view deletes its upper under any
+/// container still using it), so "could not tell" is not "none".
+pub async fn containers_holding(container_tool: &str, volume_name: &str) -> Result<Vec<String>> {
+    let output = crate::utils::engine::command(container_tool)
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            &format!("volume={volume_name}"),
+            "--format",
+            "{{.ID}}",
+        ])
+        .output()
+        .await
+        .with_context(|| "Failed to list containers using volume")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "Failed to list the containers using volume {volume_name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
+}
+
 /// What `volume rm` or `volume inspect` says about a volume that does not exist. Docker prints
 /// `get <name>: no such volume` (older daemons: `No such volume: <name>`),
 /// podman prints `no volume with name "<name>" found: no such volume`.
@@ -618,29 +647,7 @@ impl VolumeManager {
     /// [`Self::get_containers_using_volume`], a failed `ps` is an error: it
     /// guards a step that deletes data, so "could not tell" is not "none".
     async fn containers_holding(&self, volume_name: &str) -> Result<Vec<String>> {
-        let output = crate::utils::engine::command(&self.container_tool)
-            .args([
-                "ps",
-                "-a",
-                "--filter",
-                &format!("volume={volume_name}"),
-                "--format",
-                "{{.ID}}",
-            ])
-            .output()
-            .await
-            .with_context(|| "Failed to list containers using volume")?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "Failed to list the containers using volume {volume_name}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect())
+        containers_holding(&self.container_tool, volume_name).await
     }
 
     /// Get list of container IDs using a specific volume
