@@ -93,7 +93,6 @@ impl Default for NfsServerConfig {
 
 impl NfsServerConfig {
     /// Create a new NFS server config with the given port
-    #[allow(dead_code)]
     pub fn new(port: u16) -> Self {
         Self {
             port,
