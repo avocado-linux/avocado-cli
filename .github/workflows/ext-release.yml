@@ -27,10 +27,11 @@ jobs:
   version:
     name: Resolve version from Cargo.toml
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.cargo.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Read Cargo.toml [package] version
         id: cargo
         run: |
@@ -42,15 +43,29 @@ jobs:
           echo "Program version (Cargo.toml): $v"
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
+  # Same gates as pr.yml. Reusable workflows run at this run's github.sha, the commit
+  # the tag points at (or the dispatched ref's head), which is also the commit the
+  # publish workflow checks out.
+  test:
+    name: Run Tests
+    uses: ./.github/workflows/test-reusable.yml
+
+  security:
+    name: Security Audit
+    uses: ./.github/workflows/security-reusable.yml
+
+  # No `if:` override: the default success() gate keeps publish from running when
+  # version, test or security failed or was skipped. A caller job that uses a reusable
+  # workflow cannot set timeout-minutes; the callee jobs carry their own.
   publish:
-    needs: version
+    needs: [version, test, security]
     strategy:
       fail-fast: false
       matrix:
         include:
           - { target: qemux86-64, distro-release: "2026", distro-channel: next }
           - { target: qemux86-64, distro-release: "2024", distro-channel: next }
-    uses: avocado-linux/actions/.github/workflows/extension-release.yml@v1
+    uses: avocado-linux/actions/.github/workflows/extension-release.yml@54949cc13d1fe3d4c681f3ab80224a2ff1e15758 # v1
     with:
       target:         ${{ matrix.target }}
       distro-release: ${{ matrix.distro-release }}
