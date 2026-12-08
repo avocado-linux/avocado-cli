@@ -6207,6 +6207,236 @@ mod tests {
             .unwrap()
     }
 
+    /// Every leaf subcommand of the CLI as a path, skipping clap's auto `help`.
+    fn leaf_paths(cmd: &clap::Command, prefix: &[String], out: &mut Vec<Vec<String>>) {
+        for sub in cmd.get_subcommands() {
+            if sub.get_name() == "help" {
+                continue;
+            }
+            let mut path = prefix.to_vec();
+            path.push(sub.get_name().to_string());
+            if sub.has_subcommands() {
+                leaf_paths(sub, &path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Placeholder argv for the required arguments of `cmd` (ancestor
+    /// arguments are emitted by the caller right after the ancestor's name).
+    fn required_args(cmd: &clap::Command) -> Vec<String> {
+        let mut argv = Vec::new();
+        for arg in cmd.get_arguments().filter(|a| a.is_required_set()) {
+            let value = arg
+                .get_possible_values()
+                .first()
+                .map(|v| v.get_name().to_string())
+                .unwrap_or_else(|| "1".to_string());
+            if arg.is_positional() {
+                argv.push(value);
+                continue;
+            }
+            let flag = match (arg.get_long(), arg.get_short()) {
+                (Some(l), _) => format!("--{l}"),
+                (None, Some(s)) => format!("-{s}"),
+                (None, None) => continue,
+            };
+            argv.push(flag);
+            if arg.get_action().takes_values() {
+                argv.push(value);
+            }
+        }
+        argv
+    }
+
+    /// Parse a leaf path into its `Commands` value, supplying a placeholder
+    /// for every required argument along the path. Arguments that are only
+    /// conditionally required (`required_unless_present`, groups) are not
+    /// flagged by `is_required_set`, so clap's own "missing" report is
+    /// followed until the parse succeeds.
+    fn parse_leaf(root: &clap::Command, path: &[String]) -> Commands {
+        let mut argv = vec!["avocado".to_string()];
+        let mut cur = root;
+        for name in path {
+            argv.push(name.clone());
+            cur = cur.find_subcommand(name).expect("path is a real command");
+            argv.extend(required_args(cur));
+        }
+        for _ in 0..8 {
+            match Cli::try_parse_from(&argv) {
+                Ok(cli) => return cli.command,
+                Err(e) if e.kind() == clap::error::ErrorKind::MissingRequiredArgument => {
+                    let missing = e
+                        .get(clap::error::ContextKind::InvalidArg)
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    let before = argv.len();
+                    for item in missing.split(", ") {
+                        let mut words = item.split_whitespace();
+                        match words.next() {
+                            Some(first) if first.starts_with('-') => {
+                                argv.push(first.to_string());
+                                if words.next().is_some() {
+                                    argv.push("1".to_string());
+                                }
+                            }
+                            Some(_) => argv.push("1".to_string()),
+                            None => {}
+                        }
+                    }
+                    assert!(argv.len() > before, "cannot satisfy {argv:?}: {e}");
+                }
+                Err(e) => panic!("leaf {argv:?} should parse: {e}"),
+            }
+        }
+        panic!("leaf {argv:?} still missing required arguments");
+    }
+
+    /// Leaf subcommands that never start a container, so `needs_vm_routing`
+    /// is correctly false for them. A new leaf must be routed or listed here.
+    const NO_CONTAINER_COMMANDS: &[&[&str]] = &[
+        // `init` only scaffolds files from templates (init.rs has no engine call)
+        &["init"],
+        // `vm *` manages the avocado-vm itself; routing through the VM to manage the VM is circular (main() skips Vm)
+        &["vm", "start"],
+        &["vm", "stop"],
+        &["vm", "status"],
+        &["vm", "shell"],
+        &["vm", "logs"],
+        &["vm", "rebuild"],
+        &["vm", "reset"],
+        &["vm", "config", "get"],
+        &["vm", "config", "set"],
+        &["vm", "config", "unset"],
+        &["vm", "config", "list"],
+        &["vm", "connect"],
+        &["vm", "rubicon", "add"],
+        &["vm", "rubicon", "list"],
+        &["vm", "rubicon", "remove"],
+        &["vm", "service", "install"],
+        &["vm", "service", "uninstall"],
+        &["vm", "service", "status"],
+        &["vm", "supervise"],
+        &["vm", "update"],
+        // hub-only `rubicon` actions talk to a Rubicon hub over the network; routing could auto-start the VM for them
+        &["rubicon", "list"],
+        &["rubicon", "add"],
+        &["rubicon", "remove"],
+        &["rubicon", "label"],
+        &["rubicon", "claim"],
+        &["rubicon", "update"],
+        &["rubicon", "cancel"],
+        // `container dev status` only reads the session record written by `up`; see the exclusion note in needs_vm_routing
+        &["container", "dev", "status"],
+        // config inspection and validation read avocado.yaml, no SDK container
+        &["config", "show"],
+        &["config", "schema"],
+        &["config", "validate"],
+        // `feed index` indexes a local directory in-process
+        &["feed", "index"],
+        // self-update and shell completion run on the host
+        &["upgrade"],
+        &["completion"],
+        // signing-keys registry and var-key operate on the host keystore / config, no engine
+        &["signing-keys", "create"],
+        &["signing-keys", "import"],
+        &["signing-keys", "list"],
+        &["signing-keys", "remove"],
+        &["var-key", "enroll"],
+        &["var-key", "derive"],
+        // `unlock` edits the lock file on the host
+        &["unlock"],
+        // `login` and `connect *` other than `connect upload` are Connect API calls (hub.rs, auth.rs, keys, trust, ...), no engine; `connect provision` submits a job to a hub
+        &["login"],
+        &["connect", "auth", "login"],
+        &["connect", "auth", "logout"],
+        &["connect", "auth", "status"],
+        &["connect", "bundle", "upload"],
+        &["connect", "provision"],
+        &["connect", "init"],
+        &["connect", "clean"],
+        &["connect", "orgs", "list"],
+        &["connect", "ext", "publish"],
+        &["connect", "ext", "status"],
+        &["connect", "ext", "list"],
+        &["connect", "projects", "list"],
+        &["connect", "projects", "create"],
+        &["connect", "projects", "delete"],
+        &["connect", "devices", "list"],
+        &["connect", "devices", "create"],
+        &["connect", "devices", "delete"],
+        &["connect", "devices", "reclaim", "list"],
+        &["connect", "devices", "reclaim", "approve"],
+        &["connect", "devices", "reclaim", "deny"],
+        &["connect", "devices", "reclaim", "delete"],
+        &["connect", "cohorts", "list"],
+        &["connect", "cohorts", "create"],
+        &["connect", "cohorts", "delete"],
+        &["connect", "runtimes", "list"],
+        &["connect", "claim-tokens", "list"],
+        &["connect", "claim-tokens", "create"],
+        &["connect", "claim-tokens", "delete"],
+        &["connect", "deploy"],
+        &["connect", "server-key"],
+        &["connect", "keys", "register"],
+        &["connect", "keys", "approve"],
+        &["connect", "keys", "list"],
+        &["connect", "keys", "retire"],
+        &["connect", "trust", "status"],
+        &["connect", "trust", "promote-root"],
+        &["connect", "trust", "rotate-server-key"],
+    ];
+
+    #[test]
+    fn routing_every_leaf_subcommand_is_classified() {
+        let (leaf_count, problems) = on_big_stack(|| {
+            let root = Cli::command();
+            let mut leaves = Vec::new();
+            leaf_paths(&root, &[], &mut leaves);
+            let mut problems: Vec<String> = Vec::new();
+            for leaf in &leaves {
+                let routed = needs_vm_routing(&parse_leaf(&root, leaf));
+                let listed = NO_CONTAINER_COMMANDS
+                    .iter()
+                    .any(|p| p.iter().copied().eq(leaf.iter().map(String::as_str)));
+                let name = leaf.join(" ");
+                match (routed, listed) {
+                    (false, false) => problems.push(format!(
+                        "`{name}` is neither routed by needs_vm_routing nor in NO_CONTAINER_COMMANDS"
+                    )),
+                    (true, true) => problems.push(format!(
+                        "`{name}` is routed AND listed in NO_CONTAINER_COMMANDS"
+                    )),
+                    _ => {}
+                }
+            }
+            for entry in NO_CONTAINER_COMMANDS {
+                let real = leaves
+                    .iter()
+                    .any(|l| l.iter().map(String::as_str).eq(entry.iter().copied()));
+                if !real {
+                    problems.push(format!(
+                        "NO_CONTAINER_COMMANDS entry `{}` is not a real leaf subcommand (stale)",
+                        entry.join(" ")
+                    ));
+                }
+            }
+            (leaves.len(), problems)
+        });
+        assert!(leaf_count > 0, "no leaf subcommands found");
+        assert!(
+            problems.is_empty(),
+            "routing classification:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        on_big_stack(|| Cli::command().debug_assert());
+    }
+
     /// `--interactive` is the flag the desktop drives; it needs `--rubicon`.
     #[test]
     fn provision_interactive_needs_a_rubicon() {
