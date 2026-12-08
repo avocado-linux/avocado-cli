@@ -301,6 +301,9 @@ fn import_archive(
         .file_name()
         .unwrap_or_else(|| std::ffi::OsStr::new("avocado.yaml"));
     let archive_yaml = archive_config_dir.join(config_filename);
+    if is_symlink(&archive_yaml) {
+        anyhow::bail!("Archive entry is a symlink, not a file: avocado.yaml");
+    }
     if archive_yaml.exists() {
         if config_path.exists() && !force {
             print_warning(
@@ -342,6 +345,9 @@ fn import_archive(
         }
     };
     if let Some(src) = archive_lockfile {
+        if is_symlink(&src) {
+            anyhow::bail!("Archive entry is a symlink, not a file: avocado.lock");
+        }
         if dest_lockfile.exists() && !force {
             print_warning(
                 &format!(
@@ -380,7 +386,7 @@ fn import_archive(
 /// owners, hardlinks and special files as `save` wrote them.
 fn unpack_host_entries<R: Read>(archive: &mut tar::Archive<R>, temp_path: &Path) -> Result<bool> {
     let mut has_volume = false;
-    let mut dir_modes = Vec::new();
+    let mut dir_modes: Vec<(PathBuf, u32, PathBuf)> = Vec::new();
     for entry in archive
         .entries()
         .with_context(|| "Failed to extract archive (corrupted or not a valid tar.gz?)")?
@@ -392,34 +398,86 @@ fn unpack_host_entries<R: Read>(archive: &mut tar::Archive<R>, temp_path: &Path)
             has_volume = true;
             continue;
         }
+        // A `..`, root or prefix component would leave the extraction root;
+        // `unpack_in` skips such an entry without an error, so refuse it here.
+        if !path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            anyhow::bail!("Archive entry escapes the archive root: {}", path.display());
+        }
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_hard_link() {
+            let escapes = entry.link_name()?.is_some_and(|l| {
+                !l.components()
+                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+            });
+            if escapes {
+                anyhow::bail!(
+                    "Archive entry links outside the archive root: {}",
+                    path.display()
+                );
+            }
+        }
         // As `Archive::unpack` does, a directory gets its mode only after its
         // children are written, so a read-only one does not refuse them.
-        if entry.header().entry_type().is_dir() {
-            if !path
-                .components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-            {
-                anyhow::bail!("Archive entry escapes the archive root: {}", path.display());
-            }
+        if entry_type.is_dir() {
             let dir = temp_path.join(&path);
-            fs::create_dir_all(&dir)?;
+            create_dir_below_root(temp_path, &path)?;
             if let Ok(mode) = entry.header().mode() {
-                dir_modes.push((dir, mode));
+                dir_modes.push((dir, mode, path));
             }
             continue;
         }
-        entry
+        let unpacked = entry
             .unpack_in(temp_path)
             .with_context(|| "Failed to extract archive (corrupted or not a valid tar.gz?)")?;
+        if !unpacked {
+            anyhow::bail!(
+                "Archive entry resolves outside the archive root: {}",
+                path.display()
+            );
+        }
     }
     #[cfg(unix)]
-    for (dir, mode) in dir_modes.iter().rev() {
+    for (dir, mode, entry) in dir_modes.iter().rev() {
         use std::os::unix::fs::PermissionsExt;
+        // A later entry may have replaced the directory with a symlink, which
+        // `set_permissions` would follow.
+        if fs::symlink_metadata(dir)?.file_type().is_symlink() {
+            anyhow::bail!(
+                "Archive entry resolves outside the archive root: {}",
+                entry.display()
+            );
+        }
         fs::set_permissions(dir, fs::Permissions::from_mode(*mode))?;
     }
     #[cfg(not(unix))]
     let _ = dir_modes;
     Ok(has_volume)
+}
+
+/// Create `rel` under `root` one component at a time, refusing any component
+/// that already exists as a symlink: following one could create directories
+/// anywhere the archive's own symlink points.
+fn create_dir_below_root(root: &Path, rel: &Path) -> Result<()> {
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => anyhow::bail!(
+                "Archive entry resolves outside the archive root: {}",
+                rel.display()
+            ),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&current)?,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Where `save` puts the volume's contents in the archive.
@@ -470,14 +528,32 @@ fn stream_volume_entries(input_path: &Path, out: impl Write) -> Result<()> {
     Ok(())
 }
 
-/// Recursively copy a directory tree.
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Recursively copy a directory tree, recreating symlinks rather than
+/// following them.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let dst_path = dst.join(entry.file_name());
-        if file_type.is_dir() {
+        if file_type.is_symlink() {
+            // Recreated, never followed: copying would pull the target's
+            // content (a host file, or a whole tree) into the project.
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(entry.path())?;
+                if fs::symlink_metadata(&dst_path).is_ok() {
+                    fs::remove_file(&dst_path)?;
+                }
+                std::os::unix::fs::symlink(target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            anyhow::bail!("Archive contains a symlink: {}", entry.path().display());
+        } else if file_type.is_dir() {
             copy_dir_recursive(&entry.path(), &dst_path)?;
         } else {
             fs::copy(entry.path(), &dst_path)?;

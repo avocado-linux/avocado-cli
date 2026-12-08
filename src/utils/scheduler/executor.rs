@@ -54,6 +54,7 @@ impl TaskScheduler {
         // Track which tasks are currently in flight so we don't spawn them twice.
         let mut in_flight: HashSet<TaskId> = HashSet::new();
         let mut interrupted = false;
+        let mut failed_ids: Vec<String> = Vec::new();
 
         loop {
             // Don't spawn new tasks if interrupted — just drain in-flight.
@@ -75,7 +76,17 @@ impl TaskScheduler {
                     renderer.set_status(&id, TaskStatus::Running);
 
                     tokio::spawn(async move {
-                        let result = spawn_task(id.clone()).await;
+                        // Run the work in its own task so a panic surfaces as a
+                        // JoinError here instead of silently skipping the send
+                        // below, which would leave the scheduler waiting forever.
+                        let work_id = id.clone();
+                        let result =
+                            match tokio::spawn(async move { spawn_task(work_id).await }).await {
+                                Ok(result) => result,
+                                Err(e) => {
+                                    Err(anyhow::anyhow!("task {id} panicked or was cancelled: {e}"))
+                                }
+                            };
                         drop(permit); // release semaphore slot
                         let _ = tx.send((id, result));
                         drop(renderer); // prevent ref from keeping renderer alive
@@ -103,6 +114,7 @@ impl TaskScheduler {
                                 self.renderer.set_error(&id, format!("{e:#}"));
                                 self.renderer.set_status(&id, TaskStatus::Failed);
                                 self.graph.mark_failed(&id);
+                                failed_ids.push(id.to_string());
 
                                 // Mark tasks blocked by this failure as skipped.
                                 for blocked in self.graph.blocked_by_failure() {
@@ -131,7 +143,10 @@ impl TaskScheduler {
         if interrupted {
             Err(anyhow::anyhow!("Interrupted"))
         } else if self.graph.has_failures() {
-            Err(anyhow::anyhow!("One or more tasks failed"))
+            Err(anyhow::anyhow!(
+                "One or more tasks failed: {}",
+                failed_ids.join(", ")
+            ))
         } else {
             Ok(())
         }
@@ -163,5 +178,46 @@ mod tests {
         let (status, error) = renderer.get_task_state(&id).expect("task registered");
         assert_eq!(status, TaskStatus::Failed);
         assert_eq!(error.as_deref(), Some("no package database"));
+    }
+
+    /// A task that panics never reaches its result send. The run must treat
+    /// that as a failure naming the task, in bounded time, rather than
+    /// waiting forever on a channel the scheduler itself keeps open. The
+    /// timeout only turns a regression into a failure instead of a hang.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panicking_task_fails_the_run_naming_it() {
+        let ok1 = TaskId::ExtBuild("fine-one".to_string());
+        let bad = TaskId::ExtBuild("explodes".to_string());
+        let ok2 = TaskId::ExtBuild("fine-two".to_string());
+        let mut graph = TaskGraph::new();
+        graph.add_task(ok1.clone(), vec![]);
+        graph.add_task(bad.clone(), vec![]);
+        graph.add_task(ok2.clone(), vec![]);
+        let renderer = Arc::new(TaskRenderer::new(true));
+        let mut scheduler = TaskScheduler::new(graph, renderer.clone(), 2);
+
+        let panicking = bad.clone();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            scheduler.run(move |id| {
+                let panicking = panicking.clone();
+                Box::pin(async move {
+                    if id == panicking {
+                        panic!("boom");
+                    }
+                    Ok(())
+                })
+            }),
+        )
+        .await
+        .expect("scheduler hung on a panicked task");
+
+        let err = outcome.expect_err("a panicked task must fail the run");
+        assert!(
+            format!("{err:#}").contains(&bad.to_string()),
+            "error should name the panicked task, got: {err:#}"
+        );
+        let (status, _) = renderer.get_task_state(&bad).expect("task registered");
+        assert_eq!(status, TaskStatus::Failed);
     }
 }
