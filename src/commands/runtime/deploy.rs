@@ -1062,7 +1062,7 @@ struct MacDeployNet {
 /// takes effect. Handles both the `--network=host` / `--net=host` and
 /// space-separated `--network host` / `--net host` forms. See
 /// [`args_have_host_network`] and `prepare_mac_deploy_net`.
-fn strip_host_network_args(args_out: &mut Vec<String>) {
+pub fn strip_host_network_args(args_out: &mut Vec<String>) {
     let args = std::mem::take(args_out);
     // The run splits every element on spaces, and detection does the same, so
     // flatten every element the same way before removing the flag; otherwise a
