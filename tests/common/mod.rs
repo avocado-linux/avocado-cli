@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-mod fake_engine;
+pub mod fake_engine;
 use fake_engine::FakeEngine;
 
 #[derive(Debug)]
