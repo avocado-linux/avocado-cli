@@ -614,7 +614,7 @@ impl RuntimeProvisionCommand {
             interactive: !self.config.force,
             env_vars,
             container_args: {
-                let mut args = provision_container_args(
+                let mut args = checked_provision_container_args(
                     config,
                     self.config.provision_profile.as_deref(),
                     self.config.container_args.as_ref(),
@@ -625,7 +625,8 @@ impl RuntimeProvisionCommand {
                         &target_arch,
                     )
                     .is_empty(),
-                );
+                    std::env::var("AVOCADO_USB_VIEW").ok().as_deref(),
+                )?;
                 if let Some(copy) = &host_mounts {
                     args.get_or_insert_with(Vec::new)
                         .extend(["-v".to_string(), copy.bind_arg()]);
@@ -1418,7 +1419,7 @@ fn host_burn_applies(docker_desktop: bool, dry_run: bool) -> bool {
 /// path, so a later `-e` would win: a profile other than the one the dry-run
 /// gate checked, a dry run switched off, or a host mount table the CLI did not
 /// bind.
-fn strip_cli_owned_provision_env(args: Option<Vec<String>>) -> Option<Vec<String>> {
+pub(crate) fn strip_cli_owned_provision_env(args: Option<Vec<String>>) -> Option<Vec<String>> {
     const KEYS: [&str; 3] = [
         "AVOCADO_PROVISION_PROFILE",
         "AVOCADO_PROVISION_DRY_RUN",
@@ -1430,7 +1431,7 @@ fn strip_cli_owned_provision_env(args: Option<Vec<String>>) -> Option<Vec<String
 /// The provision container's args. Priming Docker images runs dockerd in the
 /// container, which needs `--privileged`; an explicit `--privileged=<bool>`
 /// (e.g. a profile's `container.privileged: false`) is left as set.
-fn provision_container_args(
+pub(crate) fn provision_container_args(
     config: &crate::utils::config::Config,
     profile: Option<&str>,
     cli_args: Option<&Vec<String>>,
@@ -1449,6 +1450,52 @@ fn provision_container_args(
             .push("--privileged".to_string());
     }
     args
+}
+
+/// A profile that sets `live_devices` cannot run under hub USB scoping: the
+/// hub's view hides the block device a board re-enumerates as, so the flash
+/// would start and fail partway, possibly leaving the board half-flashed.
+/// Refused before the container starts.
+/// `provision_container_args` behind the hub-scoping refusal, so neither the
+/// live path nor bundle replay can build a provision container's args without
+/// it. `usb_view` is `AVOCADO_USB_VIEW`.
+pub(crate) fn checked_provision_container_args(
+    config: &crate::utils::config::Config,
+    profile: Option<&str>,
+    cli_args: Option<&Vec<String>>,
+    primes_docker: bool,
+    usb_view: Option<&str>,
+) -> Result<Option<Vec<String>>> {
+    refuse_live_devices_under_hub_scoping_for(config, profile, usb_view)?;
+    Ok(provision_container_args(
+        config,
+        profile,
+        cli_args,
+        primes_docker,
+    ))
+}
+
+fn refuse_live_devices_under_hub_scoping_for(
+    config: &crate::utils::config::Config,
+    profile: Option<&str>,
+    usb_view: Option<&str>,
+) -> Result<()> {
+    let (Some(view), Some(name)) = (usb_view, profile) else {
+        return Ok(());
+    };
+    let live = config
+        .get_provision_profile(name)
+        .and_then(|p| p.container.as_ref())
+        .is_some_and(|c| c.live_devices == Some(true));
+    if live {
+        anyhow::bail!(
+            "provision profile '{name}' sets container.live_devices, which needs the host's \
+             whole /dev, but AVOCADO_USB_VIEW={view} scopes this run to the job's USB view. The \
+             flash would fail after the board re-enumerates, so it is not started. Run the \
+             profile without hub scoping"
+        );
+    }
+    Ok(())
 }
 
 /// Whether the container's provision state file is copied over the host's.
@@ -1478,7 +1525,11 @@ fn provision_completion_message(runtime_name: &str, dry_run: bool) -> String {
 /// disk being written. Docker Desktop (macOS) and the avocado-vm run the
 /// container in a VM, and `--runs-on` runs it on another machine, so the local
 /// table would describe the wrong host.
-fn host_mounts_export_applies(docker_desktop: bool, runs_on: bool, vm_routing: bool) -> bool {
+pub(crate) fn host_mounts_export_applies(
+    docker_desktop: bool,
+    runs_on: bool,
+    vm_routing: bool,
+) -> bool {
     !docker_desktop && !runs_on && !vm_routing
 }
 
@@ -1487,7 +1538,10 @@ fn host_mounts_export_applies(docker_desktop: bool, runs_on: bool, vm_routing: b
 /// Removes any `--env` value first so a caller cannot redirect the check at a
 /// file of their choosing, or keep it set when no table was bound. Inserted
 /// after the user's env, like the force export.
-fn insert_provision_host_mounts_env(env_vars: &mut HashMap<String, String>, bound: bool) {
+pub(crate) fn insert_provision_host_mounts_env(
+    env_vars: &mut HashMap<String, String>,
+    bound: bool,
+) {
     env_vars.remove(crate::utils::host_mounts::ENV_VAR);
     if bound {
         env_vars.insert(
@@ -1590,6 +1644,87 @@ provision_profiles:
             provision_container_args(&config, Some("safe"), None, true).unwrap(),
             ["--privileged=false"]
         );
+    }
+
+    const LIVE_DEVICES_CONFIG: &str = r#"
+sdk:
+  container_args: ["--network=host"]
+provision_profiles:
+  usb-flash:
+    container:
+      live_devices: true
+  plain:
+    container_args: ["--rm"]
+"#;
+
+    /// A bundle carries the config text `pack_ext_sources` re-serializes;
+    /// replay loads it with `Config::load_composed`. `live_devices` must
+    /// survive that round trip.
+    #[test]
+    fn live_devices_survives_a_bundle_pack_and_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("avocado.yaml");
+        std::fs::write(&src, LIVE_DEVICES_CONFIG).unwrap();
+        let (_, packed) = crate::commands::provision_bundle::pack_ext_sources(
+            &src,
+            "t",
+            &std::collections::HashSet::new(),
+            &tmp.path().join("blobs"),
+        )
+        .unwrap();
+        let hub = tmp.path().join("hub");
+        std::fs::create_dir_all(&hub).unwrap();
+        std::fs::write(hub.join("avocado.yaml"), packed).unwrap();
+        let reloaded = Config::load_composed(hub.join("avocado.yaml"), Some("t")).unwrap();
+        let profile = reloaded.config.get_provision_profile("usb-flash").unwrap();
+        assert_eq!(profile.container.as_ref().unwrap().live_devices, Some(true));
+    }
+
+    #[test]
+    fn a_hub_scoped_run_refuses_a_profile_that_needs_live_devices() {
+        let config = Config::load_from_str(LIVE_DEVICES_CONFIG).unwrap();
+        let err = refuse_live_devices_under_hub_scoping_for(
+            &config,
+            Some("usb-flash"),
+            Some("/run/hub-view"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("usb-flash"), "{err}");
+        assert!(err.contains("live_devices"), "{err}");
+        assert!(err.contains("AVOCADO_USB_VIEW"), "{err}");
+    }
+
+    #[test]
+    fn live_provision_container_args_refuse_live_devices_under_hub_scoping() {
+        let config = Config::load_from_str(LIVE_DEVICES_CONFIG).unwrap();
+        let err = checked_provision_container_args(
+            &config,
+            Some("usb-flash"),
+            None,
+            false,
+            Some("/run/hub-view"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("usb-flash"), "{err}");
+        assert!(err.contains("AVOCADO_USB_VIEW"), "{err}");
+        let args = checked_provision_container_args(&config, Some("usb-flash"), None, false, None)
+            .unwrap()
+            .unwrap();
+        assert!(args.contains(&"--privileged".to_string()), "{args:?}");
+    }
+
+    #[test]
+    fn live_devices_outside_hub_scoping_and_other_profiles_are_not_refused() {
+        let config = Config::load_from_str(LIVE_DEVICES_CONFIG).unwrap();
+        for (profile, view) in [
+            (Some("usb-flash"), None),
+            (Some("plain"), Some("/run/hub-view")),
+            (None, Some("/run/hub-view")),
+        ] {
+            refuse_live_devices_under_hub_scoping_for(&config, profile, view).unwrap();
+        }
     }
 
     #[test]

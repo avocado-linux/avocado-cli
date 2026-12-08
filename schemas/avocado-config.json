@@ -401,6 +401,10 @@
           "type": "boolean",
           "description": "Run the container privileged."
         },
+        "live_devices": {
+          "type": "boolean",
+          "description": "Bind the host's /dev live into the container, so a device that appears or changes identity after the container starts (a board re-enumerating out of USB recovery, its later mass-storage export) is still visible. Off by default. Only accepted in a provision profile, not under 'sdk.container'. Adds '--privileged' unless 'privileged' is set, since Docker denies opening block and USB devices otherwise. false removes a '/dev:/dev' mount set in 'container_args', written as '-v' or '--mount'. A hub-scoped run (AVOCADO_USB_VIEW set) refuses a profile that sets it."
+        },
         "network_mode": {
           "type": "string",
           "description": "Network the container joins.",
@@ -778,7 +782,11 @@
           "$ref": "#/definitions/containerArgs"
         },
         "container": {
-          "$ref": "#/definitions/containerConfig"
+          "$ref": "#/definitions/containerConfig",
+          "properties": {
+            "live_devices": false
+          },
+          "description": "Container settings for every SDK container. 'live_devices' is not accepted here; set it on a provision profile."
         },
         "disable_weak_dependencies": {
           "title": "Disable weak dependencies",
@@ -2177,7 +2185,7 @@
         "enable_services": {
           "title": "Enable services",
           "$ref": "#/definitions/stringList",
-          "description": "List of systemd services to enable when the extension is active. Services must be available in the extension or base system.",
+          "description": "List of systemd units to enable when the extension is active. The build links each unit into the .wants or .requires directory of every target that WantedBy= or RequiredBy= gives in its [Install] section, read from the unit and its drop-ins (for example usr/lib/systemd/system/<unit>.d/install.conf). The extension must ship the unit, under /etc/systemd/system or /usr/lib/systemd/system. For a template instance such as foo@bar.service, it must ship the template foo@.service. Units that only the rootfs provides are not supported yet, and the build fails if you list one.",
           "examples": [
             [
               "sshd.socket",

@@ -1554,34 +1554,38 @@ fn take_git_config_args_with(
 /// form [`docker_env_flag`] reads, including a bare `-e K` that would pass the
 /// host's value. Raw args may hold a flag and its operand in one string, so
 /// they are split as `build_container_command` splits them. With no match the
-/// args come back unchanged; otherwise as split tokens, a token with a space
-/// re-quoted so the later split keeps it whole.
+/// args come back unchanged; otherwise as split tokens, each quoted by `atom`
+/// so the later split keeps it whole.
 pub(crate) fn strip_env_args(args: &[String], keys: &[&str]) -> Vec<String> {
-    let tokens = split_env_tokens(args);
-    let mut kept = Vec::with_capacity(tokens.len());
-    let mut i = 0;
-    while i < tokens.len() {
-        if let Some((used, operand)) = docker_env_flag(&tokens, i) {
-            let key = operand.split_once('=').map_or(operand, |(k, _)| k);
-            if keys.contains(&key) {
-                i += used;
-                continue;
-            }
+    use crate::utils::config::{entry_tokens, flag_at};
+    let tokens = entry_tokens(args, false, 'e');
+    let mut gone = vec![false; tokens.len()];
+    let mut k = 0;
+    while k < tokens.len() {
+        let flag = flag_at(&tokens, k);
+        let hit = matches!(flag.name, "-e" | "--env")
+            && flag.value.is_some_and(|operand| {
+                keys.contains(&operand.split_once('=').map_or(operand, |(key, _)| key))
+            });
+        if hit {
+            let end = (k + flag.span(true)).min(tokens.len());
+            gone[k..end].fill(true);
+            k = end;
+        } else {
+            k += 1;
         }
-        kept.push(tokens[i].clone());
-        i += 1;
     }
-    if kept.len() == tokens.len() {
+    if !gone.contains(&true) {
         return args.to_vec();
     }
-    kept.into_iter()
-        .map(|t| {
-            if t.contains(' ') {
-                format!("\"{t}\"")
-            } else {
-                t
-            }
-        })
+    // One argument per remaining token, whatever entry it came from: callers
+    // that never re-split the args need that shape, which `rebuild_entries`
+    // does not give for the entries it leaves as written.
+    tokens
+        .iter()
+        .zip(&gone)
+        .filter(|(_, g)| !**g)
+        .map(|((_, t), _)| crate::utils::config::atom(t))
         .collect()
 }
 
@@ -1613,18 +1617,7 @@ fn split_env_tokens(args: &[String]) -> Vec<String> {
 /// (`-d`, `-i`) and the env flag with the rest of the token (`-eK=V` or a bare
 /// `-e`). `None` when the token is not such a cluster.
 fn unpack_env_cluster(tok: &str) -> Option<(Vec<String>, String)> {
-    const BOOL_SHORT: &str = "dPqit";
-    let rest = tok
-        .strip_prefix('-')
-        .filter(|r| !r.starts_with('-') && !r.is_empty())?;
-    let at = rest.find('e')?;
-    let flags = &rest[..at];
-    (!flags.is_empty() && flags.chars().all(|c| BOOL_SHORT.contains(c))).then(|| {
-        (
-            flags.chars().map(|c| format!("-{c}")).collect(),
-            format!("-{}", &rest[at..]),
-        )
-    })
+    crate::utils::config::unpack_cluster(tok, 'e')
 }
 
 /// What raw container args set in the container's environment: each env flag
@@ -3454,6 +3447,72 @@ impl SdkContainer {
             .unwrap_or_default()
     }
 
+    /// Which installed packages provide each requested name, best effort.
+    ///
+    /// A request such as `kernel-module-foo` can be satisfied by a package with
+    /// a different name, so `rpm -q <name>` finds nothing and the version map
+    /// never holds it. This resolves those names with `--whatprovides` so the
+    /// lock can record what satisfied them. The query never fails the install:
+    /// an empty list runs no container and answers an empty map, and a failed
+    /// run answers `None` with a warning. `None` and an empty map differ on
+    /// purpose: the first means the question was not answered, so the lock
+    /// keeps what it has, and the second means nothing provides the names.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn query_installed_providers(
+        &self,
+        sysroot: &crate::utils::lockfile::SysrootType,
+        names: &[String],
+        container_image: &str,
+        target: &str,
+        repo_url: Option<String>,
+        repo_release: Option<String>,
+        container_args: Option<Vec<String>>,
+        runs_on_context: Option<&crate::utils::runs_on::RunsOnContext>,
+        sdk_arch: Option<&String>,
+        env_vars: Option<std::collections::HashMap<String, String>>,
+    ) -> Option<std::collections::HashMap<String, Vec<String>>> {
+        if names.is_empty() {
+            return Some(std::collections::HashMap::new());
+        }
+        let run_config = RunConfig {
+            container_image: container_image.to_string(),
+            target: target.to_string(),
+            command: sysroot
+                .get_rpm_query_config()
+                .build_provides_query_command(names),
+            verbose: self.verbose,
+            source_environment: false,
+            use_entrypoint: true,
+            interactive: false,
+            repo_url,
+            repo_release,
+            container_args,
+            sdk_arch: sdk_arch.cloned(),
+            env_vars,
+            ..Default::default()
+        };
+        let output = match runs_on_context {
+            Some(ctx) => {
+                self.run_in_container_with_output_remote(&run_config, ctx)
+                    .await
+            }
+            None => self.run_in_container_with_output(run_config).await,
+        };
+        match output {
+            Ok(Some(output)) => Some(crate::utils::lockfile::parse_provides_output(&output)),
+            _ => {
+                print_info(
+                    &format!(
+                        "Warning: providers query for lock file failed for: {}",
+                        names.join(", ")
+                    ),
+                    OutputLevel::Normal,
+                );
+                None
+            }
+        }
+    }
+
     /// Run a command in a remote container and capture its output
     ///
     /// This is similar to `run_in_container_with_output` but uses the provided
@@ -4950,6 +5009,56 @@ mod tests {
         assert_eq!(resplit, ["-e", "J=a b"]);
     }
 
+    fn resplit(args: &[String]) -> Vec<String> {
+        args.iter()
+            .flat_map(|a| SdkContainer::parse_container_arg(a))
+            .collect()
+    }
+
+    /// A kept value holding a double quote or backslash must survive the
+    /// re-split; a plain `"` wrap only protected values with a space.
+    #[test]
+    fn strip_env_args_requotes_a_kept_value_with_a_quote() {
+        let args = strs(&["-e K=1 -e \"J=a\\\"b\""]);
+        assert_eq!(resplit(&strip_env_args(&args, &["K"])), ["-e", "J=a\"b"]);
+    }
+
+    /// Pins what `strip_env_args` does to each env spelling, compared as the
+    /// argv docker receives, so the shared argv matcher keeps it.
+    #[test]
+    fn strip_env_args_table() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["-e K=1"], &[]),
+            (&["-e K"], &[]),
+            (&["-e", "K"], &[]),
+            (&["-ite K=1"], &["-i -t"]),
+            (&["-dieK=1"], &["-d -i"]),
+            (&["-dite K=1"], &["-d -i -t"]),
+            (&["-e K=1 --privileged"], &["--privileged"]),
+            (&["-e", "K=1", "-e", "J=2"], &["-e", "J=2"]),
+            (&["-e K=1 -e \"J=a b\""], &["-e", "J=a b"]),
+            (&["--env-file f -e K=1"], &["--env-file", "f"]),
+            (&["--env K=1", "--env=J=2"], &["--env=J=2"]),
+        ];
+        for (input, want) in cases {
+            let got = strip_env_args(&strs(input), &["K"]);
+            assert_eq!(resplit(&got).join(" "), want.join(" "), "{input:?}");
+        }
+        // Nothing to strip: the entries come back exactly as written.
+        for input in [
+            &["-e J=1"][..],
+            &["-v K=1"],
+            &["-vK=1"],
+            &["--privileged -e"],
+            &["-ve K=1"],
+            &[""],
+            &[],
+        ] {
+            let args = strs(input);
+            assert_eq!(strip_env_args(&args, &["K"]), args, "{input:?}");
+        }
+    }
+
     /// Every container start site must check the avocado-vm workspace mount
     /// first. If Avocado.app starts QEMU, or the share is unmounted, the
     /// mount made at `avocado vm start` is missing, and a step that skips the
@@ -5067,6 +5176,52 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    fn strs(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A hub job keeps a hand-written `/dev` bind from `container_args`, as it
+    /// did before USB scoping existed; only `live_devices: true` is refused.
+    #[test]
+    #[serial_test::serial]
+    fn a_hub_scoped_run_keeps_a_hand_written_dev_bind() {
+        use crate::utils::volume::VolumeState;
+        let _restore = RestoreEnv(vec![(
+            "AVOCADO_USB_VIEW",
+            std::env::var_os("AVOCADO_USB_VIEW"),
+        )]);
+        let view = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(view.path().join("dev")).unwrap();
+        std::fs::create_dir_all(view.path().join("sys")).unwrap();
+        std::env::set_var("AVOCADO_USB_VIEW", view.path());
+        let src = tempfile::tempdir().unwrap();
+        let container = SdkContainer::new().with_src_dir(Some(src.path().to_path_buf()));
+        let volume_state = VolumeState::new(std::env::current_dir().unwrap(), "docker".to_string());
+        let config = RunConfig {
+            container_image: "test-image".to_string(),
+            target: "qemuarm64".to_string(),
+            container_args: Some(vec!["--privileged".to_string(), "-v /dev:/dev".to_string()]),
+            ..Default::default()
+        };
+        let cmd = container
+            .build_container_command(
+                &config,
+                &["true".to_string()],
+                &HashMap::new(),
+                &volume_state,
+            )
+            .unwrap();
+        assert!(
+            cmd.windows(2).any(|w| w[0] == "-v" && w[1] == "/dev:/dev"),
+            "{cmd:?}"
+        );
+        let view_dev = format!("{}/dev:/dev/bus/usb", view.path().display());
+        assert!(
+            cmd.contains(&view_dev),
+            "the USB view is still mounted: {cmd:?}"
+        );
     }
 
     /// Regression: `source_date_epoch` was plumbed into extension images only.
@@ -7740,5 +7895,83 @@ extensions:
         let cli = vec!["--network=host".to_string()];
         let effective = composed.config.merge_sdk_container_args(Some(&cli));
         assert_loopback_decision(effective, true);
+    }
+    /// A container tool that records each invocation in `marker` and fails, so
+    /// a test can tell "no container was started" from "a container was started
+    /// and the command failed".
+    #[cfg(unix)]
+    fn recording_failing_tool(dir: &Path, marker: &Path) -> SdkContainer {
+        use std::os::unix::fs::PermissionsExt;
+        let tool = dir.join("fake-container-tool");
+        std::fs::write(
+            &tool,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        SdkContainer {
+            container_tool: tool.display().to_string(),
+            cwd: dir.to_path_buf(),
+            ..SdkContainer::new()
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    async fn query_installed_providers_empty_names_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("invoked");
+        let container = recording_failing_tool(dir.path(), &marker);
+        let providers = container
+            .query_installed_providers(
+                &crate::utils::lockfile::SysrootType::Rootfs,
+                &[],
+                "test-image",
+                "qemuarm64",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            providers,
+            Some(std::collections::HashMap::new()),
+            "no names is answered, with nothing providing them"
+        );
+        assert!(!marker.exists(), "no container tool may be invoked");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    async fn query_installed_providers_failed_run_is_not_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("invoked");
+        let container = recording_failing_tool(dir.path(), &marker);
+        let providers = container
+            .query_installed_providers(
+                &crate::utils::lockfile::SysrootType::Rootfs,
+                &["kernel-module-foo".to_string()],
+                "test-image",
+                "qemuarm64",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        // `None`, not an empty map: the caller keeps the lock's recorded
+        // providers for a question that was never answered.
+        assert_eq!(providers, None, "a failed query must not read as an answer");
+        assert!(
+            marker.exists(),
+            "a non-empty name list must start a container tool run"
+        );
     }
 }

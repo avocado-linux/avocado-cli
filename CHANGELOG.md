@@ -7,13 +7,165 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **TUF signing treats the keytype as data.** Root, targets, snapshot,
+  timestamp and delegation metadata can now carry key lists and thresholds
+  above 1, and each key is written with its own `keytype` and `scheme`. The
+  default output is unchanged: one Ed25519 key per role, threshold 1, byte for
+  byte what earlier releases wrote. `connect trust promote-root` and
+  `rotate-server-key` sign through the same signer as `build` and `deploy`.
+  An experimental ML-DSA-65 keytype (`signing-keys create --algorithm
+  ml-dsa-65`) is refused unless `AVOCADO_TUF_EXPERIMENTAL_KEYTYPES=1` is set,
+  because devices without a verifier for it would stop taking updates. Its
+  private key file carries an `ml-dsa-65:` prefix so image signing (in this
+  and older releases) refuses it instead of signing with a derived Ed25519
+  key, and Connect projects refuse it at build time. A role or delegation made
+  only of ML-DSA-65 keys is refused: no released avocadoctl verifies it, so it
+  is allowed only next to an Ed25519 key.
+  `connect keys register` now refuses a non-Ed25519 key, which Connect would
+  have recorded as Ed25519.
+- **An extension's SBOM excludes packages inherited from its seed dependency.**
+  When an extension's package database was seeded from the extension it
+  `depends_on`, the SBOM now lists only the packages the extension itself adds,
+  not the ones it inherited. This applies to both scope forms the scan emits:
+  `ext:<runtime>/<name>` for each runtime's extension and the runtime-less
+  `ext:<name>` for the install tree. SBOM contents change for every project
+  whose extensions use `depends_on`: an extension that depends on another
+  extension lists far fewer packages than before. The SBOM step also warns when
+  a seed dependency is missing from the scan, and when a dependency-seeded
+  extension still reports at least half of the packages its seed's database
+  held before subtraction, since either means inherited packages may still be
+  counted. A package the extension installs itself stays listed even when its
+  dependency holds the same name: a different version, release, architecture
+  or rebuild of that package is the extension's own.
+- **Deploy and build errors no longer send you to `connect trust promote-root`.**
+  A Connect-signed deploy (`avocado deploy --connect-sign`) needs a local
+  `signing.key` and `connect.server_key`, not a level 2 root promotion, which
+  hands the organization's root role to a key you hold. The "No root.json found"
+  error and the `--connect-sign` help now name `signing.key`,
+  `connect.server_key` and `--connect-sign`. The build error for a missing
+  `connect.server_key` now points at `avocado connect server-key`, which prints
+  the value to copy, since `promote-root` does not write that setting.
+- **`provision --bundle` stubs a missing `path:` feed.** A replay on a machine
+  that lacks a `path:` feed directory writes an empty, valid repo there and
+  prints a warning, instead of failing on the missing `repodata/repomd.xml`.
+  The stub needs no `createrepo_c` on the host, is refused when the feed
+  resolves outside the replay directory or through a symlink, and is reported
+  again, not rewritten, when a replay is retried in the same directory. It
+  helps only when the SDK needs nothing from that feed: a lock that pins
+  locally built SDK packages from the `path:` feed still fails, now with an
+  error naming the stubbed feeds.
+- **Update metadata versions follow the build host's generation time.** Every
+  TUF metadata `version` is the time `avocado build` signs, so a later build
+  always carries a greater version. A device that sets `versions = "enforce"`
+  refuses an older build (a deliberate downgrade) and a build from a host whose
+  clock is behind; installing an older build means re-signing it.
+- **The runtime manifest records the OS bundle digest.** It gains
+  `os_bundle.bundle_json_sha256`, and the build warns when `bundle.json` is
+  missing so the field cannot be written. avocadoctl refuses to stream a
+  runtime without that field, so until a release carries this change, a runtime
+  built by an earlier CLI cannot stream to a device running that avocadoctl.
+
 ### Fixed
 - **Signing out of the default Connect profile no longer leaves you signed
   out after signing in again.** `connect auth logout` of the default profile
-  makes the first remaining profile the default, and `connect auth login`
-  makes the profile it saves the default whenever the default names no
-  profile. A credentials file an older CLI left pointing at a removed profile
-  heals on the next login.
+  makes the first remaining profile by name the default, and says which
+  profile and server that is (JSON output gains `default_profile`). `connect
+  auth login` makes the profile it saves the default whenever the default
+  names no profile, so a credentials file an older CLI left pointing at a
+  removed profile heals on the next login.
+- **`--offline` reaches the replay's `sdk install`.** `provision --bundle`
+  passes `AVOCADO_OFFLINE=1` to the `sdk install` child it runs when the
+  replay is offline, so that child makes no snapshot or feed request either.
+  The variable is set for that child only, not in avocado's own environment.
+- **`provision --bundle` adds `--privileged` when priming Docker.** Replay
+  derives the provisioning container args the way `runtime provision` does,
+  so a bundled runtime whose extensions declare `docker_images` gets
+  `--privileged` and can start `dockerd`. An explicit `--privileged=false`
+  from the profile is kept.
+- **`connect clean` keeps comments after the connect-config extension.**
+  Removing `avocado-ext-connect-config` no longer deletes the blank lines and
+  comments that follow its block, such as a comment above the next extension
+  or a section header after the last one.
+- **`provision --bundle` gives the container the same device env as
+  `avocado provision`.** Replay binds a read-only copy of the host mount
+  table and exports it where `avocado provision` does. `AVOCADO_USB_PASSTHROUGH`
+  defaults to `0` under Docker Desktop and `1` elsewhere, and a `--env` value
+  you pass wins; it was always `1`. `AVOCADO_AGENT_SOCK` is also set when the
+  run is routed through the avocado-vm, not only when the socket exists on
+  the host.
+- **A file removed from `var_files` leaves var staging.** Var staging persists
+  between builds and the var image is made from it, so a file dropped from an
+  extension's or a runtime's `var_files` stayed and reached the device on the
+  next provision. `runtime build` now records what the `var_files` copies
+  place, in `.stamps/runtime/<runtime>/var-staging.files`, and on the next
+  build removes what the current `var_files` no longer provide. A directory
+  goes only when it is empty, and files that `var_files` did not place stay.
+  The first build with this version has no record, so it removes nothing:
+  files that an earlier version left stay. To remove them once, run
+  `avocado runtime clean <runtime>`, then `avocado install` and
+  `avocado build`.
+
+### Added
+- **`live_devices` in a provision profile's `container` block.** Set to
+  `true`, it bind-mounts the host's `/dev` into the provisioning container
+  and adds `--privileged` unless the profile sets `privileged`, because
+  Docker denies opening block and USB devices otherwise. The container
+  sees devices that appear or re-enumerate after it starts, such as a board
+  leaving USB recovery mode and coming back as a mass-storage device. It applies the same way to `avocado provision` and to
+  `avocado provision --bundle` replay. It is off by default. Set to `false`,
+  it strips a hand-written `/dev` bind (`-v` or `--mount`, any spelling of
+  the path) from the profile's or the SDK's `container_args`. `sdk.container`
+  rejects the key. Under hub USB scoping (`AVOCADO_USB_VIEW` set) a profile
+  that sets `live_devices: true` is refused before the container starts, in
+  `avocado provision` and in replay. A hand-written mount onto the container's
+  `/dev` is kept, as it was before hub scoping.
+  A `--privileged` container alone still sees the host's devices as they were
+  when it started.
+
+### Changed
+- **`avocado.lock` records providers.** A package requested by a Provides name, such as `kernel-module-*`, now has an entry in a new per-sysroot `providers` map naming the package that satisfied it; the existing version map is unchanged.
+- **Off-kernel exclusion covers any package named for another kernel version.** A package whose name ends in `-<version>` of an off-kernel version is now excluded, which can surface a dnf resolution error where an off-kernel package used to install silently.
+- **A kernel block with only `version` is now an error.** It pinned kernel-versioned packages to that version without installing a kernel image, so `runtime build` and `runtime install` now fail naming the runtime and asking for `package:` or `compile:`.
+- **Invalid runtime `kernel:` blocks fail instead of installing the default kernel.** `package` with `compile`, or `compile` without `install`, used to exit 0 with the platform default; the validation error is now reported.
+- **`avocado build` lists every stale install layer in one run.** It checks the SDK, each extension and each runtime and prints one fix command, and stamp fix commands are listed in dependency order.
+
+### Fixed
+- **Unsupported `var.compression` fails before provisioning does any work.** The value is probed with `mkfs.btrfs` first, so it errors before Docker is primed or the var image is touched.
+- **`avocado build` names compile sections it will not run.** It warns once per `sdk.compile` section that no extension, runtime kernel or runtime package references.
+- **A build volume still used by another tree is refused.** A copied project tree no longer silently shares the original's volume, and a moved tree gets a warning.
+- **`runtime install` warns when a top-level `kernel.package` is ignored.** It applies to a runtime with no `kernel:` entry, where the package was silently not installed.
+- **`enable_services` errors give the right fix.** A unit from the rootfs,
+  such as `systemd-networkd.service`, still fails the build. The error now
+  says that rootfs units are not supported yet. As a workaround, it gives
+  the overlay link to ship for each `WantedBy=` and `RequiredBy=` target of
+  the rootfs unit, and warns that nothing checks that the rootfs provides
+  the unit. A unit with no `WantedBy=` or `RequiredBy=` now gets the drop-in
+  path that can add one, and the error no longer claims an `[Install]`
+  section the unit does not have. The schema text for `enable_services` now
+  says only what the build supports.
+- **`enable_services` finds more units and reads `[Install]` as systemd
+  does.** Unit and drop-in paths that go through absolute symlinks now
+  resolve inside the sysroot, not in the build container. An empty
+  `WantedBy=` or `RequiredBy=` clears the targets set before it, and a key
+  with whitespace before it or around the `=` is read.
+
+### Added
+- **`avocado rubicon list` and `show` take `--output json`.** `show` prints one
+  board: `name`, `label`, `address`, `hub` (`{"kind": "local"}` or
+  `{"kind": "connect", "vm", "vm_name"}`), `vm_instance`, `status`, `state` and
+  the hub's `info` record. `status` is the one word to parse (`online`, `busy`,
+  `offline` or `unknown`); `state` is a one-line human summary for display.
+  `list` prints `{"rubicons": [...], "connect_error": ...}`, where
+  `connect_error` says why `--via auto` could not reach Connect, else `null`.
+  stdout carries the JSON alone; errors go to stderr. `show --output json`
+  never starts the avocado-vm.
+
+### Changed
+- **`avocado rubicon list` is one short line per board.** Columns are NAME,
+  LABEL, ADDRESS, HUB, STATUS (`online`, `busy`, `offline` or `unknown`) and FW,
+  sized to fit. Each output's level and the job queue moved to `rubicon show`,
+  which lists the outputs one per line beside the project's wiring.
 
 ## [1.2.0] - 2026-11-19
 
@@ -791,7 +943,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ext install` show the live checklist without `--force`; `-f` on `sdk
   install` and `runtime install` is hidden but still parses. `avocado install
   --force` (reseed every extension) is unchanged. (#275)
-
 
 ### Fixed
 - **`avocado build` no longer deletes the i.MX bootloader it then validates

@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 use crate::utils::config::{ComposedConfig, Config};
 use crate::utils::container::{RunConfig, SdkContainer};
+use crate::utils::ext_deps::DependencyGraph;
+use crate::utils::interpolation::interpolate_name;
 use crate::utils::lockfile::{LockFile, RepoSnapshot, RPM_SBOM_FIELDS, RPM_SBOM_FORMAT};
 use crate::utils::output::{print_info, print_success, OutputLevel};
 use crate::utils::output_format::{emit_json_object, JsonOutputGuard, OutputFormat};
@@ -83,9 +85,18 @@ impl Package {
         )
     }
 
-    /// The epoch as a comparable string, `""` when rpm reports none. rpm writes
-    /// `(none)` for an unset epoch, which is not the same as epoch 0 in the
-    /// tag but compares equal for every purpose here.
+    fn seed_key(&self) -> (&str, &str, &str, &str, &str) {
+        let (name, epoch, version, release, arch) = self.key();
+        (
+            name,
+            if epoch == "0" { "" } else { epoch },
+            version,
+            release,
+            arch,
+        )
+    }
+
+    /// The explicit epoch, or `""` when rpm reports none.
     fn epoch(&self) -> &str {
         present(&self.epoch).unwrap_or("")
     }
@@ -155,6 +166,20 @@ impl Package {
     }
 }
 
+type BuildsByName = BTreeMap<String, Vec<Package>>;
+
+fn contains_build(builds: &BuildsByName, package: &Package) -> bool {
+    builds.get(&package.name).is_some_and(|candidates| {
+        candidates.iter().any(|candidate| {
+            // If either header digest is missing, fall back to NEVRA.
+            package.seed_key() == candidate.seed_key()
+                && present(&package.sha256)
+                    .zip(present(&candidate.sha256))
+                    .is_none_or(|(digest, other)| digest == other)
+        })
+    })
+}
+
 /// A sysroot and the packages it holds that are its own.
 #[derive(Debug)]
 pub(crate) struct Scope {
@@ -167,6 +192,24 @@ pub(crate) struct Scope {
     /// could not read at all, and a row it could not read is the same claim in
     /// miniature.
     unreadable: usize,
+    /// The dependency this scope's rpm database was seeded from, when that is
+    /// not the rootfs. Carried so `seeding_warnings` can say which dependency a
+    /// failed subtraction was measured against.
+    seed: Option<Seed>,
+}
+
+/// What an extension's declared `depends_on` resolved to in the scan.
+#[derive(Debug, PartialEq)]
+enum Seed {
+    /// The dependency's scope and its non-rootfs (name, arch) pairs, used
+    /// to measure overlap in the reported SBOM.
+    Scope {
+        name: String,
+        inherited: BTreeSet<(String, String)>,
+    },
+    /// The dependency's name, which has no scope in the scan, so only the
+    /// rootfs transactions were subtracted.
+    Missing(String),
 }
 
 /// A scope's join key onto the runtime build manifest, so a consumer that
@@ -574,6 +617,41 @@ fn seeding_warnings(scopes: &[Scope]) -> Vec<String> {
         }
     }
 
+    // A healthy dependent's raw database already contains the seed's rows.
+    // Measure overlap in the reported packages to flag possible leakage.
+    for scope in scopes {
+        match &scope.seed {
+            Some(Seed::Missing(dep)) => warnings.push(format!(
+                "{} declares dependency {dep}, but {dep} has no scope in the scan, so only the \
+                 rootfs transactions were subtracted from it. Its installroot was seeded from \
+                 {dep}, so what it reports may still include packages inherited from {dep}.",
+                scope.name
+            )),
+            Some(Seed::Scope {
+                name: dep,
+                inherited,
+            }) if !inherited.is_empty() => {
+                let shared = scope
+                    .packages
+                    .iter()
+                    .filter(|p| inherited.contains(&(p.name.clone(), p.arch.clone())))
+                    .map(|p| (p.name.as_str(), p.arch.as_str()))
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                if shared * 2 >= inherited.len() {
+                    warnings.push(format!(
+                        "{} still reports {shared} of the {} packages in {dep}, the scope its \
+                         installroot was seeded from. Either it re-installs most of them, or \
+                         the inherited packages could not be told apart from its own.",
+                        scope.name,
+                        inherited.len()
+                    ));
+                }
+            }
+            Some(Seed::Scope { .. }) | None => {}
+        }
+    }
+
     warnings
 }
 
@@ -777,6 +855,48 @@ fn spdx_time(epoch: &str) -> Option<String> {
     Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
+/// Each extension's declared `depends_on` names, in order, keyed by the
+/// interpolated extension name the scan's scopes carry. An unreadable graph
+/// degrades to the rootfs rule with a warning: the SBOM then over-reports
+/// dependency packages, which is the old behaviour, rather than failing.
+fn extension_dependencies_of(
+    composed: &ComposedConfig,
+    target: &str,
+    warn: fn(&str),
+) -> BTreeMap<String, Vec<String>> {
+    let graph = match DependencyGraph::from_composed(composed, target) {
+        Ok(g) => g,
+        Err(e) => {
+            warn(&format!(
+                "Could not read extension dependencies ({e}); extensions seeded from a \
+                 dependency will list that dependency's packages as their own."
+            ));
+            return BTreeMap::new();
+        }
+    };
+    let Some(mapping) = composed
+        .merged_value
+        .get("extensions")
+        .and_then(|e| e.as_mapping())
+    else {
+        return BTreeMap::new();
+    };
+    mapping
+        .keys()
+        .filter_map(|k| k.as_str())
+        .map(|raw| interpolate_name(raw, target))
+        .filter_map(|name| {
+            let deps: Vec<String> = graph
+                .get(&name)?
+                .depends_on
+                .iter()
+                .map(|d| d.name.clone())
+                .collect();
+            (!deps.is_empty()).then_some((name, deps))
+        })
+        .collect()
+}
+
 pub struct SbomCommand {
     config_path: String,
     /// The global `--runs-on`, carried only so the command can refuse it.
@@ -921,6 +1041,11 @@ impl SbomCommand {
             );
         }
 
+        // Which extension seeded from which is a property of the config, so it
+        // is read here, before the container round trip that dumps the
+        // databases it is applied to.
+        let dependencies = extension_dependencies_of(&composed, &target, warn);
+
         let output = sysroot_scan::run_discovery(
             config,
             ScanRequest {
@@ -934,7 +1059,7 @@ impl SbomCommand {
         )
         .await?;
 
-        let scopes = self.parse_scopes(&output.stdout);
+        let scopes = self.parse_scopes_with(&output.stdout, &dependencies);
 
         // A scope whose database could not be read contributes no packages. An
         // SBOM silently missing a sysroot is worse than no SBOM: it is a
@@ -1093,9 +1218,42 @@ impl SbomCommand {
         Ok(parse_manifests(&out.stdout))
     }
 
+    /// The scope `scope`'s rpm database was seeded from when that is a
+    /// dependency rather than the rootfs, with the dependency's name:
+    /// `ext:<runtime>/<first dependency>` for a runtime's extension, and
+    /// `ext:<first dependency>` for the runtime-less install-tree scope, which
+    /// `ext/install.rs` seeds from the same first dependency.
+    fn seed_scope_of(
+        dependencies: &BTreeMap<String, Vec<String>>,
+        scope: &str,
+    ) -> Option<(String, String)> {
+        let rest = scope.strip_prefix("ext:")?;
+        let (runtime, name) = match rest.split_once('/') {
+            Some((runtime, name)) => (Some(runtime), name),
+            None => (None, rest),
+        };
+        let first = dependencies.get(name)?.first()?;
+        let seed = match runtime {
+            Some(runtime) => format!("ext:{runtime}/{first}"),
+            None => format!("ext:{first}"),
+        };
+        Some((seed, first.clone()))
+    }
+
     /// Map the raw dump onto packages, dropping what a scope only sees because
     /// its installroot was seeded from the rootfs.
+    #[cfg(test)]
     fn parse_scopes(&self, output: &str) -> Vec<Scope> {
+        self.parse_scopes_with(output, &BTreeMap::new())
+    }
+
+    /// Map the raw dump onto packages, given each extension's declared
+    /// `depends_on` (from the composed config, see `extension_dependencies_of`).
+    fn parse_scopes_with(
+        &self,
+        output: &str,
+        dependencies: &BTreeMap<String, Vec<String>>,
+    ) -> Vec<Scope> {
         let dumps = sysroot_scan::parse_scopes(output);
 
         let to_packages = |rows: &[Vec<String>]| -> Vec<Package> {
@@ -1127,68 +1285,39 @@ impl SbomCommand {
                 .collect()
         };
 
-        // An extension's installroot is seeded with a copy of the rootfs RPM
-        // database so dnf can resolve against the base without reinstalling it.
-        // Those rows are not what the extension ships, and a `contains` for
-        // them would claim the extension carries the whole base system.
-        //
-        // The seed is taken once, when the installroot is first created
-        // (`ext/install.rs` runs the `cp -rf .../rootfs/var/lib/rpm` setup only
-        // `if !sysroot_exists`, and `runtime/install.rs` likewise), so it goes
-        // stale as soon as the rootfs moves on.
-        //
-        // What separates the two is that rpm records an install *transaction*,
-        // not a per-package timestamp: every package of one `dnf install`
-        // shares one `INSTALLTID`. The seed is a byte copy of the rootfs
-        // database, so it arrives as whole transactions, and everything the
-        // extension installs afterwards forms transactions of its own. A
-        // transaction is therefore the seed exactly when every package in it
-        // is one the rootfs also holds.
-        //
-        // Two rules this replaces, both wrong on real data:
-        //
-        //   * Subtracting by NVRA drops a package the extension genuinely
-        //     installed whenever the rootfs holds the same version — on a real
-        //     project, 57 of the 113 packages a runtime installed, because
-        //     curl's and vim's dependency closure overlaps the base.
-        //
-        //   * Matching a row against the rootfs by transaction id assumes the
-        //     rootfs still carries the ids the seed was copied from. `install
-        //     --force` reinstalls the rootfs in one new transaction, which
-        //     replaces all of them at once — so nothing matched, and every
-        //     extension reported the whole 139-package base system as its own
-        //     content. `--output json` turns `--force` on by itself, so that
-        //     was the default in CI.
-        //
-        // Matching whole transactions survives both: the seed keeps its own
-        // ids whatever the rootfs does, and a transaction that installed
-        // anything the rootfs lacks is kept entire, overlap included.
-        //
-        // Membership is by name and architecture, not by version. A rootfs
-        // that upgrades one package leaves the extension holding a stale copy
-        // of it; on version, that one row would make its whole transaction —
-        // the entire seeded base — look like the extension's own content, and
-        // a single upgraded package would put 139 packages back into every
-        // extension. The name survives an upgrade, so the seed stays
-        // recognisable.
-        //
-        // What this cannot see: a transaction in which the extension installed
-        // *only* packages the rootfs already carries by name. It reads as
-        // seed, and the extension loses its `contains` for them. That is the
-        // benign direction — the packages are still in the document, under the
-        // rootfs — and it needs an extension that adds nothing the base lacks,
-        // which is an extension with no reason to exist. The opposite error
-        // hands every extension the whole base system.
-        let base_names: BTreeSet<(String, String)> = dumps
+        // Index each seed's raw rows so a chain also covers packages the
+        // first dependency inherited from its own seed.
+        let builds_of = |scope: &str| -> Option<BuildsByName> {
+            dumps.iter().find(|d| d.scope == scope).map(|d| {
+                let mut builds = BuildsByName::new();
+                for package in to_packages(&d.rows) {
+                    builds
+                        .entry(package.name.clone())
+                        .or_default()
+                        .push(package);
+                }
+                builds
+            })
+        };
+        let rootfs_packages = dumps
             .iter()
             .find(|d| d.scope == "rootfs")
-            .map(|d| {
-                to_packages(&d.rows)
-                    .into_iter()
-                    .map(|p| (p.name, p.arch))
-                    .collect()
+            .map_or_else(Vec::new, |d| to_packages(&d.rows));
+        let rootfs_names: BTreeSet<_> = rootfs_packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.arch.as_str()))
+            .collect();
+        let seed_scopes: BTreeSet<_> = dumps
+            .iter()
+            .filter_map(|d| Self::seed_scope_of(dependencies, &d.scope).map(|(scope, _)| scope))
+            .collect();
+        let seed_builds: BTreeMap<_, _> = seed_scopes
+            .into_iter()
+            .filter_map(|scope| {
+                let builds = builds_of(&scope)?;
+                Some((scope, builds))
             })
-            .unwrap_or_default();
+            .collect();
 
         dumps
             .into_iter()
@@ -1200,25 +1329,48 @@ impl SbomCommand {
                 // purpose. This counts only the ones the mapping could not
                 // read.
                 let unreadable = d.rows.len().saturating_sub(packages.len());
-                if seeded && !base_names.is_empty() {
-                    // The id is compared as rpm printed it. Grouping only needs
-                    // rows of one transaction to carry the same string, so an
-                    // id that is not a number still groups with its own copies
-                    // instead of collapsing every such row together.
-                    let mut all_in_base: BTreeMap<String, bool> = BTreeMap::new();
-                    for p in &packages {
-                        let entry = all_in_base
-                            .entry(p.installtid.trim().to_string())
-                            .or_insert(true);
-                        *entry &= base_names.contains(&(p.name.clone(), p.arch.clone()));
-                    }
-                    let seed_tids: BTreeSet<String> = all_in_base
+                let dependency = Self::seed_scope_of(dependencies, &d.scope);
+                let dependency_builds = dependency
+                    .as_ref()
+                    .and_then(|(scope, _)| seed_builds.get(scope));
+                let seed = dependency.map(|(scope, dep)| match dependency_builds {
+                    Some(builds) => Seed::Scope {
+                        name: scope,
+                        inherited: builds
+                            .values()
+                            .flatten()
+                            .filter(|p| !rootfs_names.contains(&(p.name.as_str(), p.arch.as_str())))
+                            .map(|p| (p.name.clone(), p.arch.clone()))
+                            .collect(),
+                    },
+                    None => Seed::Missing(dep),
+                });
+                if seeded {
+                    // Transaction IDs group rows within this scope. The seed copy
+                    // keeps the dependency's IDs, but is made only once: a later
+                    // upgrade in the dependency leaves a stale build here, so a
+                    // shared ID marks seed rows. Reinstalling the dependency
+                    // changes every ID, so other rows match on the full build.
+                    let dependency_tids: BTreeSet<&str> = dependency_builds
                         .into_iter()
-                        .filter(|(_, all)| *all)
-                        .map(|(tid, _)| tid)
+                        .flat_map(|builds| builds.values().flatten())
+                        .map(|p| p.installtid.trim())
+                        .collect();
+                    let own_tids: BTreeSet<String> = packages
+                        .iter()
+                        .filter(|p| match dependency_builds {
+                            Some(builds) => {
+                                !dependency_tids.contains(p.installtid.trim())
+                                    && !contains_build(builds, p)
+                            }
+                            // Rootfs copies can outlive in-place upgrades. A
+                            // version change would keep the entire stale transaction.
+                            None => !rootfs_names.contains(&(p.name.as_str(), p.arch.as_str())),
+                        })
+                        .map(|p| p.installtid.trim().to_string())
                         .collect();
 
-                    packages.retain(|p| !seed_tids.contains(p.installtid.trim()));
+                    packages.retain(|p| own_tids.contains(p.installtid.trim()));
                 }
                 Scope {
                     name: d.scope,
@@ -1226,6 +1378,7 @@ impl SbomCommand {
                     packages,
                     failed: d.failed,
                     unreadable,
+                    seed,
                 }
             })
             .collect()
@@ -2068,6 +2221,8 @@ fn emit_package(
 mod tests {
     use super::*;
 
+    const TEST_HEADER: &str = "b6042ed7a9d91889953b11b0456135d5b1bff1bee22a4ff197076e041dff6c85";
+
     fn cmd(include_sdk: bool) -> SbomCommand {
         SbomCommand::new(
             "avocado.yaml".to_string(),
@@ -2100,8 +2255,7 @@ mod tests {
         format!(
             "{name}\t{version}\t{release}\t{arch}\t{epoch}\t{license}\thttps://example.invalid\t\
              Avocado Developers <info@avocadolinux.org>\t{name}-{version}-{release}.src.rpm\t\
-             {}\t1684449060\t{installtid}\tA package\n",
-            "b6042ed7a9d91889953b11b0456135d5b1bff1bee22a4ff197076e041dff6c85"
+             {TEST_HEADER}\t1684449060\t{installtid}\tA package\n",
         )
     }
 
@@ -2848,6 +3002,757 @@ mod tests {
         assert_eq!(ext.packages[0].name, "myapp");
     }
 
+    fn deps(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.iter().map(|d| d.to_string()).collect()))
+            .collect()
+    }
+
+    fn ext_names<'a>(scopes: &'a [Scope], scope: &str) -> Vec<&'a str> {
+        scopes
+            .iter()
+            .find(|s| s.name == scope)
+            .unwrap_or_else(|| panic!("no scope {scope}"))
+            .packages
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn seed_dep_three_level_chain() {
+        // base is seeded from the rootfs and installs cuda; app is seeded
+        // from base, so its database arrives holding libc6 and cuda.
+        let rootfs = row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 1000);
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+             ##SCOPE\text:dev/base\t/runtimes/dev/extensions/base\n{rootfs}{}\
+             ##SCOPE\text:dev/app\t/runtimes/dev/extensions/app\n{rootfs}{}{}",
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("myapp", "1.0", "r0", "cortexa57", "MIT", "(none)", 3000),
+        );
+
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+        assert_eq!(ext_names(&scopes, "ext:dev/app"), vec!["myapp"]);
+        assert_eq!(ext_names(&scopes, "ext:dev/base"), vec!["cuda"]);
+    }
+
+    fn assert_dependent_builds(
+        rootfs: &str,
+        seed: &str,
+        dependent: &str,
+        expected: &[(&str, &str, &str, &str)],
+    ) {
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+             ##SCOPE\text:dev/base\t/x/dev/base\n{seed}\
+             ##SCOPE\text:dev/app\t/x/dev/app\n{dependent}\
+             ##SCOPE\text:base\t/x/base\n{seed}\
+             ##SCOPE\text:app\t/x/app\n{dependent}",
+        );
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+        for scope in ["ext:dev/app", "ext:app"] {
+            let packages = &scopes.iter().find(|s| s.name == scope).unwrap().packages;
+            let builds: Vec<_> = packages
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.as_str(),
+                        p.version.as_str(),
+                        p.arch.as_str(),
+                        p.sha256.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(builds, expected, "{scope}");
+        }
+    }
+
+    fn libfoo(version: &str, epoch: &str, tid: u64) -> String {
+        row_full("libfoo", version, "r0", "cortexa57", "MIT", epoch, tid)
+    }
+
+    #[test]
+    fn seed_dep_keeps_different_version_in_its_own_transaction() {
+        assert_dependent_builds(
+            "",
+            &libfoo("2", "(none)", 2000),
+            &libfoo("1", "(none)", 3000),
+            &[("libfoo", "1", "cortexa57", TEST_HEADER)],
+        );
+    }
+
+    #[test]
+    fn seed_dep_keeps_same_version_with_different_header() {
+        let rebuilt_header = "a".repeat(64);
+        assert_dependent_builds(
+            "",
+            &libfoo("2", "(none)", 2000),
+            &libfoo("2", "(none)", 3000).replace(TEST_HEADER, &rebuilt_header),
+            &[("libfoo", "2", "cortexa57", &rebuilt_header)],
+        );
+    }
+
+    #[test]
+    fn seed_dep_keeps_same_name_with_different_architecture() {
+        let noarch = row_full("libfoo", "2", "r0", "noarch", "MIT", "(none)", 3000);
+        assert_dependent_builds(
+            "",
+            &libfoo("2", "(none)", 2000),
+            &noarch,
+            &[("libfoo", "2", "noarch", TEST_HEADER)],
+        );
+    }
+
+    #[test]
+    fn seed_dep_matches_only_one_of_two_architectures_of_the_same_name() {
+        let seed_arch = libfoo("2", "(none)", 2000);
+        let seed_noarch = row_full("libfoo", "2", "r0", "noarch", "MIT", "(none)", 2000);
+        let app_arch = libfoo("1", "(none)", 3000);
+        let app_noarch = row_full("libfoo", "2", "r0", "noarch", "MIT", "(none)", 4000);
+        assert_dependent_builds(
+            "",
+            &format!("{seed_arch}{seed_noarch}"),
+            &format!("{app_arch}{app_noarch}"),
+            &[("libfoo", "1", "cortexa57", TEST_HEADER)],
+        );
+    }
+
+    #[test]
+    fn seed_dep_keeps_replacement_of_a_build_inherited_from_rootfs() {
+        // The current rootfs already has the replacement, but the dependency
+        // still holds the older build from when its own database was seeded.
+        let inherited = libfoo("1", "(none)", 1000);
+        let current_rootfs = libfoo("2", "(none)", 2000);
+        let replacement = libfoo("2", "(none)", 3000);
+        assert_dependent_builds(
+            &current_rootfs,
+            &inherited,
+            &replacement,
+            &[("libfoo", "2", "cortexa57", TEST_HEADER)],
+        );
+    }
+
+    #[test]
+    fn seed_dep_drops_seed_transaction_after_dependency_upgrade() {
+        // app was seeded when base held libfoo 1 and libbar 1; base later
+        // upgraded libfoo, which app's copy never sees.
+        let libbar = row_full("libbar", "1", "r0", "cortexa57", "MIT", "(none)", 2000);
+        let zlib = row_full("zlib", "1", "r0", "cortexa57", "MIT", "(none)", 3000);
+        assert_dependent_builds(
+            "",
+            &format!("{}{libbar}", libfoo("2", "(none)", 2500)),
+            &format!("{}{libbar}{zlib}", libfoo("1", "(none)", 2000)),
+            &[("zlib", "1", "cortexa57", TEST_HEADER)],
+        );
+    }
+
+    #[test]
+    fn seed_dep_drops_identical_reinstall() {
+        assert_dependent_builds(
+            "",
+            &libfoo("2", "(none)", 2000),
+            &libfoo("2", "(none)", 3000),
+            &[],
+        );
+    }
+
+    #[test]
+    fn seed_dep_drops_transaction_matching_seed_including_inherited_rows() {
+        let rootfs = row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 2000);
+        let seed = format!("{rootfs}{}", libfoo("2", "(none)", 2000));
+        assert_dependent_builds(&rootfs, &seed, &seed, &[]);
+    }
+
+    #[test]
+    fn seed_dep_keeps_matching_rows_in_a_transaction_with_a_different_build() {
+        let seed_libfoo = libfoo("2", "(none)", 2000);
+        let seed_libbar = row_full("libbar", "1", "r0", "cortexa57", "MIT", "(none)", 2000);
+        let app_libbar = row_full("libbar", "1", "r0", "cortexa57", "MIT", "(none)", 3000);
+        assert_dependent_builds(
+            "",
+            &format!("{seed_libfoo}{seed_libbar}"),
+            &format!("{}{app_libbar}", libfoo("1", "(none)", 3000)),
+            &[
+                ("libfoo", "1", "cortexa57", TEST_HEADER),
+                ("libbar", "1", "cortexa57", TEST_HEADER),
+            ],
+        );
+    }
+
+    #[test]
+    fn seed_dep_treats_zero_and_absent_epoch_as_equal() {
+        assert_dependent_builds(
+            "",
+            &libfoo("2", "0", 2000),
+            &libfoo("2", "(none)", 3000),
+            &[],
+        );
+    }
+
+    #[test]
+    fn seed_dep_matches_by_nevra_if_either_header_is_missing() {
+        let with_header = libfoo("2", "(none)", 3000);
+        let without_header = with_header.replace(TEST_HEADER, "(none)");
+        assert_dependent_builds("", &with_header, &without_header, &[]);
+        assert_dependent_builds("", &without_header, &with_header, &[]);
+    }
+
+    #[test]
+    fn seed_dep_own_transaction_overlap_kept() {
+        // app upgrades libfoo, which base holds, in the same transaction that
+        // installs myapp. The transaction installed something new, so it is
+        // kept whole.
+        let rootfs = row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 1000);
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+             ##SCOPE\text:dev/base\t/runtimes/dev/extensions/base\n{rootfs}{}{}\
+             ##SCOPE\text:dev/app\t/runtimes/dev/extensions/app\n{rootfs}{}{}{}",
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("libfoo", "1.0", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("libfoo", "1.1", "r0", "cortexa57", "MIT", "(none)", 3000),
+            row_full("myapp", "1.0", "r0", "cortexa57", "MIT", "(none)", 3000),
+        );
+
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+        assert_eq!(ext_names(&scopes, "ext:dev/app"), vec!["libfoo", "myapp"]);
+        assert_eq!(ext_names(&scopes, "ext:dev/base"), vec!["cuda", "libfoo"]);
+    }
+
+    #[test]
+    fn seed_dep_two_dependencies_first_only() {
+        // The seed is the first dependency (ext/install.rs); what only the
+        // second one holds is the extension's own as far as the database can
+        // tell.
+        let rootfs = row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 1000);
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+             ##SCOPE\text:dev/base\t/runtimes/dev/extensions/base\n{rootfs}{}\
+             ##SCOPE\text:dev/other\t/runtimes/dev/extensions/other\n{rootfs}{}\
+             ##SCOPE\text:dev/app\t/runtimes/dev/extensions/app\n{rootfs}{}{}{}",
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("onlyother", "1.0", "r0", "cortexa57", "MIT", "(none)", 2500),
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("onlyother", "1.0", "r0", "cortexa57", "MIT", "(none)", 2500),
+            row_full("myapp", "1.0", "r0", "cortexa57", "MIT", "(none)", 3000),
+        );
+
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base", "other"])]));
+        assert_eq!(
+            ext_names(&scopes, "ext:dev/app"),
+            vec!["onlyother", "myapp"]
+        );
+    }
+
+    /// A composed config, not a hand-built map: the dependency name carries a
+    /// `{{ avocado.target }}` template that composition interpolates, and one
+    /// extension declares two dependencies of which only the first seeds.
+    #[test]
+    fn a_composed_config_seeds_each_scope_from_its_first_declared_dependency() {
+        fn no_warn(_: &str) {}
+        let yaml = r#"
+default_target: jetson-agx-orin
+supported_targets:
+  - jetson-agx-orin
+runtimes:
+  j5012:
+    target-jetson-agx-orin:
+      extensions:
+        - user-fleet
+        - user-nav
+extensions:
+  "avocado-bsp-{{ avocado.target }}":
+    version: "1.0.0"
+    packages: { nvidia: '*' }
+  user-nvidia:
+    version: "1.0.0"
+    depends_on:
+      - "avocado-bsp-{{ avocado.target }}"
+    packages: { cuda: '*' }
+  user-fleet:
+    version: "1.0.0"
+    depends_on:
+      - user-nvidia
+      - user-other
+    packages: { caddy: '*' }
+  user-other:
+    version: "1.0.0"
+    packages: { onlyother: '*' }
+  user-nav:
+    version: "1.0.0"
+    depends_on:
+      - user-nvidia
+    packages: { user-microros: '*' }
+"#;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("avocado.yaml");
+        std::fs::write(&path, yaml).unwrap();
+        let composed = Config::load_composed(path.to_str().unwrap(), Some("jetson-agx-orin"))
+            .expect("composes");
+
+        let map = extension_dependencies_of(&composed, "jetson-agx-orin", no_warn);
+        assert_eq!(
+            map,
+            deps(&[
+                ("user-nvidia", &["avocado-bsp-jetson-agx-orin"]),
+                ("user-fleet", &["user-nvidia", "user-other"]),
+                ("user-nav", &["user-nvidia"]),
+            ])
+        );
+
+        // One scope's dump: the rootfs row every installroot is seeded with,
+        // then the rows its database holds.
+        let scope_dump = |name: &str, rows: &[(&str, u64)]| -> String {
+            let mut s = format!("##SCOPE\t{name}\t/x/{name}\n");
+            s.push_str(&row_full(
+                "libc6",
+                "2.39",
+                "r0",
+                "cortexa57",
+                "MIT",
+                "(none)",
+                1000,
+            ));
+            for (p, t) in rows {
+                s.push_str(&row_full(p, "1", "r0", "cortexa57", "MIT", "(none)", *t));
+            }
+            s
+        };
+        let bsp_rows = [("nvidia", 2000)];
+        let nvidia_rows = [("nvidia", 2000), ("cuda", 2500)];
+        // user-fleet's second dependency is not its seed, so what only
+        // user-other holds stays in user-fleet's own list.
+        let fleet_rows = [
+            ("nvidia", 2000),
+            ("cuda", 2500),
+            ("onlyother", 2700),
+            ("caddy", 3000),
+        ];
+        let nav_rows = [("nvidia", 2000), ("cuda", 2500), ("user-microros", 3000)];
+
+        for prefix in ["ext:j5012/", "ext:"] {
+            let name = |ext: &str| format!("{prefix}{ext}");
+            let mut dump = String::from("##SCOPE\trootfs\t/rootfs\n");
+            dump.push_str(&row_full(
+                "libc6",
+                "2.39",
+                "r0",
+                "cortexa57",
+                "MIT",
+                "(none)",
+                1000,
+            ));
+            dump.push_str(&scope_dump(&name("avocado-bsp-jetson-agx-orin"), &bsp_rows));
+            dump.push_str(&scope_dump(&name("user-nvidia"), &nvidia_rows));
+            dump.push_str(&scope_dump(&name("user-fleet"), &fleet_rows));
+            dump.push_str(&scope_dump(&name("user-nav"), &nav_rows));
+
+            let scopes = cmd(false).parse_scopes_with(&dump, &map);
+            let names = |ext: &str| ext_names(&scopes, &name(ext));
+            assert_eq!(names("avocado-bsp-jetson-agx-orin"), vec!["nvidia"]);
+            assert_eq!(names("user-nvidia"), vec!["cuda"]);
+            assert_eq!(names("user-fleet"), vec!["onlyother", "caddy"]);
+            assert_eq!(names("user-nav"), vec!["user-microros"]);
+        }
+    }
+
+    #[test]
+    fn seed_dep_none_matches_rootfs_rule() {
+        // No declared dependency: only the rootfs transaction is dropped, so
+        // a package another extension also holds stays.
+        let rootfs = row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 1000);
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+             ##SCOPE\text:dev/base\t/runtimes/dev/extensions/base\n{rootfs}{}\
+             ##SCOPE\text:dev/app\t/runtimes/dev/extensions/app\n{rootfs}{}{}",
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("myapp", "1.0", "r0", "cortexa57", "MIT", "(none)", 3000),
+        );
+
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("base", &[])]));
+        assert_eq!(ext_names(&scopes, "ext:dev/app"), vec!["cuda", "myapp"]);
+        assert_eq!(ext_names(&scopes, "ext:dev/base"), vec!["cuda"]);
+    }
+
+    #[test]
+    fn a_dependency_with_no_scope_is_reported_and_the_rootfs_is_still_subtracted() {
+        // app declares base, but the scan holds no base scope. The rootfs rule
+        // still applies, and without a warning the chained seed that was left
+        // in place would go unnoticed.
+        let rootfs = row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 1000);
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}{}\
+             ##SCOPE\text:dev/app\t/runtimes/dev/extensions/app\n{rootfs}{}",
+            row_full("zlib", "1.3", "r0", "cortexa57", "MIT", "(none)", 1000),
+            row_full("myapp", "1.0", "r0", "cortexa57", "MIT", "(none)", 3000),
+        );
+
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+        assert_eq!(ext_names(&scopes, "ext:dev/app"), vec!["myapp"]);
+        assert_eq!(
+            seeding_warnings(&scopes),
+            vec![
+                "ext:dev/app declares dependency base, but base has no scope in the scan, so \
+                 only the rootfs transactions were subtracted from it. Its installroot was \
+                 seeded from base, so what it reports may still include packages inherited \
+                 from base."
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_chained_scope_as_large_as_its_seed_is_warned_about() {
+        // The subtraction against base failed: app's database holds base's rows
+        // in the same transaction as its own package, so the rule cannot tell
+        // them apart and keeps the transaction whole. base's database held 3
+        // rows (the rootfs one and two of its own), and app reports 3.
+        let rootfs = row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 1000);
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+             ##SCOPE\text:dev/base\t/runtimes/dev/extensions/base\n{rootfs}{}{}\
+             ##SCOPE\text:dev/app\t/runtimes/dev/extensions/app\n{rootfs}{}{}{}",
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("cudnn", "9", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 3000),
+            row_full("cudnn", "9", "r0", "cortexa57", "MIT", "(none)", 3000),
+            row_full("myapp", "1.0", "r0", "cortexa57", "MIT", "(none)", 3000),
+        );
+
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+        assert_eq!(
+            seeding_warnings(&scopes),
+            vec![
+                "ext:dev/app still reports 2 of the 2 packages in ext:dev/base, the scope its \
+                 installroot was seeded from. Either it re-installs most of them, or the \
+                 inherited packages could not be told apart from its own."
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_total_leak_is_warned_about_even_when_the_seed_inherited_a_large_rootfs() {
+        // base's database holds 4 rootfs rows and 2 of its own. app leaks both
+        // own rows. Against all 6 rows that is 2 of 6, under the threshold;
+        // against base's 2 own packages it is all of them.
+        let rootfs_rows = |tid: u32| {
+            ["a", "b", "c", "d"]
+                .iter()
+                .map(|n| row_full(n, "1", "r0", "cortexa57", "MIT", "(none)", tid.into()))
+                .collect::<String>()
+        };
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{}\
+             ##SCOPE\text:dev/base\t/runtimes/dev/extensions/base\n{}{}{}\
+             ##SCOPE\text:dev/app\t/runtimes/dev/extensions/app\n{}{}{}{}",
+            rootfs_rows(1000),
+            rootfs_rows(1000),
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("cudnn", "9", "r0", "cortexa57", "MIT", "(none)", 2000),
+            rootfs_rows(1000),
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 3000),
+            row_full("cudnn", "9", "r0", "cortexa57", "MIT", "(none)", 3000),
+            row_full("myapp", "1.0", "r0", "cortexa57", "MIT", "(none)", 3000),
+        );
+
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+        let warnings = seeding_warnings(&scopes);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("still reports 2 of the 2 packages in ext:dev/base")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_healthy_chain_emits_no_warning() {
+        let rootfs = row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 1000);
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}{}{}\
+             ##SCOPE\text:dev/base\t/runtimes/dev/extensions/base\n{rootfs}{}{}\
+             ##SCOPE\text:dev/app\t/runtimes/dev/extensions/app\n{rootfs}{}{}{}",
+            row_full("zlib", "1.3", "r0", "cortexa57", "MIT", "(none)", 1000),
+            row_full("bash", "5.2", "r0", "cortexa57", "MIT", "(none)", 1000),
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("cudnn", "9", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("cudnn", "9", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("myapp", "1.0", "r0", "cortexa57", "MIT", "(none)", 3000),
+        );
+
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+        assert_eq!(ext_names(&scopes, "ext:dev/app"), vec!["myapp"]);
+        assert!(seeding_warnings(&scopes).is_empty());
+    }
+
+    #[test]
+    fn a_chain_adding_more_than_the_seeds_own_packages_emits_no_warning() {
+        // base inherits four rootfs packages and adds two, so it reports 2 once
+        // the seed is subtracted but its database held 6 rows. app is seeded
+        // from that database and adds eight of its own: more than base's 6
+        // unsubtracted rows, sharing none of them. A size comparison would warn
+        // on every healthy chain whose dependent outgrows its seed (492 against
+        // 359 on a real project); only overlap with the seed marks a failure.
+        let rootfs = format!(
+            "{}{}{}{}",
+            row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 1000),
+            row_full("zlib", "1.3", "r0", "cortexa57", "MIT", "(none)", 1000),
+            row_full("bash", "5.2", "r0", "cortexa57", "MIT", "(none)", 1000),
+            row_full("sed", "4.9", "r0", "cortexa57", "MIT", "(none)", 1000),
+        );
+        let base_own = format!(
+            "{}{}",
+            row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000),
+            row_full("cudnn", "9", "r0", "cortexa57", "MIT", "(none)", 2000),
+        );
+        let app_own: String = (0..8)
+            .map(|i| {
+                row_full(
+                    &format!("myapp{i}"),
+                    "1.0",
+                    "r0",
+                    "cortexa57",
+                    "MIT",
+                    "(none)",
+                    3000,
+                )
+            })
+            .collect();
+        // The rootfs holds more packages than any extension here, so the
+        // rootfs tripwire stays quiet and only the chain rule is exercised.
+        let rootfs_extra: String = (0..8)
+            .map(|i| {
+                row_full(
+                    &format!("r{i}"),
+                    "1",
+                    "r0",
+                    "cortexa57",
+                    "MIT",
+                    "(none)",
+                    1000,
+                )
+            })
+            .collect();
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}{rootfs_extra}\
+             ##SCOPE\text:dev/base\t/runtimes/dev/extensions/base\n{rootfs}{base_own}\
+             ##SCOPE\text:dev/app\t/runtimes/dev/extensions/app\n{rootfs}{base_own}{app_own}",
+        );
+
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+        assert_eq!(ext_names(&scopes, "ext:dev/base"), vec!["cuda", "cudnn"]);
+        assert_eq!(ext_names(&scopes, "ext:dev/app").len(), 8);
+        assert_eq!(seeding_warnings(&scopes), Vec::<String>::new());
+    }
+
+    /// A seed `ext:dev/base` of 1 rootfs package and 9 of its own (10 in all),
+    /// and an `ext:dev/app` whose dump is that seed plus `app_tx`, the rows of
+    /// its own transaction.
+    fn overlap_dump(app_tx: &str) -> String {
+        let row = |n: &str, tid| row_full(n, "1", "r0", "cortexa57", "MIT", "(none)", tid);
+        let rootfs = row("libc6", 1000);
+        let base_own: String = (0..9).map(|i| row(&format!("p{i}"), 2000)).collect();
+        format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+             ##SCOPE\text:dev/base\t/x/base\n{rootfs}{base_own}\
+             ##SCOPE\text:dev/app\t/x/app\n{rootfs}{base_own}{app_tx}"
+        )
+    }
+
+    #[test]
+    fn a_chained_scope_reinstalling_a_few_seed_packages_emits_no_warning() {
+        // app re-installs p0 and p1 in its own transaction and adds 20: it
+        // shares 2 of the seed's 10 packages, a legitimate partial overlap.
+        let row = |n: &str| row_full(n, "2", "r0", "cortexa57", "MIT", "(none)", 3000);
+        let mut tx = format!("{}{}", row("p0"), row("p1"));
+        tx.extend((0..20).map(|i| row(&format!("n{i}"))));
+
+        let scopes = cmd(false).parse_scopes_with(&overlap_dump(&tx), &deps(&[("app", &["base"])]));
+        assert_eq!(ext_names(&scopes, "ext:dev/app").len(), 22);
+        assert_eq!(seeding_warnings(&scopes), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_chained_scope_still_holding_most_seed_packages_warns() {
+        // app's own transaction carries p0..p5 beside myapp, so the rule keeps
+        // it whole: 6 of the seed's 10 packages remain.
+        let row = |n: &str| row_full(n, "2", "r0", "cortexa57", "MIT", "(none)", 3000);
+        let mut tx = row("myapp");
+        tx.extend((0..6).map(|i| row(&format!("p{i}"))));
+
+        let scopes = cmd(false).parse_scopes_with(&overlap_dump(&tx), &deps(&[("app", &["base"])]));
+        assert_eq!(
+            seeding_warnings(&scopes),
+            vec![
+                "ext:dev/app still reports 6 of the 9 packages in ext:dev/base, the scope its \
+                 installroot was seeded from. Either it re-installs most of them, or the \
+                 inherited packages could not be told apart from its own."
+                    .to_string()
+            ]
+        );
+    }
+
+    /// One extension in all three names the scan gives it, each seeded from
+    /// the same dependency's scope of the same layout.
+    fn three_layout_dump() -> String {
+        let rootfs = row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 1000);
+        let cuda = row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000);
+        let myapp = row_full("myapp", "1.0", "r0", "cortexa57", "MIT", "(none)", 3000);
+        let mut dump = format!("##SCOPE\trootfs\t/rootfs\n{rootfs}");
+        for name in ["ext:dev/base", "ext:j5012/base", "ext:base"] {
+            dump.push_str(&format!("##SCOPE\t{name}\t/x/base\n{rootfs}{cuda}"));
+        }
+        for name in ["ext:dev/app", "ext:j5012/app", "ext:app"] {
+            dump.push_str(&format!("##SCOPE\t{name}\t/x/app\n{rootfs}{cuda}{myapp}"));
+        }
+        dump
+    }
+
+    #[test]
+    fn seed_dep_legacy_scope_names_are_subtracted() {
+        // The install tree's `ext:<name>` scope names no runtime, and
+        // ext/install.rs seeds it from the first dependency's sysroot just the
+        // same.
+        let rootfs = row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 1000);
+        let cuda = row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000);
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+             ##SCOPE\text:base\t/extensions/base\n{rootfs}{cuda}\
+             ##SCOPE\text:app\t/extensions/app\n{rootfs}{cuda}{}",
+            row_full("myapp", "1.0", "r0", "cortexa57", "MIT", "(none)", 3000),
+        );
+
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+        assert_eq!(ext_names(&scopes, "ext:app"), vec!["myapp"]);
+        assert_eq!(ext_names(&scopes, "ext:base"), vec!["cuda"]);
+        assert_eq!(seeding_warnings(&scopes), Vec::<String>::new());
+    }
+
+    #[test]
+    fn seed_dep_both_layouts_in_one_dump_are_all_subtracted() {
+        // A project scanned with a runtime holds ext:<runtime>/<name> for each
+        // runtime plus the runtime-less install-tree scope.
+        let scopes =
+            cmd(false).parse_scopes_with(&three_layout_dump(), &deps(&[("app", &["base"])]));
+        for name in ["ext:dev/app", "ext:j5012/app", "ext:app"] {
+            assert_eq!(ext_names(&scopes, name), vec!["myapp"], "{name}");
+        }
+        for name in ["ext:dev/base", "ext:j5012/base", "ext:base"] {
+            assert_eq!(ext_names(&scopes, name), vec!["cuda"], "{name}");
+        }
+        assert_eq!(seeding_warnings(&scopes), Vec::<String>::new());
+    }
+
+    #[test]
+    fn seed_dep_legacy_scope_whose_seed_is_missing_warns_and_uses_the_rootfs_rule() {
+        let rootfs = row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 1000);
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}{}\
+             ##SCOPE\text:app\t/extensions/app\n{rootfs}{}",
+            row_full("zlib", "1.3", "r0", "cortexa57", "MIT", "(none)", 1000),
+            row_full("myapp", "1.0", "r0", "cortexa57", "MIT", "(none)", 3000),
+        );
+
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+        assert_eq!(ext_names(&scopes, "ext:app"), vec!["myapp"]);
+        assert_eq!(
+            seeding_warnings(&scopes),
+            vec![
+                "ext:app declares dependency base, but base has no scope in the scan, so \
+                 only the rootfs transactions were subtracted from it. Its installroot was \
+                 seeded from base, so what it reports may still include packages inherited \
+                 from base."
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn seed_dep_legacy_three_level_chain() {
+        let rootfs = row_full("libc6", "2.39", "r0", "cortexa57", "MIT", "(none)", 1000);
+        let cuda = row_full("cuda", "12", "r0", "cortexa57", "MIT", "(none)", 2000);
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+             ##SCOPE\text:base\t/extensions/base\n{rootfs}{cuda}\
+             ##SCOPE\text:mid\t/extensions/mid\n{rootfs}{cuda}{}\
+             ##SCOPE\text:app\t/extensions/app\n{rootfs}{cuda}{}{}",
+            row_full("cudnn", "9", "r0", "cortexa57", "MIT", "(none)", 3000),
+            row_full("cudnn", "9", "r0", "cortexa57", "MIT", "(none)", 3000),
+            row_full("myapp", "1.0", "r0", "cortexa57", "MIT", "(none)", 4000),
+        );
+
+        let scopes =
+            cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["mid"]), ("mid", &["base"])]));
+        assert_eq!(ext_names(&scopes, "ext:app"), vec!["myapp"]);
+        assert_eq!(ext_names(&scopes, "ext:mid"), vec!["cudnn"]);
+        assert_eq!(ext_names(&scopes, "ext:base"), vec!["cuda"]);
+    }
+
+    #[test]
+    fn upload_fragments_leave_out_the_runtime_less_extension_scopes() {
+        // Subtracting the legacy scopes must not pull them into a runtime's
+        // upload: build_fragments keeps only the scopes in_runtime names.
+        let c = cmd(false);
+        let dump = three_layout_dump();
+        let scopes = c.parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+        let manifest = serde_json::json!({
+            "os_bundle": {"image_id": "os-image"},
+            "extensions": [
+                {"name": "base", "image_id": "base-image"},
+                {"name": "app", "image_id": "app-image"},
+            ],
+        });
+        let mut warnings: Vec<String> = Vec::new();
+        let fragments = c.build_fragments(&scopes, &manifest, "jetson", None, "dev", &mut |w| {
+            warnings.push(w.to_string())
+        });
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let counts: BTreeMap<&str, usize> = fragments
+            .iter()
+            .map(|f| (f.image_id.as_str(), f.package_count))
+            .collect();
+        assert_eq!(
+            counts,
+            BTreeMap::from([("os-image", 1), ("base-image", 1), ("app-image", 1)])
+        );
+        for fragment in &fragments {
+            let text = String::from_utf8(fragment.bytes.clone()).unwrap();
+            for name in ["ext:app", "ext:base", "ext:j5012/app", "ext:j5012/base"] {
+                assert!(
+                    !text.contains(&format!("\"{name}\"")),
+                    "{name} leaked into {}",
+                    fragment.artifact_name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_rootfs_seeded_scope_is_compared_against_the_rootfs_only() {
+        // No declared dependency: a scope as large as the rootfs is named for
+        // the rootfs tripwire alone, and the dependency tripwire stays out.
+        let dump = format!(
+            "##SCOPE\trootfs\t/rootfs\n{}{}\
+             ##SCOPE\text:dev/app\t/runtimes/dev/extensions/app\n{}{}",
+            row("libc6", "2.39", "r0.2", "cortexa57", "MIT"),
+            row("bash", "5.2", "r0.0", "cortexa57", "GPL-3.0-or-later"),
+            row_full("libc6", "2.39", "r0.2", "cortexa57", "MIT", "(none)", 7),
+            row_full("myapp", "1.0", "r0.0", "cortexa57", "MIT", "(none)", 7),
+        );
+
+        let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &[])]));
+        let warnings = seeding_warnings(&scopes);
+        assert_eq!(warnings.len(), 1, "got: {warnings:?}");
+        assert!(warnings[0].contains("at least as many packages as the rootfs"));
+    }
+
     #[test]
     fn the_json_summary_reports_every_scope_including_the_empty_ones() {
         // With `--output json -o file` the document goes to the file and stdout
@@ -2984,18 +3889,10 @@ mod tests {
     }
 
     #[test]
-    fn a_drifted_rootfs_does_not_turn_seeded_rows_into_extension_content() {
-        // The seed is copied once, when the installroot is created, so it goes
-        // stale as soon as the rootfs upgrades. Matching by NVRA against the
-        // current rootfs then reports the extension's stale copy as content it
-        // ships — a package that is not on the device at all.
-        //
-        // A stale row matches no rootfs row at all, so what dates it is the
-        // rest of the seed: `busybox` below is still identical on both sides,
-        // which places the copy at transaction 1000 and makes the stale
-        // `libc6` older than the extension itself. That is the real shape — a
-        // seeded installroot holds the whole base, of which one package
-        // drifted.
+    fn a_stale_rootfs_seed_transaction_is_still_dropped() {
+        // An installroot's rootfs copy can go stale after an in-place upgrade.
+        // Comparing full builds would report the whole seeded transaction as
+        // extension content because libc6 changed in the current rootfs.
         let dump = format!(
             "##SCOPE\trootfs\t/rootfs\n{}{}\
              ##SCOPE\text:dev/app\t/runtimes/dev/extensions/app\n{}{}{}",
@@ -3057,15 +3954,8 @@ mod tests {
         // Pinned deliberately, because it is the price of matching whole
         // transactions.
         //
-        // A transaction holding only packages the rootfs already carries by
-        // name is indistinguishable from a copy of the rootfs database, so it
-        // reads as seed and the extension loses its `contains` for them. They
-        // stay in the document under the rootfs, so the inventory is complete
-        // — only the placement is missed.
-        //
-        // The opposite error is worse in the direction that matters: reading
-        // such a transaction as content means one package the rootfs upgraded
-        // puts the entire seeded base back into every extension.
+        // A transaction whose name and architecture pairs all occur in the
+        // rootfs is treated as inherited, even for an explicit reinstall.
         let dump = format!(
             "##SCOPE\trootfs\t/rootfs\n{}\
              ##SCOPE\text:dev/app\t/runtimes/dev/extensions/app\n{}",
