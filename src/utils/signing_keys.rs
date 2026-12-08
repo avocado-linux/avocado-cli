@@ -192,14 +192,30 @@ pub fn save_keypair(
     // Store the 32-byte seed, which can be used to reconstruct the key
     let seed_bytes = signing_key.seed();
     let private_key_b64 = BASE64_STANDARD.encode(seed_bytes.as_ref());
-    fs::write(&private_key_path, &private_key_b64).with_context(|| {
-        format!(
-            "Failed to write private key: {}",
-            private_key_path.display()
-        )
-    })?;
 
-    // Set restrictive permissions on private key (Unix only)
+    // Created 0600 from the first byte (never write-then-chmod: under a
+    // permissive umask the seed would be readable in between), and never over
+    // an existing file, which would be another key's seed.
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&private_key_path)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(private_key_b64.as_bytes())
+        })
+        .with_context(|| {
+            format!(
+                "Failed to write private key: {}",
+                private_key_path.display()
+            )
+        })?;
+
+    // Belt and braces: the file is already 0600 from creation.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -386,6 +402,7 @@ pub(crate) mod hex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
     use tempfile::TempDir;
 
     #[test]
@@ -436,6 +453,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn a_secret_never_lands_in_the_directory_the_sdk_mounts() {
         // The container tells the cli where the mount is with
         // AVOCADO_SIGNING_KEYS_DIR. get_secrets_dir must ignore it: honouring it
@@ -503,6 +521,72 @@ mod tests {
 
         delete_key_files_at(&secrets.join("abc123")).unwrap();
         assert!(!secret.exists(), "the recovery master survived removal");
+    }
+
+    /// Run `f` with AVOCADO_SIGNING_KEYS_DIR pointing at `dir` and the process
+    /// umask set to `umask`, restoring both afterwards. Callers are `#[serial]`:
+    /// the environment and the umask are process-wide.
+    #[cfg(unix)]
+    fn with_keys_dir_and_umask<T>(dir: &Path, umask: libc::mode_t, f: impl FnOnce() -> T) -> T {
+        let previous_env = std::env::var_os("AVOCADO_SIGNING_KEYS_DIR");
+        std::env::set_var("AVOCADO_SIGNING_KEYS_DIR", dir);
+        let previous_umask = unsafe { libc::umask(umask) };
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        unsafe { libc::umask(previous_umask) };
+        match previous_env {
+            Some(v) => std::env::set_var("AVOCADO_SIGNING_KEYS_DIR", v),
+            None => std::env::remove_var("AVOCADO_SIGNING_KEYS_DIR"),
+        }
+        match out {
+            Ok(v) => v,
+            Err(e) => std::panic::resume_unwind(e),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn a_private_key_is_created_0600_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        // umask 000 is the real check: a plain fs::write would produce 0666
+        // there, so 0600 can only come from the mode given at open time.
+        for umask in [0o022, 0o000] {
+            let dir = TempDir::new().unwrap();
+            let (sk, pk) = generate_keypair();
+            let keyid = generate_keyid(&pk);
+            with_keys_dir_and_umask(dir.path(), umask, || {
+                save_keypair(&keyid, &sk, &pk).unwrap();
+            });
+            let key = dir.path().join(format!("{keyid}.key"));
+            let mode = fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "private key mode under umask {umask:03o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn an_existing_private_key_is_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let (sk, pk) = generate_keypair();
+        let keyid = generate_keyid(&pk);
+        let key = dir.path().join(format!("{keyid}.key"));
+        fs::write(&key, b"old").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let result = with_keys_dir_and_umask(dir.path(), 0o022, || save_keypair(&keyid, &sk, &pk));
+
+        assert!(
+            result.is_err(),
+            "an existing key file must make saving fail"
+        );
+        assert_eq!(fs::read(&key).unwrap(), b"old");
+        assert_eq!(
+            fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "the existing file's mode must stay untouched"
+        );
     }
 
     #[test]
