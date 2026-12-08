@@ -673,74 +673,6 @@ impl ComposedConfig {
             .map(|s| s.as_str())
             .unwrap_or(&self.config_path)
     }
-
-    /// Resolve a path relative to an extension's source directory.
-    ///
-    /// For extensions from remote/external sources, paths are resolved relative to
-    /// that extension's src_dir (or config directory if src_dir is not specified).
-    /// For extensions from the main config, paths resolve relative to the main src_dir.
-    ///
-    /// # Arguments
-    /// * `ext_name` - The name of the extension
-    /// * `path` - The path to resolve (may be relative or absolute)
-    ///
-    /// # Returns
-    /// The resolved absolute path
-    #[allow(dead_code)]
-    pub fn resolve_path_for_extension(&self, ext_name: &str, path: &str) -> PathBuf {
-        let target_path = Path::new(path);
-
-        // If it's already absolute, return as-is
-        if target_path.is_absolute() {
-            return target_path.to_path_buf();
-        }
-
-        // Get the source config path for this extension
-        let source_config = self.get_extension_source_config(ext_name);
-        let source_config_path = Path::new(source_config);
-
-        // Try to load the source config to get its src_dir
-        // This handles the case where the extension's config has its own src_dir
-        if let Ok(content) = fs::read_to_string(source_config_path) {
-            if let Ok(parsed) = Config::parse_config_value(source_config, &content) {
-                if let Ok(ext_config) = serde_yaml::from_value::<Config>(parsed) {
-                    // Use the extension's resolved src_dir
-                    if let Some(src_dir) = ext_config.get_resolved_src_dir(source_config) {
-                        return src_dir.join(target_path);
-                    }
-                }
-            }
-        }
-
-        // Fallback: resolve relative to the source config's directory
-        let config_dir = config_file_dir(source_config_path);
-        config_dir.join(target_path)
-    }
-
-    /// Get the src_dir for an extension.
-    ///
-    /// Returns the src_dir from the extension's source config, or the directory
-    /// containing that config file if src_dir is not specified.
-    #[allow(dead_code)]
-    pub fn get_extension_src_dir(&self, ext_name: &str) -> PathBuf {
-        let source_config = self.get_extension_source_config(ext_name);
-        let source_config_path = Path::new(source_config);
-        let config_dir = config_file_dir(source_config_path);
-
-        // Try to load the source config to get its src_dir
-        if let Ok(content) = fs::read_to_string(source_config_path) {
-            if let Ok(parsed) = Config::parse_config_value(source_config, &content) {
-                if let Ok(ext_config) = serde_yaml::from_value::<Config>(parsed) {
-                    if let Some(src_dir) = ext_config.get_resolved_src_dir(source_config) {
-                        return src_dir;
-                    }
-                }
-            }
-        }
-
-        // Fallback: use the config directory
-        config_dir.to_path_buf()
-    }
 }
 
 /// Configuration error type
@@ -748,9 +680,6 @@ impl ComposedConfig {
 pub enum ConfigError {
     #[error("Configuration file '{0}' not found")]
     FileNotFound(String),
-    #[error("Failed to parse configuration: {0}")]
-    #[allow(dead_code)]
-    ParseError(String),
     #[error("Validation error: {0}")]
     ValidationError(String),
     #[error("IO error: {0}")]
@@ -2587,7 +2516,7 @@ impl Config {
 
     /// Resolve a runtime's `rootfs:` field to a concrete [`ImageConfig`].
     /// See [`Self::resolve_runtime_kernel`] for ref semantics.
-    #[allow(dead_code)] // Consumed by per-runtime layout work (Phase 1+).
+    #[cfg(test)]
     pub fn resolve_runtime_rootfs(&self, runtime_name: &str) -> Option<&ImageConfig> {
         let rt = self.runtimes.as_ref()?.get(runtime_name)?;
         match rt.rootfs.as_ref()? {
@@ -4203,22 +4132,6 @@ impl Config {
         Some(current)
     }
 
-    /// Filter out target-specific subsections from a YAML value
-    #[allow(dead_code)] // Helper for merging system
-    fn filter_target_subsections(
-        &self,
-        mut value: serde_yaml::Value,
-        supported_targets: &[String],
-    ) -> serde_yaml::Value {
-        if let serde_yaml::Value::Mapping(ref mut map) = value {
-            // Remove any keys that match supported targets
-            for target in supported_targets {
-                map.remove(serde_yaml::Value::String(target.clone()));
-            }
-        }
-        value
-    }
-
     /// Merge two YAML values with the target value taking precedence
     #[allow(dead_code)] // Helper for merging system
     #[allow(clippy::only_used_in_recursion)] // Recursive merge function needs self parameter
@@ -4690,7 +4603,7 @@ impl Config {
     }
 
     /// Get merged provision configuration for a specific profile and target
-    #[allow(dead_code)] // Future API for command integration
+    #[cfg(test)]
     pub fn get_merged_provision_config(
         &self,
         profile_name: &str,
@@ -4779,7 +4692,7 @@ impl Config {
     /// Get merged section for nested paths (e.g., "extensions.name.packages", "runtimes.name.packages")
     /// For target-specific overrides, the target is inserted between base_path and nested_path:
     /// Base: [extensions.name.packages] + Target: [extensions.name.<target>.packages]
-    #[allow(dead_code)] // Future API for command integration
+    #[cfg(test)]
     pub fn get_merged_nested_section(
         &self,
         base_path: &str,
@@ -5384,7 +5297,7 @@ impl Config {
 
     /// Load configuration from a YAML string
     /// Used primarily in tests
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn load_from_str(content: &str) -> Result<Self> {
         serde_yaml::from_str::<Config>(content)
             .with_context(|| "Failed to parse YAML configuration")
@@ -6301,7 +6214,7 @@ impl Config {
     }
 
     /// Get signing keys mapping (name -> keyid or global name)
-    #[allow(dead_code)] // Public API for future use
+    #[cfg(test)]
     pub fn get_signing_keys(&self) -> Option<&HashMap<String, String>> {
         self.signing_keys.as_ref()
     }
@@ -6317,7 +6230,7 @@ impl Config {
     }
 
     /// Get all signing key names
-    #[allow(dead_code)] // Public API for future use
+    #[cfg(test)]
     pub fn get_signing_key_names(&self) -> Vec<String> {
         self.signing_keys
             .as_ref()
@@ -7009,29 +6922,6 @@ impl Config {
         target: &str,
     ) -> PathBuf {
         self.get_extensions_dir(config_path, target).join(ext_name)
-    }
-
-    /// Get the container path expression for extensions directory
-    ///
-    /// Returns: `$AVOCADO_PREFIX/includes`
-    #[allow(dead_code)]
-    pub fn get_extensions_container_path() -> &'static str {
-        "$AVOCADO_PREFIX/includes"
-    }
-
-    /// Check if a remote extension is already installed
-    #[allow(dead_code)]
-    pub fn is_remote_extension_installed(
-        &self,
-        config_path: &str,
-        ext_name: &str,
-        target: &str,
-    ) -> bool {
-        let install_path = self.get_extension_install_path(config_path, ext_name, target);
-        // Check if the directory exists and contains an avocado.yaml
-        install_path.exists()
-            && (install_path.join("avocado.yaml").exists()
-                || install_path.join("avocado.yml").exists())
     }
 
     /// Find an extension in the full dependency tree (local and external)
@@ -7731,6 +7621,7 @@ impl Config {
 
     /// Get target from configuration
     /// Returns the target if there's exactly one runtime configuration
+    #[cfg(test)]
     pub fn get_target(&self) -> Option<String> {
         let runtime = self.runtimes.as_ref()?;
 
@@ -7838,7 +7729,7 @@ impl Config {
     ///
     /// # Returns
     /// Merged dependencies map or None if no dependencies are defined
-    #[allow(dead_code)] // Future API for other SDK commands
+    #[cfg(test)]
     pub fn get_merged_sdk_dependencies(
         &self,
         target: &str,
