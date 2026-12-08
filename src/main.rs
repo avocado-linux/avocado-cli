@@ -2099,6 +2099,20 @@ fn resolve_runtime_at_path(config_path: &str, cli_runtime: Option<&str>) -> Resu
         .with_context(|| format!("Failed to load config: {config_path}"))?;
     avocado_cli::utils::runtime::validate_and_log_runtime(cli_runtime, &config)
 }
+/// Resolve the runtime an `ext` subcommand works against, or `None` for the
+/// legacy per-target layout.
+///
+/// A runtime the caller named with `--runtime` that cannot be resolved is an
+/// error: dropping it would run the command against the legacy layout and exit
+/// 0 for a mistyped name. With no `--runtime`, an unresolvable runtime (no
+/// `runtimes:` block, or several with no default) keeps the legacy `None`.
+fn resolve_ext_runtime(config_path: &str, cli_runtime: Option<&str>) -> Result<Option<String>> {
+    match resolve_runtime_at_path(config_path, cli_runtime) {
+        Ok(runtime) => Ok(Some(runtime)),
+        Err(e) if cli_runtime.is_some() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
 
 /// Park the CLI `--target-board` value in the process-scoped interpolation
 /// override, then return it unchanged so the caller can keep threading it.
@@ -3205,7 +3219,7 @@ async fn main() -> Result<()> {
                 // for any project with a sole runtime, including the implicit
                 // one. None for projects without runtimes keeps the per-target
                 // install.
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let install_cmd = ExtInstallCommand::new(
                     name.or(extension),
                     config,
@@ -3261,7 +3275,7 @@ async fn main() -> Result<()> {
                 // Resolve runtime when caller asked for it (or env / default
                 // runtime would resolve). Fall through to None for projects
                 // without runtimes so legacy per-target builds keep working.
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let build_cmd = ExtBuildCommand::new(
                     extension,
                     config,
@@ -3292,7 +3306,7 @@ async fn main() -> Result<()> {
                 let extension = name.or(extension).context(
                     "extension name is required (provide as positional or -e/--extension)",
                 )?;
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let checkout_cmd = ExtCheckoutCommand::new(
                     extension,
                     ext_path,
@@ -3334,7 +3348,7 @@ async fn main() -> Result<()> {
                 container_args,
                 dnf_args,
             } => {
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let dnf_cmd = ExtDnfCommand::new(
                     config,
                     extension,
@@ -3363,7 +3377,7 @@ async fn main() -> Result<()> {
                 let extension = name.or(extension).context(
                     "extension name is required (provide as positional or -e/--extension)",
                 )?;
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let clean_cmd = ExtCleanCommand::new(
                     extension,
                     config,
@@ -3392,7 +3406,7 @@ async fn main() -> Result<()> {
                 let extension = name.or(extension).context(
                     "extension name is required (provide as positional or -e/--extension)",
                 )?;
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let image_cmd = ExtImageCommand::new(
                     extension,
                     config,
@@ -3422,7 +3436,7 @@ async fn main() -> Result<()> {
                 let extension = name.or(extension).context(
                     "extension name is required (provide as positional or -e/--extension)",
                 )?;
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let package_cmd = ExtPackageCommand::new(
                     config,
                     extension,
