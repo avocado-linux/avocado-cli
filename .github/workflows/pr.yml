@@ -67,6 +67,60 @@ jobs:
           done
           echo "checked ${#files[@]} files"
 
+      # The CLI writes bash scripts that run inside the SDK container. The
+      # generated_scripts test records them from the real binary and writes
+      # each one into AVOCADO_GENERATED_SCRIPTS_DIR; the steps below lint
+      # that directory.
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y cmake
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Fetch and build the generated_scripts test (networked)
+        run: |
+          cargo fetch --locked
+          cargo build --locked --test generated_scripts
+
+      - name: Write the generated scripts (offline, sandboxed)
+        env:
+          RUST_MIN_STACK: 8388608
+          CI: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          echo "GENERATED_SCRIPTS_DIR=$dir" >> "$GITHUB_ENV"
+          AVOCADO_GENERATED_SCRIPTS_DIR="$dir" \
+            scripts/test-sandbox.sh cargo test --locked --offline --test generated_scripts
+
+      - name: shellcheck the generated scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$GENERATED_SCRIPTS_DIR"
+          [ -n "$(ls -A "$dir")" ] || { echo '::error::no generated scripts were written'; exit 1; }
+          # Warning severity and above gates. Info and style findings are not
+          # gated: the container scripts expand $DNF_SDK_HOST unquoted by
+          # design, which SC2086 reports hundreds of times.
+          # Excluded at warning level, each inherent to a generated container
+          # script:
+          #   SC2155 the shared prologue exports `X="$(cmd)"`; no step depends on
+          #          the command's exit status
+          #   SC2034 template variables that only some generated variants read
+          #   SC2027 DNF_SDK_HOST is assembled in one double-quoted string whose
+          #          value is word-split later, on purpose
+          #   SC2194 `case "  " in` where a template list is empty
+          shopt -s nullglob
+          files=("$dir"/*.sh)
+          shellcheck --version
+          shellcheck -s bash -S warning -e SC2155,SC2034,SC2027,SC2194 "${files[@]}"
+          echo "shellchecked ${#files[@]} generated scripts"
+
   docs:
     name: Docs
     runs-on: ubuntu-latest
