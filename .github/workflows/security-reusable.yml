@@ -3,6 +3,9 @@ name: Security Audit (Reusable)
 on:
   workflow_call:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -10,26 +13,23 @@ jobs:
   security:
     name: Security Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache dependencies
-        uses: actions/cache@v4
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: security-cargo-${{ hashFiles('**/Cargo.lock') }}
+          toolchain: stable
 
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked --force
+      - name: Install cargo-deny and cargo-audit
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-deny@0.22.3,cargo-audit@0.23.0
 
-      - name: Security audit
+      - name: Cargo deny (advisories, bans, licenses, sources)
+        run: cargo deny check advisories bans licenses sources
+
+      - name: Cargo audit
         run: cargo audit

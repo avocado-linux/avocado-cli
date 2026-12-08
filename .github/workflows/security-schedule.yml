@@ -1,0 +1,16 @@
+name: Security Schedule
+
+# Daily run so a new advisory against an unchanged Cargo.lock fails visibly
+# instead of waiting for the next PR.
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    name: Security Audit (scheduled)
+    uses: ./.github/workflows/security-reusable.yml
