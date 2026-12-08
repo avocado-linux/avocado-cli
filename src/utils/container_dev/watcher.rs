@@ -281,7 +281,7 @@ pub struct IngestPlan {
 /// The image refs `container_dev.images` declares as watched.
 ///
 /// The engine's tag-event stream carries EVERY tag applied on the host daemon,
-/// including the `<registry>/<repo>:<tag>` retag [`EngineSyncer::push`] performs
+/// including the `<registry>/<repo>:<tag>` retag `EngineSyncer::push` performs
 /// itself on the way to every push. A watcher that acts on all of them re-enters
 /// its own sync path: retag emits an event, that event drives a sync, that sync
 /// retags. So the declared list is a filter the watcher must apply, not merely
@@ -328,7 +328,7 @@ pub fn build_push_plan(
 }
 
 /// Build the INGEST plan for `event`: a full-image export.
-/// NOTE: nothing calls this today. [`EngineSyncer::ingest`] used to run the plan
+/// NOTE: nothing calls this today. `EngineSyncer::ingest` used to run the plan
 /// and drop the resulting tar on the floor; it now fails with the remedy
 /// instead, so the plan is kept as the shape a real INGEST implementation needs
 /// (export, transfer, load) rather than deleted and re-derived later.
@@ -515,11 +515,11 @@ async fn run_engine(
 /// decorator: it probes the image's platform architecture, compares it against
 /// every connected device's reported `hello.arch`, and REFUSES the sync (with
 /// actionable buildx guidance) before the wrapped syncer pushes or exports
-/// anything. Because a refused sync returns `Err`, [`do_sync_and_notify`] also
+/// anything. Because a refused sync returns `Err`, `do_sync_and_notify` also
 /// skips the device notify — so a mismatch never reaches push OR notify.
 ///
 /// The device architecture comes from the control-WS `hello` frame's `arch`
-/// field (task 5.1 records it into a [`DeviceArchBook`]); the guard only reads
+/// field (task 5.1 records it into a `DeviceArchBook`); the guard only reads
 /// the snapshot, so it does not depend on the WS implementation.
 pub mod arch_guard {
     use std::collections::BTreeMap;
