@@ -4,6 +4,13 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Run Tests
@@ -22,13 +29,161 @@ jobs:
           choco install nasm cmake -y
           echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          target: x86_64-pc-windows-msvc
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: cargo check (windows-msvc)
         run: cargo check --target x86_64-pc-windows-msvc --all-targets
+
+  shell-lint:
+    name: Shell lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: shellcheck and bash -n
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=()
+          for f in scripts/*.sh avocado-cli-*.sh tests/support/fake-docker tests/support/fake-ssh; do
+            [ -f "$f" ] && files+=("$f")
+          done
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no shell files matched" >&2
+            exit 1
+          fi
+          shellcheck --version
+          for f in "${files[@]}"; do
+            echo "== $f"
+            bash -n "$f"
+            shellcheck "$f"
+          done
+          echo "checked ${#files[@]} files"
+
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: cargo doc
+        env:
+          RUSTDOCFLAGS: '-D warnings'
+        run: cargo doc --no-deps --locked
+
+  tls-guard:
+    name: TLS dependency guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Forbid ring, openssl-sys and native-tls in the normal dependency graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          errfile="$(mktemp)"
+          failed=0
+          for crate in ring openssl-sys native-tls; do
+            # Only stdout is evidence of a dependency path: cargo tree exits 0
+            # with an empty stdout when the crate is locked but unused, and
+            # exits 101 when it is absent from the lock. An empty stdout is a
+            # pass only when stderr is empty or is one of those two known
+            # messages; any other failure (a stale lock, no network) must not
+            # read as a clean graph.
+            out="$(cargo tree --locked -e normal --target all -i "$crate" 2>"$errfile" || true)"
+            if [ -n "$out" ]; then
+              echo "::error::forbidden crate '$crate' is in the normal dependency graph"
+              echo "$out"
+              failed=1
+            elif [ -s "$errfile" ] && ! grep -qE 'did not match any packages|nothing to print' "$errfile"; then
+              echo "::error::cargo tree failed for '$crate'; the graph was not inspected"
+              cat "$errfile"
+              failed=1
+            else
+              echo "ok: $crate not in the normal dependency graph"
+              sed 's/^/  cargo: /' "$errfile"
+            fi
+          done
+          rm -f "$errfile"
+          exit "$failed"
+
+  workflow-lint:
+    name: Workflow lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: actionlint
+        shell: bash
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$tmp/$tarball" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${tarball}"
+          echo "${ACTIONLINT_SHA256}  $tmp/$tarball" | sha256sum -c -
+          tar -xzf "$tmp/$tarball" -C "$tmp" actionlint
+          "$tmp/actionlint" -color .github/workflows/*.yml
+
+      - name: Require permissions and SHA-pinned actions
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          for f in .github/workflows/*.yml; do
+            if ! grep -qE '^permissions:' "$f"; then
+              echo "::error file=$f::$f: no top-level permissions block"
+              failed=1
+            fi
+            # Every "uses:" value, minus local paths and digest-pinned images.
+            while read -r ref; do
+              case "$ref" in
+                ./*) continue ;;
+                docker://*@sha256:*) continue ;;
+              esac
+              if ! [[ "$ref" =~ @[0-9a-f]{40}$ ]]; then
+                echo "::error file=$f::$f: $ref is not pinned to a commit SHA"
+                failed=1
+              fi
+            done < <(sed -nE 's/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*([^[:space:]#]+).*/\2/p' "$f")
+          done
+          exit "$failed"
+
+  toolchain-guard:
+    name: Toolchain pin guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Forbid rust-toolchain files
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          for f in rust-toolchain.toml rust-toolchain; do
+            if [ -e "$f" ]; then
+              echo "::error file=$f::$f must not exist: CI pins the toolchain through the workflow"
+              failed=1
+            fi
+          done
+          exit "$failed"
