@@ -1,81 +1,196 @@
-//! Guard: both lifecycle runs actually inject the project's kernel cmdline.
+//! Guard: both lifecycle runs actually hand the project's kernel command line
+//! to the container.
 //!
 //! `kernel.cmdline` / `kernel.cmdline_extra` are only useful if they reach the
 //! SDK's platform hook, and on a UKI target it is the *build* hook that bakes
 //! the line into the image. That build-side call was deleted by an unrelated
-//! merge (#264, on top of a base predating #252) and the whole suite stayed
-//! green for three weeks: `effective_kernel_cmdline` is unit-tested, the
-//! provision call site survived, and nothing covered the connection.
+//! merge and the whole suite stayed green for three weeks: the resolver is
+//! unit-tested, the provision call site survived, and nothing covered the
+//! connection.
 //!
-//! The check lives out here rather than in a `mod tests` inside those files
-//! because the needle would then appear in the file it scans and would hold
-//! with the real call site deleted -- same reason `source_date_epoch_wiring.rs`
-//! sits here.
-//!
-//! ponytail: pins the call's spelling, not its effect. Testing the effect means
-//! lifting env-map construction out of the async run path in both commands;
-//! worth doing when a third command wants the same value.
+//! These tests run the built `avocado` binary against the recording fake
+//! `docker` in tests/support and read the `-e NAME=value` arguments of the
+//! recorded container calls, so they hold for any code shape that exports the
+//! variable and fail for any that does not. `--no-stamps` skips the stamp
+//! dependency check, which would otherwise need a populated SDK volume.
 
-use std::fs;
-use std::path::PathBuf;
+#[path = "common/fake_engine.rs"]
+mod fake_engine;
 
-/// The call every run that can shape the boot image has to make.
-const INJECTION: &str = "inject_kernel_cmdline(";
+use fake_engine::FakeEngine;
 
-/// ...and the two arguments that make it read the config as resolved FOR THIS
-/// TARGET: the merged runtime section, and the raw composed document the
-/// top-level `kernel:` block is resolved from. Each is an `Option`, so `None`
-/// still compiles and still exports a line, just the unresolved one, and a
-/// `target-<name>:` kernel override at that level goes back to vanishing with
-/// every test green -- the same shape of silence this file exists to catch.
-const RESOLVED_ARGS: [&str; 2] = ["merged_runtime.as_ref()", "Some(parsed)"];
+const TARGET: &str = "x86_64-unknown-linux-gnu";
 
-fn source(relative: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative);
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+/// Config skeleton; `kernel` is the top-level `kernel:` block and
+/// `runtime_kernel` the runtime's, each already indented for its place.
+fn config(kernel: &str, runtime_kernel: &str) -> String {
+    format!(
+        "default_target: {TARGET}
+distro:
+  channel: apollo-edge
+  version: 0.1.0
+sdk:
+  image: ghcr.io/avocado-framework/avocado-sdk:latest
+  packages:
+    avocado-sdk-toolchain: '*'
+{kernel}runtimes:
+  default:
+    target: {TARGET}
+{runtime_kernel}extensions: {{}}
+"
+    )
 }
 
-/// The argument text of the one `inject_kernel_cmdline(` call in `relative`.
-/// Scoped to the call: both needles are ordinary spellings elsewhere in these
-/// files, so a whole-file `contains` would hold with the call passing `None`.
-fn injection_args(relative: &str, must: &str) -> String {
-    let src = source(relative);
-    let start = src.find(INJECTION).unwrap_or_else(|| panic!("{must}"));
-    let rest = &src[start + INJECTION.len()..];
-    let end = rest
-        .find(")?;")
-        .expect("the injection call is terminated with `)?;`");
-    rest[..end].to_string()
+/// Run `avocado --offline --no-stamps <args>` in a fresh project holding `yaml`
+/// and return every value the recorded container calls were given for the
+/// environment variable `name`.
+fn exported(args: &[&str], yaml: &str, name: &str) -> Vec<String> {
+    let mut engine = FakeEngine::new();
+    engine.rule(
+        "run",
+        0,
+        "kernel-6.12\navocado-sdk-toolchain 1.0-r0.x86_64\n",
+        "",
+    );
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("avocado.yaml"), yaml).unwrap();
+
+    let mut argv = vec!["--offline", "--no-stamps"];
+    argv.extend_from_slice(args);
+    let out = engine
+        .command(env!("CARGO_BIN_EXE_avocado"), &argv)
+        .env("AVOCADO_REPO_URL", "http://127.0.0.1:9")
+        .current_dir(project.path())
+        .output()
+        .expect("run avocado");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "`avocado {args:?}` stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let prefix = format!("{name}=");
+    let mut found = Vec::new();
+    for call in engine.calls() {
+        for pair in call.argv.windows(2) {
+            if pair[0] == "-e" {
+                if let Some(value) = pair[1].strip_prefix(&prefix) {
+                    found.push(value.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+const BUILD: [&str; 3] = ["runtime", "build", "default"];
+const PROVISION: [&str; 3] = ["runtime", "provision", "default"];
+
+fn runtime_cmdline() -> String {
+    config("", "    kernel:\n      cmdline: console=runtime\n")
 }
 
 #[test]
-fn runtime_build_injects_kernel_cmdline() {
-    let args = injection_args(
-        "src/commands/runtime/build.rs",
-        "`avocado build` must inject the kernel cmdline: the UKI is assembled by the \
-         build hook, before `stone bundle`, so a provision-only export never reaches it",
+fn runtime_build_exports_kernel_cmdline() {
+    // The UKI is assembled by the build hook, before `stone bundle`, so a
+    // provision-only export never reaches it.
+    assert_eq!(
+        exported(&BUILD, &runtime_cmdline(), "AVOCADO_KERNEL_CMDLINE"),
+        ["console=runtime"]
     );
-    for arg in RESOLVED_ARGS {
-        assert!(
-            args.contains(arg),
-            "`avocado build` must pass {arg}, or a `target-<name>:` kernel override at \
-             that level is dropped and the UKI bakes the platform default"
-        );
-    }
 }
 
 #[test]
-fn runtime_provision_injects_kernel_cmdline() {
-    let args = injection_args(
-        "src/commands/runtime/provision.rs",
-        "`avocado provision` must inject the kernel cmdline for targets that assemble \
-         their boot image at provision time",
+fn runtime_provision_exports_kernel_cmdline() {
+    assert_eq!(
+        exported(&PROVISION, &runtime_cmdline(), "AVOCADO_KERNEL_CMDLINE"),
+        ["console=runtime"]
     );
-    for arg in RESOLVED_ARGS {
-        assert!(
-            args.contains(arg),
-            "`avocado provision` must pass {arg}, so a per-target kernel override at \
-             that level reaches the provision hook too"
-        );
-    }
+}
+
+#[test]
+fn runtime_build_exports_cmdline_extra_apart_from_cmdline() {
+    let yaml = config("", "    kernel:\n      cmdline_extra: quiet\n");
+    assert_eq!(
+        exported(&BUILD, &yaml, "AVOCADO_KERNEL_CMDLINE_EXTRA"),
+        ["quiet"]
+    );
+    assert!(
+        exported(&BUILD, &yaml, "AVOCADO_KERNEL_CMDLINE").is_empty(),
+        "an append-only line must not be exported as a replacement"
+    );
+}
+
+#[test]
+fn runtime_build_exports_nothing_without_a_kernel_cmdline() {
+    assert!(exported(&BUILD, &config("", ""), "AVOCADO_KERNEL_CMDLINE").is_empty());
+}
+
+/// A `target-<name>:` override inside the top-level `kernel:` block. The typed
+/// config strips those sub-keys, so only a call that is handed the raw composed
+/// document sees this one.
+fn top_level_target_override() -> String {
+    config(
+        &format!(
+            "kernel:\n  cmdline: console=base\n  target-{TARGET}:\n    cmdline: console=top-target\n"
+        ),
+        "",
+    )
+}
+
+#[test]
+fn runtime_build_resolves_a_top_level_target_override() {
+    assert_eq!(
+        exported(
+            &BUILD,
+            &top_level_target_override(),
+            "AVOCADO_KERNEL_CMDLINE"
+        ),
+        ["console=top-target"]
+    );
+}
+
+#[test]
+fn runtime_provision_resolves_a_top_level_target_override() {
+    assert_eq!(
+        exported(
+            &PROVISION,
+            &top_level_target_override(),
+            "AVOCADO_KERNEL_CMDLINE"
+        ),
+        ["console=top-target"]
+    );
+}
+
+/// The same override one level down: a `target-<name>:` block on the runtime,
+/// merged into it by `get_merged_runtime_config`, which only the merged runtime
+/// section carries resolved for this target.
+fn runtime_target_override() -> String {
+    config(
+        "",
+        &format!(
+            "    kernel:\n      cmdline: console=base\n    target-{TARGET}:\n      kernel:\n        cmdline: console=runtime-target\n"
+        ),
+    )
+}
+
+#[test]
+fn runtime_build_resolves_a_runtime_target_override() {
+    assert_eq!(
+        exported(&BUILD, &runtime_target_override(), "AVOCADO_KERNEL_CMDLINE"),
+        ["console=runtime-target"]
+    );
+}
+
+#[test]
+fn runtime_provision_resolves_a_runtime_target_override() {
+    assert_eq!(
+        exported(
+            &PROVISION,
+            &runtime_target_override(),
+            "AVOCADO_KERNEL_CMDLINE"
+        ),
+        ["console=runtime-target"]
+    );
 }
