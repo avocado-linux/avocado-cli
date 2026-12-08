@@ -1,0 +1,13 @@
+# Files excluded from the production coverage figure.
+#
+# Format, one entry per line:  <path-glob> | <reason>
+# Blank lines and lines starting with # are ignored.
+#
+# An entry applies only when the matching source file also carries a
+# `// coverage-excluded: <reason>` marker line in its production part (before
+# the first #[cfg(test)]). A marker with no entry, and an entry with no
+# marker, both fail scripts/coverage-production.sh.
+#
+# Cap: excluded lines may not exceed 3% of all production lines.
+#
+# This list is reviewed in the PR that changes it. There are no entries yet.
