@@ -133,7 +133,7 @@ pub const SYSROOT_POST_INSTALL: &str = "kernel-module-deps-1";
 /// Input hashes that determine if a stamp is stale
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StampInputs {
-    /// Hash of the relevant config section (e.g., sdk.dependencies, ext.<name>.dependencies)
+    /// Hash of the relevant config section (e.g., sdk.dependencies, ext.`<name>`.dependencies)
     pub config_hash: String,
     /// Hash of the declared package list from config
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1126,7 +1126,7 @@ impl StampValidationError {
         serde_json::json!({ "event": "error", "message": self.to_string() })
     }
 
-    /// Print the error with formatted [ERROR]/[INFO] tags matching CLI output style,
+    /// Print the error with formatted `[ERROR]`/`[INFO]` tags matching CLI output style,
     /// then exit with a non-zero status code.
     pub fn print_and_exit(&self) -> ! {
         use crate::utils::output::{print_error, print_info, print_warning, OutputLevel};
@@ -1727,7 +1727,7 @@ pub fn compute_compile_deps_input_hash(
 ///
 /// - the `sdk.compile.<section>` node itself
 /// - the bytes of `script`, the compile script that runs (resolved for the
-///   target), found the way [`fold_package_scripts`] finds it
+///   target), found the way `fold_package_scripts` finds it
 /// - the `package_files` tree and `source` of every extension in `exts`. The
 ///   lists are the only declared record of the sources a compile script reads
 ///   (see [`sdk_compile_inputs_are_complete`])
@@ -1901,7 +1901,7 @@ fn compile_script_root<'a>(
 }
 
 /// Digest of the lockfile pins of one sysroot of `target`, the same digest the
-/// sysroot install stamps record ([`package_list_hash`]). The SDK and
+/// sysroot install stamps record (`package_list_hash`). The SDK and
 /// compile-deps stamps hash only config, so a re-pin moves neither of them.
 /// A compile section folds this instead, so it runs again against the new
 /// toolchain or libraries.
