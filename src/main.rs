@@ -186,8 +186,8 @@ enum Commands {
     Init {
         /// Directory to initialize (defaults to current directory). When
         /// `--name` is also given, the project is created at
-        /// <directory>/<name>/ instead of being written directly into
-        /// <directory>.
+        /// `<directory>/<name>/` instead of being written directly into
+        /// `<directory>`.
         directory: Option<String>,
         /// Target architecture (e.g., "qemux86-64")
         #[arg(long)]
@@ -536,7 +536,7 @@ enum Commands {
         /// Target architecture
         #[arg(short, long)]
         target: Option<String>,
-        /// Device to deploy to as [user@]host[:port] (e.g. root@192.168.1.100:2222)
+        /// Device to deploy to as `[user@]host[:port]` (e.g. root@192.168.1.100:2222)
         #[arg(short = 'd', long = "device", required = true)]
         device: String,
         /// Additional arguments to pass to the container runtime
@@ -562,7 +562,7 @@ enum Commands {
         #[command(subcommand)]
         command: SigningKeysCommands,
     },
-    /// Operator-held recovery key for an encrypted /var (runtimes.<r>.var.recovery)
+    /// Operator-held recovery key for an encrypted /var (`runtimes.<r>.var.recovery`)
     #[command(name = "var-key")]
     VarKey {
         #[command(subcommand)]
@@ -1522,7 +1522,7 @@ enum ConfigCommands {
 /// Arguments shared by `avocado login` and `avocado connect auth login`.
 #[derive(clap::Args)]
 struct LoginArgs {
-    /// API URL (defaults to https://connect.peridio.com or AVOCADO_CONNECT_URL env var)
+    /// API URL (defaults to <https://connect.peridio.com> or AVOCADO_CONNECT_URL env var)
     #[arg(long)]
     url: Option<String>,
     /// Profile name (defaults to "default")
@@ -2025,7 +2025,7 @@ enum RuntimeCommands {
         /// Target architecture
         #[arg(short, long)]
         target: Option<String>,
-        /// Device to deploy to as [user@]host[:port] (e.g. root@192.168.1.100:2222)
+        /// Device to deploy to as `[user@]host[:port]` (e.g. root@192.168.1.100:2222)
         #[arg(short = 'd', long = "device", required = true)]
         device: String,
         /// Additional arguments to pass to the container runtime
@@ -5443,7 +5443,7 @@ enum VmCommands {
         /// Organization ID (default: the profile's org).
         #[arg(long)]
         org: Option<String>,
-        /// Name for the claim token / VM (default: vm-<hostname>).
+        /// Name for the claim token / VM (default: `vm-<hostname>`).
         #[arg(long)]
         name: Option<String>,
         /// Claim again even if the VM is already connected.
@@ -5848,7 +5848,7 @@ enum HitlCommands {
     },
     /// Re-run the extension lifecycle on a device after rebuilding what it is served
     Sync {
-        /// Device as [user@]host, e.g. root@192.168.1.77
+        /// Device as `[user@]host`, e.g. root@192.168.1.77
         #[arg(short, long)]
         device: String,
     },

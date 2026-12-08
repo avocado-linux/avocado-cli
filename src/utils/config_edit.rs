@@ -1486,7 +1486,7 @@ fn scope_label(scope: &PackageScope) -> String {
 /// would drop comments and could re-quote/normalize the surviving template
 /// strings.
 ///
-/// Matching mirrors [`super::find_ext_in_mapping`] — the extension key is
+/// Matching mirrors `super::find_ext_in_mapping` — the extension key is
 /// matched directly *and* via `{{ avocado.target }}` interpolation, so a
 /// template-keyed extension (e.g. `avocado-bsp-{{ avocado.target }}`) resolves
 /// the same way the merged config that produced `version` did. The resolved

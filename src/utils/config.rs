@@ -1313,7 +1313,7 @@ pub struct ImageConfig {
     ///     type: kab               # "kab" wraps the produced image with
     ///                             # kabtool; absent / "raw" keeps the
     ///                             # raw artifact.
-    ///     args: "-b -t kos.layer.basefs -v <ver> --tag <target>"
+    ///     args: `"-b -t kos.layer.basefs -v <ver> --tag <target>"`
     /// Read dynamically via `get_ext_image_type` / `get_ext_image_args`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<serde_yaml::Value>,
@@ -1411,7 +1411,7 @@ pub struct RubiconConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub analyzer: BTreeMap<String, RubiconBus>,
     /// What this CLI can't read, set aside at load (see
-    /// [`set_aside_unknown_rubicon`]): `rubicon.run.<name>` or
+    /// `set_aside_unknown_rubicon`): `rubicon.run.<name>` or
     /// `provision.<profile>.rubicon` → the step or key it doesn't know.
     /// Using one fails; loading a config that merely has one doesn't.
     #[serde(skip)]
@@ -2553,9 +2553,9 @@ impl Config {
     /// Get merged configuration for any section type with target-specific overrides.
     ///
     /// This function implements the hierarchical merging pattern:
-    /// - Base section: [section_name]
-    /// - Target-specific: [section_name.<target>]
-    /// - For named sections: [section_type.name] + [section_type.name.<target>]
+    /// - Base section: `[section_name]`
+    /// - Target-specific: `[section_name.<target>]`
+    /// - For named sections: `[section_type.name]` + `[section_type.name.<target>]`
     ///
     /// # Arguments
     /// * `section_path` - The base section path (e.g., "sdk", "runtimes.prod", "extensions.avocado-dev")
@@ -5249,7 +5249,7 @@ impl Config {
     ///
     /// The typed field above is the base document, so a `target-<name>`
     /// override of `var.hardware` is invisible to it. `var.encrypt` right next
-    /// to it is read through the resolved value (see [`var_encrypt_runtimes`]),
+    /// to it is read through the resolved value (see `var_encrypt_runtimes`),
     /// so reading this one unresolved silently drops a per-target `caam` and
     /// builds an initramfs that degrades to `auto` instead of failing closed.
     pub fn get_runtime_var_hardware_for_target(
@@ -7272,7 +7272,7 @@ impl Config {
     /// Check if there are any compile sections defined (regardless of whether they have dependencies)
     ///
     /// This is used to determine if the target-sysroot should be installed.
-    /// The target-sysroot is needed whenever there's any sdk.compile.<name> section,
+    /// The target-sysroot is needed whenever there's any `sdk.compile.<name>` section,
     /// even if it doesn't define any dependencies.
     pub fn has_compile_sections(&self) -> bool {
         if let Some(sdk) = &self.sdk {
@@ -7674,7 +7674,7 @@ impl Config {
 
     /// Get merged SDK configuration for a specific target.
     ///
-    /// This merges the base [sdk] section with the target-specific [sdk.<target>] section,
+    /// This merges the base `[sdk]` section with the target-specific `[sdk.<target>]` section,
     /// where target-specific values override base values.
     ///
     /// # Arguments
@@ -7988,7 +7988,7 @@ fn scope_contains(targets: Option<Vec<&str>>, target_key: Option<&str>, target: 
     }
 }
 
-/// [`scope_contains`] for the typed runtime config.
+/// `scope_contains` for the typed runtime config.
 pub fn runtime_in_scope(runtime: &RuntimeConfig, target: &str) -> bool {
     scope_contains(
         runtime
@@ -8000,7 +8000,7 @@ pub fn runtime_in_scope(runtime: &RuntimeConfig, target: &str) -> bool {
     )
 }
 
-/// [`scope_contains`] for a runtime node in the composed YAML.
+/// `scope_contains` for a runtime node in the composed YAML.
 pub fn runtime_value_in_scope(runtime: &serde_yaml::Value, target: &str) -> bool {
     scope_contains(
         runtime
@@ -8019,7 +8019,7 @@ pub fn runtime_value_declares_scope(runtime: &serde_yaml::Value) -> bool {
 }
 
 /// The targets a runtime declares, or None when it is unscoped. Same
-/// precedence as [`scope_contains`]; used for messages that name the scope.
+/// precedence as `scope_contains`; used for messages that name the scope.
 pub fn declared_runtime_scope(runtime: &RuntimeConfig) -> Option<Vec<String>> {
     runtime
         .targets
@@ -8035,7 +8035,7 @@ pub fn declared_runtime_scope(runtime: &RuntimeConfig) -> Option<Vec<String>> {
 ///
 /// A runtime whose only `target:` sits inside a `target-<t>:` override block is
 /// relevant just to the targets it names there - see
-/// [`declares_target_only_for_other_targets`], which exists because override
+/// `declares_target_only_for_other_targets`, which exists because override
 /// resolution has already stripped those blocks by the time the merged runtime
 /// is read here.
 ///
