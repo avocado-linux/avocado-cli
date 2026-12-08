@@ -252,16 +252,6 @@ fn assert_non_empty_output(result: &TestResult) {
     );
 }
 
-pub fn assert_command_completes(result: &TestResult) {
-    assert!(
-        result.exit_code >= 0,
-        "Command did not complete (exit code {})\nStdout: {}\nStderr: {}",
-        result.exit_code,
-        result.stdout,
-        result.stderr
-    );
-}
-
 pub fn assert_cmd(args: &[&str], temp_dir: Option<&Path>, config: Option<&Path>) {
     let result = cli_with_config(args, temp_dir, config);
     assert_command_succeeds(&result);
