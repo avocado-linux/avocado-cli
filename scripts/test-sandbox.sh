@@ -8,8 +8,8 @@
 #     call is logged, so a test can never reach the host container daemon
 #   - HOME, XDG_* and TMPDIR in a fresh temp directory removed on exit
 #   - DOCKER_HOST pointing at a socket that does not exist
-#   - CARGO_*, RUSTUP_HOME, LLVM_*, CI and SANDBOX_* passed through, and
-#     RUST_MIN_STACK defaulting to 8388608
+#   - CARGO_*, RUSTUP_HOME, LLVM_*, CI, SANDBOX_* and AVOCADO_ALLOW_NO_SWTPM
+#     passed through, and RUST_MIN_STACK defaulting to 8388608
 #   - a network namespace holding only loopback
 #
 # Exit status: the command's own, except
@@ -95,7 +95,7 @@ ENVV=(
 while IFS= read -r name; do
   case $name in
     CARGO_HOME | RUSTUP_HOME) ;;
-    CARGO_* | LLVM_* | SANDBOX_* | CI) ENVV+=("$name=${!name}") ;;
+    CARGO_* | LLVM_* | SANDBOX_* | CI | AVOCADO_ALLOW_NO_SWTPM) ENVV+=("$name=${!name}") ;;
   esac
 done < <(compgen -e)
 
