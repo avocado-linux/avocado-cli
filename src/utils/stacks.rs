@@ -149,11 +149,13 @@ pub fn preflight_cache_path() -> Option<PathBuf> {
 
 /// The `stacks:` section of the user config file's text, as YAML text. A file that does not
 /// parse is passed on whole, so `resolve_settings` reports it (and `AVOCADO_STACKS=off` still
-/// gets past it).
+/// gets past it). A `stacks:` key with nothing under it (every child commented out) is an
+/// empty section: the defaults, not an invalid one.
 fn stacks_section(file: &str) -> String {
     match serde_yaml::from_str::<serde_yaml::Value>(file) {
         Ok(v) => v
             .get("stacks")
+            .filter(|s| !s.is_null())
             .map(|s| serde_yaml::to_string(s).unwrap_or_default())
             .unwrap_or_default(),
         Err(_) => file.to_string(),
@@ -2228,6 +2230,29 @@ esac
             .root
             .is_none());
         assert!(resolve_settings(Some(&stacks_section("[")), &EnvSettings::default()).is_err());
+    }
+
+    /// Commenting out every child of `stacks:` leaves a key with nothing under it (YAML null).
+    /// That is the defaults, as with no `stacks:` key at all; an invalid config would warn on
+    /// every command and stop `sdk install` for projects on stacks.
+    #[test]
+    fn an_empty_stacks_section_is_the_defaults() {
+        for file in [
+            "vm:\n  channel: beta\nstacks:\n  # root: /srv/stacks\n",
+            "stacks:\n",
+            "stacks: ~\n",
+        ] {
+            let s = resolve_settings(Some(&stacks_section(file)), &EnvSettings::default())
+                .unwrap_or_else(|e| panic!("{file:?}: {e:#}"));
+            assert_eq!(s.root, None, "{file:?}");
+        }
+        // Still opt-in from the environment.
+        let s = resolve_settings(
+            Some(&stacks_section("stacks:\n")),
+            &env(Some("on"), None, None),
+        )
+        .unwrap();
+        assert_eq!(s.root.as_deref(), Some(DEFAULT_ROOT));
     }
 
     #[test]
