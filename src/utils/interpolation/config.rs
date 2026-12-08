@@ -17,7 +17,7 @@ use serde_yaml::Value;
 /// * `path` - The path segments to navigate (e.g., ["nested", "key", "value"])
 ///
 /// # Returns
-/// Result with Option<String> - Some(value) if found, Error if path doesn't exist
+/// Result with `Option<String>` - Some(value) if found, Error if path doesn't exist
 ///
 /// # Examples
 /// ```

@@ -56,7 +56,7 @@ pub fn flag_overrides() -> HashMap<String, String> {
 /// * `var_name` - The environment variable name
 ///
 /// # Returns
-/// Result with Option<String> - Some(value) or Some("") with warning if not found
+/// Result with `Option<String>` - Some(value) or Some("") with warning if not found
 ///
 /// # Examples
 /// ```

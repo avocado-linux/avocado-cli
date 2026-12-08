@@ -6,7 +6,7 @@
 //!
 //! This module supports three interpolation contexts, each organized in its own sub-module:
 //!
-//! ## [`env`] - Environment Variables
+//! ## [`env`](mod@env) - Environment Variables
 //! ```yaml
 //! value: "{{ env.MY_VAR }}"
 //! ```
