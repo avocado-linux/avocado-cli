@@ -643,7 +643,7 @@ pub const ENV_PROFILE: &str = "AVOCADO_CONNECT_TOKEN";
 
 /// The config a command authenticates with. `AVOCADO_CONNECT_TOKEN`, when
 /// set, replaces the stored profiles (at `AVOCADO_CONNECT_URL`, else
-/// https://connect.peridio.com), as it does for feeds, so CI needs no
+/// <https://connect.peridio.com>), as it does for feeds, so CI needs no
 /// `credentials.json`. Commands that write profiles back read
 /// [`load_stored_config`] instead, so the env token is never saved.
 ///

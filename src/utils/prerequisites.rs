@@ -96,7 +96,7 @@ pub trait TaskPrerequisites {
 /// Validate all required stamps for `task` by running a batch stamp read inside
 /// the SDK container directly via [`SdkContainer::run_in_container_with_output`].
 ///
-/// Calls [`std::process::exit`] (via [`StampValidationError::print_and_exit`]) if
+/// Calls [`std::process::exit`] (via `StampValidationError::print_and_exit`) if
 /// any required stamps are missing or stale, so callers do not need to handle the
 /// error case — a clear, user-facing message is printed first.
 ///
