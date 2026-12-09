@@ -258,7 +258,13 @@ async fn dispatch(docker: &Docker, args: &[String]) -> Result<i32> {
                 print_inspected(objects, a.get("--format"))?;
                 Ok(0)
             }
-            _ => bail!("docker image: only `inspect` is supported here"),
+            Some((verb, args)) if verb == "ls" || verb == "list" => {
+                for line in image_ls(docker, args).await? {
+                    out!("{line}");
+                }
+                Ok(0)
+            }
+            _ => bail!("docker image: only `inspect` and `ls` are supported here"),
         },
         "pull" => {
             let a = parse(rest, &["--platform"], &["-q|--quiet"], true)?;
@@ -552,6 +558,58 @@ fn eval(action: &str, ctx: &Value) -> Result<String> {
         }
         _ => bail!("unsupported --format action '{{{{{action}}}}}'"),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Images
+// ---------------------------------------------------------------------------
+
+/// `docker image ls [REPOSITORY[:TAG]]`: one line per tag, through `--format` (`.Repository`,
+/// `.Tag`, `.ID`). The positional reference is the `reference` filter, as in the docker CLI.
+async fn image_ls(docker: &Docker, args: &[String]) -> Result<Vec<String>> {
+    let a = parse(
+        args,
+        &["-f|--filter", "--format"],
+        &["-a|--all", "-q|--quiet", "--no-trunc"],
+        true,
+    )?;
+    let mut f = filters(&a);
+    if let Some(reference) = a.rest.first() {
+        f.entry("reference".to_string())
+            .or_default()
+            .push(reference.clone());
+    }
+    let options = q::ListImagesOptionsBuilder::new()
+        .all(a.has("--all"))
+        .filters(&f)
+        .build();
+    let default = if a.has("--quiet") {
+        "{{.ID}}"
+    } else {
+        "{{.Repository}}\t{{.Tag}}\t{{.ID}}"
+    };
+    let mut lines = Vec::new();
+    for image in docker.list_images(Some(options)).await? {
+        let mut id = image.id.trim_start_matches("sha256:").to_string();
+        if !a.has("--no-trunc") {
+            id.truncate(12);
+        }
+        let tags = if image.repo_tags.is_empty() {
+            vec!["<none>:<none>".to_string()]
+        } else {
+            image.repo_tags
+        };
+        for t in tags {
+            // The tag follows the last ':' after the last '/' (a registry may have a port).
+            let (repo, tag) = match t.rsplit_once(':') {
+                Some((r, tag)) if !tag.contains('/') => (r.to_string(), tag.to_string()),
+                _ => (t.clone(), "<none>".to_string()),
+            };
+            let ctx = json!({"Repository": repo, "Tag": tag, "ID": id});
+            lines.push(render(a.get("--format").unwrap_or(default), &ctx)?);
+        }
+    }
+    Ok(lines)
 }
 
 // ---------------------------------------------------------------------------
@@ -945,6 +1003,56 @@ mod tests {
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `avocado stack` and volume removal list the stacks helper images on the daemon with
+    /// `docker image ls --format {{.Repository}}:{{.Tag}} <repo>`. The built-in client is the
+    /// default `docker`, so it must answer that, not refuse it (a refused listing reads as
+    /// "no stacks image here", and the mount check before `volume rm` is skipped).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn image_ls_lists_tags_of_the_named_repository() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = conn.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"[{"Id":"sha256:0123456789abcdef","ParentId":"","RepoTags":["ghcr.io/avocado-linux/avocado-stacks:1.2.0","ghcr.io/avocado-linux/avocado-stacks:edge"],"RepoDigests":[],"Created":0,"Size":0,"SharedSize":0,"Labels":{},"Containers":0}]"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            conn.write_all(reply.as_bytes()).await.unwrap();
+            let _ = seen_tx.send(head);
+        });
+        let docker =
+            Docker::connect_with_unix(path.to_str().unwrap(), 5, bollard::API_DEFAULT_VERSION)
+                .unwrap();
+        let lines = image_ls(
+            &docker,
+            &argv(&[
+                "--format",
+                "{{.Repository}}:{{.Tag}}",
+                "ghcr.io/avocado-linux/avocado-stacks",
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            lines,
+            [
+                "ghcr.io/avocado-linux/avocado-stacks:1.2.0",
+                "ghcr.io/avocado-linux/avocado-stacks:edge"
+            ]
+        );
+        let head = seen_rx.await.unwrap();
+        assert!(head.contains("/images/json"), "{head}");
+        assert!(head.contains("reference"), "{head}");
     }
 
     #[test]
