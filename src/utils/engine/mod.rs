@@ -240,6 +240,32 @@ async fn dispatch(docker: &Docker, args: &[String]) -> Result<i32> {
         "kill" => kill(docker, rest).await,
         "rm" => rm(docker, rest).await,
         "volume" => volume(docker, rest).await,
+        "info" => {
+            let a = parse(rest, &["-f|--format"], &[], true)?;
+            print_inspected(
+                vec![serde_json::to_value(docker.info().await?)?],
+                a.get("--format"),
+            )?;
+            Ok(0)
+        }
+        "image" => match rest.split_first() {
+            Some((verb, names)) if verb == "inspect" => {
+                let a = parse(names, &["-f|--format"], &[], true)?;
+                let mut objects = Vec::new();
+                for name in &a.rest {
+                    objects.push(serde_json::to_value(docker.inspect_image(name).await?)?);
+                }
+                print_inspected(objects, a.get("--format"))?;
+                Ok(0)
+            }
+            Some((verb, args)) if verb == "ls" || verb == "list" => {
+                for line in image_ls(docker, args).await? {
+                    out!("{line}");
+                }
+                Ok(0)
+            }
+            _ => bail!("docker image: only `inspect` and `ls` are supported here"),
+        },
         "pull" => {
             let a = parse(rest, &["--platform"], &["-q|--quiet"], true)?;
             let image = a.rest.first().context("docker pull: no image given")?;
@@ -304,6 +330,15 @@ fn read_json(path: &std::path::Path) -> Option<Value> {
 /// how Docker Desktop and rootless docker point clients at their sockets.
 /// `None` when no context is selected; an error, as with the docker CLI, when
 /// one is but cannot be read, rather than quietly using the default socket.
+/// The daemon `docker` talks to when it is not the default: `DOCKER_HOST`, else the active
+/// docker context's endpoint (`None` for the default socket, or a context that will not load).
+pub fn daemon_host() -> Option<String> {
+    std::env::var("DOCKER_HOST")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .or_else(|| context_host().ok().flatten())
+}
+
 fn context_host() -> Result<Option<String>> {
     use sha2::Digest;
     let Some(dir) = docker_config_dir() else {
@@ -532,6 +567,58 @@ fn eval(action: &str, ctx: &Value) -> Result<String> {
         }
         _ => bail!("unsupported --format action '{{{{{action}}}}}'"),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Images
+// ---------------------------------------------------------------------------
+
+/// `docker image ls [REPOSITORY[:TAG]]`: one line per tag, through `--format` (`.Repository`,
+/// `.Tag`, `.ID`). The positional reference is the `reference` filter, as in the docker CLI.
+async fn image_ls(docker: &Docker, args: &[String]) -> Result<Vec<String>> {
+    let a = parse(
+        args,
+        &["-f|--filter", "--format"],
+        &["-a|--all", "-q|--quiet", "--no-trunc"],
+        true,
+    )?;
+    let mut f = filters(&a);
+    if let Some(reference) = a.rest.first() {
+        f.entry("reference".to_string())
+            .or_default()
+            .push(reference.clone());
+    }
+    let options = q::ListImagesOptionsBuilder::new()
+        .all(a.has("--all"))
+        .filters(&f)
+        .build();
+    let default = if a.has("--quiet") {
+        "{{.ID}}"
+    } else {
+        "{{.Repository}}\t{{.Tag}}\t{{.ID}}"
+    };
+    let mut lines = Vec::new();
+    for image in docker.list_images(Some(options)).await? {
+        let mut id = image.id.trim_start_matches("sha256:").to_string();
+        if !a.has("--no-trunc") {
+            id.truncate(12);
+        }
+        let tags = if image.repo_tags.is_empty() {
+            vec!["<none>:<none>".to_string()]
+        } else {
+            image.repo_tags
+        };
+        for t in tags {
+            // The tag follows the last ':' after the last '/' (a registry may have a port).
+            let (repo, tag) = match t.rsplit_once(':') {
+                Some((r, tag)) if !tag.contains('/') => (r.to_string(), tag.to_string()),
+                _ => (t.clone(), "<none>".to_string()),
+            };
+            let ctx = json!({"Repository": repo, "Tag": tag, "ID": id});
+            lines.push(render(a.get("--format").unwrap_or(default), &ctx)?);
+        }
+    }
+    Ok(lines)
 }
 
 // ---------------------------------------------------------------------------
@@ -927,6 +1014,56 @@ mod tests {
         args.iter().map(|s| s.to_string()).collect()
     }
 
+    /// `avocado stack` and volume removal list the stacks helper images on the daemon with
+    /// `docker image ls --format {{.Repository}}:{{.Tag}} <repo>`. The built-in client is the
+    /// default `docker`, so it must answer that, not refuse it (a refused listing reads as
+    /// "no stacks image here", and the mount check before `volume rm` is skipped).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn image_ls_lists_tags_of_the_named_repository() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = conn.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"[{"Id":"sha256:0123456789abcdef","ParentId":"","RepoTags":["ghcr.io/avocado-linux/avocado-stacks:1.2.0","ghcr.io/avocado-linux/avocado-stacks:edge"],"RepoDigests":[],"Created":0,"Size":0,"SharedSize":0,"Labels":{},"Containers":0}]"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            conn.write_all(reply.as_bytes()).await.unwrap();
+            let _ = seen_tx.send(head);
+        });
+        let docker =
+            Docker::connect_with_unix(path.to_str().unwrap(), 5, bollard::API_DEFAULT_VERSION)
+                .unwrap();
+        let lines = image_ls(
+            &docker,
+            &argv(&[
+                "--format",
+                "{{.Repository}}:{{.Tag}}",
+                "ghcr.io/avocado-linux/avocado-stacks",
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            lines,
+            [
+                "ghcr.io/avocado-linux/avocado-stacks:1.2.0",
+                "ghcr.io/avocado-linux/avocado-stacks:edge"
+            ]
+        );
+        let head = seen_rx.await.unwrap();
+        assert!(head.contains("/images/json"), "{head}");
+        assert!(head.contains("reference"), "{head}");
+    }
+
     #[test]
     fn remote_and_tls_daemons_stay_on_the_docker_cli() {
         let none = || None;
@@ -1133,5 +1270,31 @@ mod tests {
         }
         assert!(render("{{range .Mounts}}x{{end}}", &container).is_err());
         assert!(render("{{.ID", &container).is_err());
+    }
+
+    /// The `info` and `image inspect` templates stacks uses read the daemon's own field names.
+    #[test]
+    fn info_and_image_templates_render_daemon_fields() {
+        let info = serde_json::to_value(bollard::models::SystemInfo {
+            id: Some("ABCD".into()),
+            kernel_version: Some("6.12.0".into()),
+            docker_root_dir: Some("/var/lib/docker".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            render("{{.ID}} {{.KernelVersion}}", &info).unwrap(),
+            "ABCD 6.12.0"
+        );
+        assert_eq!(
+            render("{{.DockerRootDir}}", &info).unwrap(),
+            "/var/lib/docker"
+        );
+        let image = serde_json::to_value(bollard::models::ImageInspect {
+            id: Some("sha256:1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(render("{{.Id}}", &image).unwrap(), "sha256:1");
     }
 }

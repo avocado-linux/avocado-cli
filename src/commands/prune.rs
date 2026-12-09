@@ -321,62 +321,14 @@ impl PruneCommand {
         Ok(stdout == "true")
     }
 
-    /// Remove a volume, including stopping/removing any associated containers
+    /// Remove a volume, including stopping/removing any associated containers. The removal
+    /// is `clean --force`'s: it waits for the removed containers to release the volume, and
+    /// drops the project's stack views only once nothing holds it, so a container that
+    /// could not be removed keeps its SDK.
     async fn remove_volume_with_containers(&self, volume_name: &str) -> Result<()> {
-        // Get containers using this volume
-        let containers = self.get_containers_using_volume(volume_name).await?;
-
-        // Remove associated containers
-        for container_id in &containers {
-            if self.verbose {
-                print_info(
-                    &format!(
-                        "Removing container: {}",
-                        &container_id[..12.min(container_id.len())]
-                    ),
-                    OutputLevel::Normal,
-                );
-            }
-
-            // Kill the container (in case it's running)
-            let _ = crate::utils::engine::command(&self.container_tool)
-                .args(["kill", container_id])
-                .output()
-                .await;
-
-            // Remove the container
-            let output = crate::utils::engine::command(&self.container_tool)
-                .args(["rm", "-f", container_id])
-                .output()
-                .await
-                .with_context(|| format!("Failed to remove container {container_id}"))?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                print_warning(
-                    &format!(
-                        "Warning: could not remove container {}: {}",
-                        &container_id[..12.min(container_id.len())],
-                        stderr.trim()
-                    ),
-                    OutputLevel::Normal,
-                );
-            }
-        }
-
-        // Remove the volume
-        let output = crate::utils::engine::command(&self.container_tool)
-            .args(["volume", "rm", volume_name])
-            .output()
+        crate::utils::volume::VolumeManager::new(self.container_tool.clone(), self.verbose)
+            .force_remove_volume(volume_name)
             .await
-            .context("Failed to remove volume")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("Failed to remove volume: {}", stderr.trim());
-        }
-
-        Ok(())
     }
 }
 

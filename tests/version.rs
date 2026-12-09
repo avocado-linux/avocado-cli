@@ -108,3 +108,26 @@ fn version_reports_the_commit_and_date_it_was_built_from() {
         "version line should carry the build commit and its date"
     );
 }
+
+/// A build of unreleased changes must not pass as the last release. The stacks helper image
+/// is pulled by the CLI's version (`:edge` for `-dev`), and a release tag publishes only the
+/// helper that release built: main at a release version pulls an image that was never
+/// published, so every host that opted into stacks falls back to plain volumes. Right after a
+/// release the version moves to the next minor `-dev`; the release commit moves
+/// `[Unreleased]` into its section, so this holds at a tag too.
+#[test]
+fn unreleased_changes_build_as_a_dev_version() {
+    let changelog = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/CHANGELOG.md"))
+        .expect("read CHANGELOG.md");
+    let unreleased = changelog
+        .split("\n## ")
+        .find(|s| s.starts_with("[Unreleased]"))
+        .map(|s| s.lines().skip(1).any(|l| l.trim_start().starts_with("- ")))
+        .unwrap_or(false);
+    let v = env!("CARGO_PKG_VERSION");
+    assert!(
+        !unreleased || v.ends_with("-dev"),
+        "CHANGELOG.md has unreleased entries but the crate version is {v}: bump it to the \
+         next minor -dev (see the 1.1.0-dev bump), or move them into the release"
+    );
+}

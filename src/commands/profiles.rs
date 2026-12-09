@@ -92,6 +92,13 @@ impl ProfilesListCommand {
             }
         };
 
+        if let Err(e) =
+            crate::utils::stacks::mount_views_for_read(&volume.container_tool, &volume, &target)
+                .await
+        {
+            return self.bail_unavailable(Some(&target), &format!("{e:#}"));
+        }
+
         // Read the stone manifest. The path uses `uname -m` inside the
         // SDK container so the architecture-specific subdir resolves
         // automatically (x86_64 vs aarch64). Glob covers both layouts.

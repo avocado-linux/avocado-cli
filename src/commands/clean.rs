@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::utils::config::Config;
-use crate::utils::container::{RunConfig, SdkContainer};
+use crate::utils::container::SdkContainer;
 use crate::utils::lockfile::LockFile;
 use crate::utils::output::{print_error, print_info, print_success, print_warning, OutputLevel};
 use crate::utils::target::resolve_target_required;
@@ -258,27 +258,17 @@ impl CleanCommand {
         let container_helper =
             SdkContainer::from_config(config_path, &config)?.verbose(self.verbose);
 
-        // Remove the stamps directory
-        let clean_script = r#"
-if [ -d "$AVOCADO_PREFIX/.stamps" ]; then
-    rm -rf "$AVOCADO_PREFIX/.stamps"
-fi
-"#;
-
-        let run_config = RunConfig {
-            container_image: container_image.to_string(),
-            target: target.clone(),
-            command: clean_script.to_string(),
-            verbose: self.verbose,
-            source_environment: true,
-            interactive: false,
-            ..Default::default()
-        };
-
         // Stamp removal is best-effort bookkeeping. The guarded `rm -rf` exits 0
         // and a launch error is already propagated by `?`, so the in-container
         // bool is intentionally not acted on.
-        container_helper.run_in_container(run_config).await?;
+        crate::utils::stamps::drop_all_stamps(
+            &container_helper,
+            container_image,
+            &target,
+            self.verbose,
+            true,
+        )
+        .await?;
 
         if self.verbose {
             print_success("Removed stamp files.", OutputLevel::Normal);

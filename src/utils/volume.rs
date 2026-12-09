@@ -19,6 +19,9 @@ pub struct VolumeState {
     pub source_path: String,
     /// Container tool being used (docker/podman)
     pub container_tool: String,
+    /// The project's SDK lives in a stack view inside this volume (set once a view is mounted).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stacks: bool,
 }
 
 /// Whether the directory recorded in a `.avocado-state` is the directory using it.
@@ -55,6 +58,35 @@ pub fn source_path_verdict(recorded: &Path, here: &Path, volume_name: &str) -> S
     }
 }
 
+/// The containers (running or not) that use `volume_name`. A failed `ps` is an error: this
+/// guards steps that delete data (dropping a stack view deletes its upper under any
+/// container still using it), so "could not tell" is not "none".
+pub async fn containers_holding(container_tool: &str, volume_name: &str) -> Result<Vec<String>> {
+    let output = crate::utils::engine::command(container_tool)
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            &format!("volume={volume_name}"),
+            "--format",
+            "{{.ID}}",
+        ])
+        .output()
+        .await
+        .with_context(|| "Failed to list containers using volume")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "Failed to list the containers using volume {volume_name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
+}
+
 /// What `volume rm` or `volume inspect` says about a volume that does not exist. Docker prints
 /// `get <name>: no such volume` (older daemons: `No such volume: <name>`),
 /// podman prints `no volume with name "<name>" found: no such volume`.
@@ -88,6 +120,7 @@ impl VolumeState {
             volume_name,
             source_path: source_path.to_string_lossy().to_string(),
             container_tool,
+            stacks: false,
         }
     }
 
@@ -268,6 +301,12 @@ impl VolumeManager {
                         });
                     }
                 }
+                crate::utils::stacks::remount_volume_views(
+                    &self.container_tool,
+                    &existing_state.volume_name,
+                    existing_state.stacks,
+                )
+                .await?;
                 if self.verbose {
                     print_info(
                         &format!("Using existing volume: {}", existing_state.volume_name),
@@ -448,15 +487,40 @@ impl VolumeManager {
     /// removed: `.avocado-state` can outlive its volume (a VM reset, a
     /// manual `volume rm`), and the state `clean` wants is "no volume".
     pub async fn remove_volume(&self, volume_name: &str) -> Result<()> {
-        match self.try_remove_volume(volume_name).await? {
+        match self.try_remove_volume(volume_name, &mut false).await? {
             None => Ok(()),
             Some(stderr) => anyhow::bail!("Failed to remove volume {volume_name}: {stderr}"),
         }
     }
 
     /// Run `volume rm` one time. Returns `None` when the volume is gone
-    /// (removed now, or not there), and the daemon's stderr when it is not.
-    async fn try_remove_volume(&self, volume_name: &str) -> Result<Option<String>> {
+    /// (removed now, or not there), and the daemon's stderr (or an "in use"
+    /// error naming the holders) when it is not.
+    ///
+    /// A view mounted inside the volume would be emptied by `volume rm` before
+    /// it fails on the busy mount point, so the project's stack views are
+    /// dropped first, once (`views_dropped`). Dropping one unmounts it and
+    /// deletes its upper, under any container still using it: that happens
+    /// only once no container holds the volume, so a busy volume keeps its
+    /// SDK and the removal fails as it would without stacks.
+    async fn try_remove_volume(
+        &self,
+        volume_name: &str,
+        views_dropped: &mut bool,
+    ) -> Result<Option<String>> {
+        if !*views_dropped {
+            if crate::utils::stacks::views_may_be_mounted(&self.container_tool, volume_name) {
+                let holders = self.containers_holding(volume_name).await?;
+                if !holders.is_empty() {
+                    return Ok(Some(format!(
+                        "remove {volume_name}: volume is in use - [{}]",
+                        holders.join(", ")
+                    )));
+                }
+            }
+            crate::utils::stacks::drop_volume_views(&self.container_tool, volume_name).await?;
+            *views_dropped = true;
+        }
         let output = crate::utils::engine::command(&self.container_tool)
             .args(["volume", "rm", volume_name])
             .output()
@@ -490,8 +554,12 @@ impl VolumeManager {
     ) -> Result<()> {
         let deadline = Instant::now() + timeout;
         let mut told = false;
+        let mut views_dropped = false;
         loop {
-            let stderr = match self.try_remove_volume(volume_name).await? {
+            let stderr = match self
+                .try_remove_volume(volume_name, &mut views_dropped)
+                .await?
+            {
                 None => return Ok(()),
                 Some(stderr) => stderr,
             };
@@ -573,6 +641,13 @@ impl VolumeManager {
             self.remove_volume_once_released(volume_name, &containers, timeout)
                 .await
         }
+    }
+
+    /// The containers (running or not) that use the volume. Unlike
+    /// [`Self::get_containers_using_volume`], a failed `ps` is an error: it
+    /// guards a step that deletes data, so "could not tell" is not "none".
+    async fn containers_holding(&self, volume_name: &str) -> Result<Vec<String>> {
+        containers_holding(&self.container_tool, volume_name).await
     }
 
     /// Get list of container IDs using a specific volume
@@ -1287,8 +1362,18 @@ case "$*" in
     if [ -e "{d}/gone" ] || [ -e "{d}/missing/$3" ]; then echo "Error response from daemon: get $3: no such volume" >&2; exit 1; fi
     if [ -e "{d}/labels/$3" ]; then cat "{d}/labels/$3"; fi
     exit 0 ;;
+  "info "*) echo /fake-docker; exit 0 ;;
+  "image inspect"*) if [ -e "{d}/helper_image" ]; then exit 0; fi; exit 1 ;;
+  "image ls"*) exit 0 ;;
+  *"--entrypoint cat"*) cat "{d}/daemon_mountinfo" 2>/dev/null; exit 0 ;;
+  "run "*) if [ -e "{d}/helper_fails" ]; then exit 1; fi; echo '{{}}'; exit 0 ;;
   *"name=avocado-explorer-"*) cat "{d}/explorers"; exit 0 ;;
   ps*)
+    if [ -e "{d}/ps_left" ]; then
+      n=$(cat "{d}/ps_left")
+      if [ "$n" -gt 0 ]; then echo $((n - 1)) > "{d}/ps_left"; cat "{d}/holders"; fi
+      exit 0
+    fi
     cat "{d}/holders"
     if grep -q "^volume rm" "{d}/calls"; then cat "{d}/newcomers"; fi
     exit 0 ;;
@@ -1366,6 +1451,83 @@ exit 0
 
         fn fail_next_create(&self) {
             fs::write(self.dir.path().join("fail_create"), "").unwrap();
+        }
+
+        /// Stacks are on and work with this tool, so removals drop views.
+        fn with_stacks(&self) -> &Self {
+            crate::utils::stacks::set_test_host(
+                &self.dir.path().join("docker").display().to_string(),
+                crate::utils::stacks::TestHost {
+                    active: Some("/stacks".into()),
+                    ..Default::default()
+                },
+            );
+            self
+        }
+
+        /// Stacks are configured but cannot run (the preflight failed, or
+        /// they were turned off), and this process cannot see the mounts
+        /// where docker runs (avocado-vm on macOS).
+        fn with_stacks_unreachable(&self) -> &Self {
+            crate::utils::stacks::set_test_host(
+                &self.dir.path().join("docker").display().to_string(),
+                crate::utils::stacks::TestHost {
+                    active: None,
+                    configured: Some("/stacks".into()),
+                    mounts_visible: false,
+                },
+            );
+            self
+        }
+
+        /// The stacks helper fails every run.
+        fn helper_fails(&self) {
+            fs::write(self.dir.path().join("helper_fails"), "").unwrap();
+        }
+
+        /// `ps` lists the holders `n` more times, then none (a `Dead`
+        /// container the daemon finishes removing).
+        fn holders_listed_for(&self, n: u32) {
+            fs::write(self.dir.path().join("ps_left"), n.to_string()).unwrap();
+        }
+
+        /// Stacks helper runs (`drop`), in order with the other calls.
+        fn helper_calls(&self) -> usize {
+            self.calls()
+                .lines()
+                .filter(|l| l.starts_with("run ") && !l.contains("--entrypoint cat"))
+                .count()
+        }
+
+        /// A stacks helper image is on the daemon, and from a container the
+        /// volume shows `mounts` (view mount points) inside it.
+        fn daemon_shows(&self, mounts: &[&str]) {
+            fs::write(self.dir.path().join("helper_image"), "").unwrap();
+            let info: String = mounts
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    format!(
+                        "{} 1 0:{i} / /avocado-volume/{m} rw - overlay overlay rw\n",
+                        100 + i
+                    )
+                })
+                .collect();
+            fs::write(
+                self.dir.path().join("daemon_mountinfo"),
+                format!("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n{info}"),
+            )
+            .unwrap();
+        }
+
+        /// Stacks are off (or were never configured), and this process cannot
+        /// see the mounts where docker runs (avocado-vm on macOS).
+        fn with_stacks_off_on_a_vm(&self) -> &Self {
+            crate::utils::stacks::set_test_host(
+                &self.dir.path().join("docker").display().to_string(),
+                crate::utils::stacks::TestHost::default(),
+            );
+            self
         }
 
         fn volume_rm_calls(&self) -> usize {
@@ -1477,6 +1639,158 @@ exit 0
             .unwrap_err();
         assert!(err.to_string().contains("volume is in use"), "{err}");
         assert_eq!(tool.volume_rm_calls(), 1);
+    }
+
+    /// Dropping a view unmounts it and deletes its upper. A volume a
+    /// container still uses must keep its views: the removal fails on the
+    /// busy volume as it would without stacks, and nothing is dropped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_busy_volume_keeps_its_stack_views() {
+        let tool = FakeTool::new(&["aaa111"], &[], u32::MAX);
+        tool.with_stacks();
+        let err = tool.manager().remove_volume("avo-x").await.unwrap_err();
+        assert!(err.to_string().contains("volume is in use"), "{err}");
+        assert_eq!(tool.helper_calls(), 0, "{}", tool.calls());
+
+        // `clean` without `-f`: explorers stopped, another container stays.
+        let tool = FakeTool::new(
+            &["aaa111", "ccc333"],
+            &["ccc333\tavocado-explorer-1"],
+            u32::MAX,
+        );
+        tool.with_stacks();
+        tool.manager()
+            .remove_volume_with_explorer_cleanup_within("avo-x", Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(tool.helper_calls(), 0, "{}", tool.calls());
+    }
+
+    /// `clean -f` waits for the containers it removed to let go of the
+    /// volume, and drops the views once they have, not before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn views_are_dropped_after_the_removed_containers_let_go() {
+        let tool = FakeTool::new(&["aaa111"], &[], 0);
+        tool.with_stacks();
+        // Listed by the first `ps` (which finds what to kill) and the next one.
+        tool.holders_listed_for(2);
+        tool.manager()
+            .force_remove_volume_within("avo-x", Duration::from_secs(5))
+            .await
+            .unwrap();
+        let calls = tool.calls();
+        let lines: Vec<&str> = calls.lines().collect();
+        let run = lines.iter().position(|l| l.starts_with("run ")).unwrap();
+        let last_ps = lines.iter().rposition(|l| l.starts_with("ps")).unwrap();
+        assert!(run > last_ps, "{calls}");
+        assert_eq!(tool.helper_calls(), 1, "{calls}");
+    }
+
+    /// While `volume rm` keeps saying "in use", the retries do not start
+    /// another privileged helper each time: the views are dropped once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retries_drop_the_views_once() {
+        let tool = FakeTool::new(&[], &["ccc333\tavocado-explorer-1"], 2);
+        tool.with_stacks();
+        tool.manager()
+            .remove_volume_with_explorer_cleanup_within("avo-x", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(tool.volume_rm_calls(), 3);
+        assert_eq!(tool.helper_calls(), 1, "{}", tool.calls());
+    }
+
+    /// A project on stacks, removed where stacks cannot run now and this
+    /// process cannot see the mounts (avocado-vm on macOS). Its view may
+    /// still be mounted in the VM, and `volume rm` would delete through it:
+    /// the helper's `drop` (which needs no layer mounted) goes first, and
+    /// when even that fails the removal is refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreachable_view_is_dropped_or_the_removal_refused() {
+        let state = |dir: &Path, stacks: bool| {
+            let mut s = VolumeState::new(dir.to_path_buf(), "docker".into());
+            s.volume_name = "avo-x".into();
+            s.stacks = stacks;
+            s.save_to_dir(dir).unwrap();
+        };
+        let project = TempDir::new().unwrap();
+        state(project.path(), true);
+
+        // The helper can still drop it: dropped, then removed.
+        let tool = FakeTool::new(&[], &[], 0);
+        tool.with_stacks_unreachable();
+        tool.daemon_shows(&[]);
+        tool.listed_volume("avo-x", &project.path().display().to_string());
+        tool.manager().remove_volume("avo-x").await.unwrap();
+        assert_eq!(tool.helper_calls(), 1, "{}", tool.calls());
+        assert_eq!(tool.volume_rm_calls(), 1);
+
+        // It cannot: refused, the volume left alone.
+        let tool = FakeTool::new(&[], &[], 0);
+        tool.with_stacks_unreachable();
+        tool.helper_fails();
+        tool.listed_volume("avo-x", &project.path().display().to_string());
+        let err = tool.manager().remove_volume("avo-x").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("delete through the view"),
+            "{err:#}"
+        );
+        assert_eq!(tool.volume_rm_calls(), 0, "{}", tool.calls());
+
+        // A project that never used stacks is removed as before, with no helper.
+        let plain = TempDir::new().unwrap();
+        state(plain.path(), false);
+        let tool = FakeTool::new(&[], &[], 0);
+        tool.with_stacks_unreachable();
+        tool.helper_fails();
+        tool.listed_volume("avo-x", &plain.path().display().to_string());
+        tool.manager().remove_volume("avo-x").await.unwrap();
+        assert_eq!(tool.helper_calls(), 0, "{}", tool.calls());
+        assert_eq!(tool.volume_rm_calls(), 1);
+    }
+
+    /// The project the volume's label names is not found (the checkout
+    /// moved), stacks are off, and avocado-vm still has a view mounted inside
+    /// the volume. Nothing here says the project is on stacks, so the check
+    /// is on the docker host itself: the removal is refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_view_still_mounted_where_docker_runs_refuses_the_removal() {
+        let tool = FakeTool::new(&[], &[], 0);
+        tool.with_stacks_off_on_a_vm();
+        tool.listed_volume("avo-x", "/moved/away");
+        tool.daemon_shows(&["qemux86-64"]);
+        let err = tool.manager().remove_volume("avo-x").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("/avocado-volume/qemux86-64"),
+            "{err:#}"
+        );
+        assert_eq!(tool.volume_rm_calls(), 0, "{}", tool.calls());
+
+        // Stacks on, but at another root than the one that mounted the view: its `drop`
+        // finds nothing, and the view is still there.
+        let tool = FakeTool::new(&[], &[], 0);
+        tool.with_stacks();
+        tool.daemon_shows(&["qemux86-64"]);
+        tool.manager().remove_volume("avo-x").await.unwrap_err();
+        assert_eq!(tool.helper_calls(), 1, "{}", tool.calls());
+        assert_eq!(tool.volume_rm_calls(), 0, "{}", tool.calls());
+
+        // Nothing mounted: removed. With no stacks image on the daemon (stacks never used
+        // there), nothing is checked and the volume goes as it always did.
+        for shows in [true, false] {
+            let tool = FakeTool::new(&[], &[], 0);
+            tool.with_stacks_off_on_a_vm();
+            if shows {
+                tool.daemon_shows(&[]);
+            }
+            tool.manager().remove_volume("avo-x").await.unwrap();
+            assert_eq!(tool.volume_rm_calls(), 1, "{}", tool.calls());
+        }
     }
 
     /// A volume that is already gone still counts as removed (ENG-2761).
