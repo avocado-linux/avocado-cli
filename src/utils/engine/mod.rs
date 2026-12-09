@@ -1039,9 +1039,12 @@ mod tests {
             path,
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-docker")
         );
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_ne!(mode & 0o111, 0, "fake-docker is not executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "fake-docker is not executable");
+        }
         assert!(std::env::var_os("FAKE_DOCKER_DIR").is_some());
     }
 

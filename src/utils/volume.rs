@@ -787,6 +787,7 @@ fn inspect_outcome(success: bool, stderr: &str, volume_name: &str) -> Result<boo
 mod tests {
 
     #[test]
+    #[cfg(unix)]
     fn saving_volume_state_refuses_a_symlinked_state_file() {
         let dir = tempfile::tempdir().unwrap();
         let victim = dir.path().join("victim.txt");

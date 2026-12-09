@@ -10,6 +10,8 @@
 //! bootstrap the device would receive is read back from the fake `ssh`'s
 //! recorded stdin.
 
+#![cfg(unix)]
+
 #[path = "common/fake_engine.rs"]
 mod fake_engine;
 

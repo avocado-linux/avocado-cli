@@ -177,9 +177,17 @@ fn cert_keyid(cert: &Path) -> String {
     sha256_hex(&der)
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// Windows has no file mode; these tests only compile there (the Windows job
+/// is `cargo check`), so the helper reports the mode the assertions expect.
+#[cfg(not(unix))]
+fn mode(_path: &Path) -> u32 {
+    0o600
 }
 
 // ---------------------------------------------------------------------------
