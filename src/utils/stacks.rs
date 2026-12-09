@@ -990,9 +990,22 @@ fn daemon_mounts_visible(tool: &str) -> bool {
         return h.mounts_visible;
     }
     let _ = tool;
-    cfg!(target_os = "linux")
-        && !crate::utils::container::is_vm_routing_active()
-        && std::env::var("DOCKER_HOST").map_or(true, |h| h.is_empty() || h.starts_with("unix://"))
+    mounts_visible_for(
+        cfg!(target_os = "linux"),
+        crate::utils::container::is_vm_routing_active(),
+        crate::utils::engine::daemon_host().as_deref(),
+    )
+}
+
+/// Only the default rootful daemon on this Linux host mounts in a namespace this process
+/// sees. Any other endpoint, a unix socket included, may be a VM's (Docker Desktop's
+/// `desktop-linux` context) or another namespace's (rootless): then the check reads the
+/// daemon's own view instead.
+fn mounts_visible_for(linux: bool, vm_routing: bool, host: Option<&str>) -> bool {
+    linux
+        && !vm_routing
+        && host
+            .is_none_or(|h| matches!(h, "unix:///var/run/docker.sock" | "unix:///run/docker.sock"))
 }
 
 /// Whether the project `volume` was made for (its `avocado.source_path` label) is on stacks,
@@ -2164,6 +2177,28 @@ esac
             !calls.iter().any(|c| c == "use" || c == "hold"),
             "{calls:?}"
         );
+    }
+
+    /// A docker context (Docker Desktop's `desktop-linux`) or a socket other than the default
+    /// rootful one puts the daemon's mounts where this host cannot see them; its empty
+    /// mountinfo must not pass for "nothing mounted".
+    #[test]
+    fn only_the_default_local_daemon_shares_this_hosts_mounts() {
+        assert!(mounts_visible_for(true, false, None));
+        assert!(mounts_visible_for(
+            true,
+            false,
+            Some("unix:///var/run/docker.sock")
+        ));
+        for host in [
+            "unix:///home/u/.docker/desktop/docker.sock",
+            "unix:///run/user/1000/docker.sock",
+            "tcp://10.0.0.2:2375",
+        ] {
+            assert!(!mounts_visible_for(true, false, Some(host)), "{host}");
+        }
+        assert!(!mounts_visible_for(true, true, None));
+        assert!(!mounts_visible_for(false, false, None));
     }
 
     #[test]

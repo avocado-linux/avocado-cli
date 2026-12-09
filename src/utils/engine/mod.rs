@@ -330,6 +330,15 @@ fn read_json(path: &std::path::Path) -> Option<Value> {
 /// how Docker Desktop and rootless docker point clients at their sockets.
 /// `None` when no context is selected; an error, as with the docker CLI, when
 /// one is but cannot be read, rather than quietly using the default socket.
+/// The daemon `docker` talks to when it is not the default: `DOCKER_HOST`, else the active
+/// docker context's endpoint (`None` for the default socket, or a context that will not load).
+pub fn daemon_host() -> Option<String> {
+    std::env::var("DOCKER_HOST")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .or_else(|| context_host().ok().flatten())
+}
+
 fn context_host() -> Result<Option<String>> {
     use sha2::Digest;
     let Some(dir) = docker_config_dir() else {
