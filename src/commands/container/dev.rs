@@ -1023,7 +1023,14 @@ fn write_session_state(path: &std::path::Path, state: &SessionState) -> Result<(
             .with_context(|| format!("creating the session state dir {parent:?}"))?;
     }
     let json = serde_json::to_string_pretty(state).context("serializing the session state")?;
-    std::fs::write(path, json).with_context(|| format!("writing session state to {path:?}"))?;
+    // Write a sibling and rename it over the record, so `status`, `down` and the
+    // watcher thread's own rewrite never read a record that is half written.
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, json).with_context(|| format!("writing session state to {tmp:?}"))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("replacing the session state at {path:?}"))?;
     Ok(())
 }
 
@@ -1638,6 +1645,26 @@ mod tests {
             waited < LOCK_ACQUIRE_WAIT * 4,
             "it must give up promptly rather than hang, waited {waited:?}"
         );
+    }
+
+    /// A reader must never see the record empty or half written: the write goes
+    /// to a sibling and is renamed into place, so only the record is left behind
+    /// and a rewrite replaces the whole file.
+    #[test]
+    fn writing_the_session_state_replaces_it_whole_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+
+        write_session_state(&path, &session_with_watcher(true)).unwrap();
+        write_session_state(&path, &session_with_watcher(false)).unwrap();
+
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["session.json"]);
+        let state = read_session_state(&path).unwrap().unwrap();
+        assert!(!state.status.watcher_running);
     }
 
     /// Mutual exclusion has to survive a `down`. The teardown paths unlink

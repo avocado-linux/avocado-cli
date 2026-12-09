@@ -1,6 +1,8 @@
 //! `avocado load` must keep every create, chmod and write inside the
 //! extraction root, and must never copy what a symlink points at.
 
+#![cfg(unix)]
+
 #[path = "common/fake_engine.rs"]
 mod fake_engine;
 

@@ -5,6 +5,8 @@
 //! address, so these tests drive the real command without touching the network or
 //! the test runner's own executable.
 
+#![cfg(unix)]
+
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

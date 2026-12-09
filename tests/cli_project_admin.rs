@@ -6,6 +6,8 @@
 //! so a test reads what the command asked the engine to do (argv, order) as
 //! well as what it printed and wrote. Output assertions strip ANSI colors.
 
+#![cfg(unix)]
+
 #[path = "common/fake_engine.rs"]
 mod fake_engine;
 

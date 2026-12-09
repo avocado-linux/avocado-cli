@@ -8,6 +8,8 @@
 //! loopback listener this file starts; nothing here touches a real device,
 //! daemon or network.
 
+#![cfg(unix)]
+
 #[path = "common/fake_engine.rs"]
 mod fake_engine;
 

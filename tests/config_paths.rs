@@ -6,6 +6,8 @@
 //! on disk (or that the file was left byte-identical) and the exact error text
 //! for the cases the editor refuses.
 
+#![cfg(unix)]
+
 use avocado_cli::utils::config_edit::{
     add_packages, bake_extension_version, ensure_connect_extensions, ensure_extension_overlay,
     remove_connect_config_extension, remove_connect_fields, remove_packages, set_connect_fields,

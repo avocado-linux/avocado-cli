@@ -9,6 +9,8 @@
 //! them is `#[serial]`. CLI tests run the built binary and read what it left
 //! behind. Nothing here reaches a real host, VM, Rubicon or network.
 
+#![cfg(unix)]
+
 #[path = "support/fake_connect.rs"]
 mod fake_connect;
 #[path = "common/fake_engine.rs"]

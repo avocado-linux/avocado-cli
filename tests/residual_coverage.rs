@@ -5,6 +5,7 @@
 //! Library calls here read process-wide state (environment variables, the
 //! JSON-output flag), so every in-process test takes the one `serial()` lock.
 
+#![cfg(unix)]
 // The tests that await while holding `serial()` run on a single-threaded test
 // runtime and nothing else awaits that lock, so the guard cannot deadlock.
 #![allow(clippy::await_holding_lock)]

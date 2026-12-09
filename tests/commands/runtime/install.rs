@@ -6,6 +6,8 @@
 //! fake in tests/support. A test that must not start a container asserts the fake
 //! recorded no call.
 
+#![cfg(unix)]
+
 use std::fs;
 
 use serial_test::serial;

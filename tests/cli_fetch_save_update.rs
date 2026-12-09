@@ -7,6 +7,8 @@
 //! snapshot and feed preflight stay off the network. `update` looks the channel's
 //! latest snapshot up over HTTP, so it talks to a loopback server started here.
 
+#![cfg(unix)]
+
 #[path = "common/fake_engine.rs"]
 mod fake_engine;
 

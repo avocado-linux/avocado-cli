@@ -8,6 +8,8 @@
 //! HOME and a few `AVOCADO_*` variables are process-wide, so every test takes
 //! one lock through [`Fixture`], which restores the environment on drop.
 
+#![cfg(unix)]
+
 use avocado_cli::utils::vm::config::VmConfig;
 use avocado_cli::utils::vm::endpoint::Endpoint;
 use avocado_cli::utils::vm::fdt::{self, Fdt, Node};

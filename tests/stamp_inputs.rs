@@ -18,6 +18,8 @@
 //! file outside the declared trees, an mtime-only touch, an unrelated config
 //! key) and expects Current.
 
+#![cfg(unix)]
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 

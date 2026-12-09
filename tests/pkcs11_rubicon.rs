@@ -9,6 +9,8 @@
 //! Connect API on loopback (also serving the firmware releases). Nothing
 //! leaves the machine.
 
+#![cfg(unix)]
+
 #[path = "support/fake_connect.rs"]
 mod fake_connect;
 #[path = "common/fake_engine.rs"]

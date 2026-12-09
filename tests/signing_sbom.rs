@@ -9,6 +9,8 @@
 //! The SBOM half runs the built `avocado` binary against the recording fake
 //! `docker`, which answers the discovery script with a scripted `rpm -qa` dump.
 
+#![cfg(unix)]
+
 #[path = "common/fake_engine.rs"]
 mod fake_engine;
 

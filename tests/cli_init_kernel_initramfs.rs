@@ -7,6 +7,8 @@
 //! on the host, and on how they report failure. The `--reference` download path
 //! talks to api.github.com over TLS, so only its offline failure is covered.
 
+#![cfg(unix)]
+
 #[path = "common/fake_engine.rs"]
 mod fake_engine;
 
