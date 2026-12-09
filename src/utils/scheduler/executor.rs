@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -55,10 +56,15 @@ impl TaskScheduler {
         let mut in_flight: HashSet<TaskId> = HashSet::new();
         let mut interrupted = false;
         let mut failed_ids: Vec<String> = Vec::new();
+        // Set by a task wrapper, before it frees its slot, when its task
+        // panicked or was cancelled: from then on nothing new is started.
+        let aborted = Arc::new(AtomicBool::new(false));
+        let mut skipped_after_abort = false;
 
         loop {
-            // Don't spawn new tasks if interrupted — just drain in-flight.
-            if !interrupted {
+            // Don't spawn new tasks if interrupted or after a panic — just
+            // drain in-flight.
+            if !interrupted && !aborted.load(Ordering::SeqCst) {
                 // Spawn all ready tasks that aren't already in flight.
                 let ready = self.graph.ready_tasks();
                 for task_id in ready {
@@ -68,7 +74,15 @@ impl TaskScheduler {
                     in_flight.insert(task_id.clone());
 
                     let permit = semaphore.clone().acquire_owned().await.unwrap();
+                    // A task that panicked may have freed the slot this one
+                    // waited for.
+                    if aborted.load(Ordering::SeqCst) {
+                        drop(permit);
+                        in_flight.remove(&task_id);
+                        break;
+                    }
                     let tx = tx.clone();
+                    let aborted = aborted.clone();
                     let renderer = self.renderer.clone();
                     let spawn_task = spawn_task.clone();
                     let id = task_id.clone();
@@ -84,6 +98,7 @@ impl TaskScheduler {
                             match tokio::spawn(async move { spawn_task(work_id).await }).await {
                                 Ok(result) => result,
                                 Err(e) => {
+                                    aborted.store(true, Ordering::SeqCst);
                                     Err(anyhow::anyhow!("task {id} panicked or was cancelled: {e}"))
                                 }
                             };
@@ -91,6 +106,15 @@ impl TaskScheduler {
                         let _ = tx.send((id, result));
                         drop(renderer); // prevent ref from keeping renderer alive
                     });
+                }
+            }
+
+            if aborted.load(Ordering::SeqCst) && !skipped_after_abort {
+                skipped_after_abort = true;
+                for task in self.graph.all_pending() {
+                    if !in_flight.contains(&task) {
+                        self.renderer.set_status(&task, TaskStatus::Skipped);
+                    }
                 }
             }
 
@@ -219,5 +243,64 @@ mod tests {
         );
         let (status, _) = renderer.get_task_state(&bad).expect("task registered");
         assert_eq!(status, TaskStatus::Failed);
+    }
+
+    /// After a task panics the run stops scheduling: a task that only becomes
+    /// ready later, because an unrelated task finished, never starts. The
+    /// run still fails naming the panicked task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_stops_new_tasks_from_starting_afterwards() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let bad = TaskId::ExtBuild("explodes".to_string());
+        let slow = TaskId::ExtBuild("slow".to_string());
+        let follower = TaskId::ExtBuild("follower".to_string());
+        let mut graph = TaskGraph::new();
+        graph.add_task(bad.clone(), vec![]);
+        graph.add_task(slow.clone(), vec![]);
+        graph.add_task(follower.clone(), vec![slow.clone()]);
+        let renderer = Arc::new(TaskRenderer::new(true));
+        let mut scheduler = TaskScheduler::new(graph, renderer.clone(), 2);
+
+        let started = Arc::new(AtomicBool::new(false));
+        let (panicking, slow_id, follower_id, follower_started) =
+            (bad.clone(), slow.clone(), follower.clone(), started.clone());
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            scheduler.run(move |id| {
+                let (panicking, slow_id, follower_id, follower_started) = (
+                    panicking.clone(),
+                    slow_id.clone(),
+                    follower_id.clone(),
+                    follower_started.clone(),
+                );
+                Box::pin(async move {
+                    if id == panicking {
+                        panic!("boom");
+                    }
+                    if id == slow_id {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    }
+                    if id == follower_id {
+                        follower_started.store(true, Ordering::SeqCst);
+                    }
+                    Ok(())
+                })
+            }),
+        )
+        .await
+        .expect("scheduler hung");
+
+        let err = outcome.expect_err("a panicked task must fail the run");
+        assert!(
+            format!("{err:#}").contains(&bad.to_string()),
+            "error should name the panicked task, got: {err:#}"
+        );
+        assert!(
+            !started.load(Ordering::SeqCst),
+            "a task became ready after the panic and was started"
+        );
+        let (status, _) = renderer.get_task_state(&follower).expect("registered");
+        assert_eq!(status, TaskStatus::Skipped);
     }
 }

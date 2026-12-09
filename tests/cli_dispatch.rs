@@ -228,6 +228,8 @@ fn run_in(config: &str, args: &[&str]) -> Outcome {
         .env("AVOCADO_REPO_URL", "http://127.0.0.1:9")
         .env("AVOCADO_CONNECT_URL", &api.url)
         .env("AVOCADO_CONNECT_TOKEN", "test-token")
+        // `upgrade` looks up releases here instead of on api.github.com.
+        .env("AVOCADO_UPGRADE_TEST_BASE_URL", &api.url)
         .current_dir(project.path())
         .output()
         .expect("run avocado");
@@ -557,7 +559,15 @@ fn fetch_with_an_unknown_runtime_is_refused() {
 
 #[test]
 fn upgrade_with_an_unmatched_version_reports_no_release() {
-    check(&["upgrade", "--version", "0.0.0"], exits(1).err("0.0.0"));
+    // The fake API answers every path with 404, so the lookup for this tag
+    // reaches the "no release" branch, not a DNS error that happens to
+    // mention the version.
+    check(
+        &["upgrade", "--version", "0.0.0"],
+        exits(1)
+            .err("No releases match version '0.0.0'")
+            .req("GET /releases/tags/0.0.0"),
+    );
 }
 
 #[test]

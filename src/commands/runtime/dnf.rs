@@ -317,7 +317,7 @@ impl RuntimeDnfCommand {
         let installroot = format!("$AVOCADO_PREFIX/runtimes/{}", self.runtime);
         let command_args_str = crate::utils::shell::join_argv(&self.command);
         let dnf_args_str = if let Some(args) = &self.dnf_args {
-            format!(" {} ", args.join(" "))
+            format!(" {} ", crate::utils::shell::join_argv(args))
         } else {
             String::new()
         };

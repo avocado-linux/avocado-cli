@@ -419,6 +419,15 @@ fn unpack_host_entries<R: Read>(archive: &mut tar::Archive<R>, temp_path: &Path)
                 );
             }
         }
+        // The restore reads these directories with `read_dir`, which follows a
+        // symlink, so one of them as a symlink entry would pull whatever it
+        // points at into the project.
+        if entry_type.is_symlink() && is_restore_root(&path) {
+            anyhow::bail!(
+                "Archive entry is a symlink, not a directory: {}",
+                path.display()
+            );
+        }
         // As `Archive::unpack` does, a directory gets its mode only after its
         // children are written, so a read-only one does not refuse them.
         if entry_type.is_dir() {
@@ -455,6 +464,24 @@ fn unpack_host_entries<R: Read>(archive: &mut tar::Archive<R>, temp_path: &Path)
     #[cfg(not(unix))]
     let _ = dir_modes;
     Ok(has_volume)
+}
+
+/// The archive directories `import_archive` restores from.
+fn is_restore_root(path: &Path) -> bool {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    matches!(
+        parts.join("/").as_str(),
+        "avocado-state"
+            | "avocado-state/config"
+            | "avocado-state/src"
+            | "avocado-state/config/.avocado"
+    )
 }
 
 /// Create `rel` under `root` one component at a time, refusing any component
@@ -553,10 +580,21 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
             }
             #[cfg(not(unix))]
             anyhow::bail!("Archive contains a symlink: {}", entry.path().display());
-        } else if file_type.is_dir() {
-            copy_dir_recursive(&entry.path(), &dst_path)?;
         } else {
-            fs::copy(entry.path(), &dst_path)?;
+            // The destination may be a symlink an earlier restore pass made
+            // from the archive; `create_dir_all` and `fs::copy` both follow
+            // it and would put the archive's bytes wherever it points.
+            if is_symlink(&dst_path) {
+                anyhow::bail!(
+                    "Refusing to write through a symlink from the archive: {}",
+                    dst_path.display()
+                );
+            }
+            if file_type.is_dir() {
+                copy_dir_recursive(&entry.path(), &dst_path)?;
+            } else {
+                fs::copy(entry.path(), &dst_path)?;
+            }
         }
     }
     Ok(())

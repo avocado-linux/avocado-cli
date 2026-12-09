@@ -78,15 +78,42 @@ fn is_loopback(url: &Url) -> bool {
         && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
 }
 
+/// The release lookup URL: `releases/latest`, or `releases/tags/<version>`.
+///
+/// The version becomes one path segment under the repository, so it is held to
+/// a tag's characters. Anything else (a `..` segment, `/`, `?`, `#`, an
+/// escape) would let URL normalization point the lookup at another
+/// repository's release.
+fn release_url(api_base: &str, version: Option<&str>) -> anyhow::Result<String> {
+    match version {
+        Some(v) => {
+            let tag_chars = v
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'));
+            if v.is_empty() || v == "." || v == ".." || !tag_chars {
+                bail!("Invalid version '{v}': expected a release tag such as 1.2.3 or v1.2.3");
+            }
+            Ok(format!("{api_base}/releases/tags/{v}"))
+        }
+        None => Ok(format!("{api_base}/releases/latest")),
+    }
+}
+
 impl Target {
     fn resolve() -> Target {
+        Self::resolve_with(|key| env::var_os(key))
+    }
+
+    /// `resolve` over any variable lookup, so a test can drive it without
+    /// touching the process environment.
+    fn resolve_with(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Target {
         let real = Target {
             api_base: GITHUB_API.to_string(),
             install_path: None,
             pinned_origin: None,
             stall_timeout: STALL_TIMEOUT,
         };
-        let Ok(base) = env::var(ENV_TEST_BASE_URL) else {
+        let Some(base) = var(ENV_TEST_BASE_URL).and_then(|v| v.into_string().ok()) else {
             return real;
         };
         let Ok(origin) = Url::parse(&base) else {
@@ -97,10 +124,10 @@ impl Target {
         }
         Target {
             api_base: base.trim_end_matches('/').to_string(),
-            install_path: env::var_os(ENV_TEST_INSTALL_PATH).map(PathBuf::from),
+            install_path: var(ENV_TEST_INSTALL_PATH).map(PathBuf::from),
             pinned_origin: Some(origin),
-            stall_timeout: env::var(ENV_TEST_TIMEOUT_SECS)
-                .ok()
+            stall_timeout: var(ENV_TEST_TIMEOUT_SECS)
+                .and_then(|s| s.into_string().ok())
                 .and_then(|s| s.parse().ok())
                 .map(Duration::from_secs)
                 .unwrap_or(STALL_TIMEOUT),
@@ -228,8 +255,13 @@ impl UpgradeCommand {
 
         rename(install_path, &backup).map_err(write_err)?;
         if let Err(err) = staged.persist(install_path) {
-            let _ = rename(&backup, install_path);
-            return Err(write_err(err.error));
+            return Err(match rename(&backup, install_path) {
+                Ok(()) => write_err(err.error),
+                Err(restore) => write_err(err.error).context(format!(
+                    "and the previous executable could not be restored ({restore}); it is at {}",
+                    backup.display()
+                )),
+            });
         }
 
         if let Err(cause) = Self::check_version(install_path).await {
@@ -359,10 +391,7 @@ impl UpgradeCommand {
         target: &Target,
         version: Option<&str>,
     ) -> anyhow::Result<GithubResponse> {
-        let url = match version {
-            Some(v) => format!("{}/releases/tags/{v}", target.api_base),
-            None => format!("{}/releases/latest", target.api_base),
-        };
+        let url = release_url(&target.api_base, version)?;
 
         let send = client
             .get(&url)
@@ -462,4 +491,101 @@ async fn read_body(
         }
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn vars<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    /// A non-loopback base URL must make the whole override inert: the real
+    /// release API, the running executable as the install path and the stock
+    /// timeout. Driving the binary this way would reach api.github.com.
+    #[test]
+    fn a_non_loopback_base_url_ignores_the_whole_override() {
+        let target = Target::resolve_with(vars(&[
+            (ENV_TEST_BASE_URL, "http://192.0.2.1:9"),
+            (ENV_TEST_INSTALL_PATH, "/tmp/avocado-under-test"),
+            (ENV_TEST_TIMEOUT_SECS, "2"),
+        ]));
+
+        assert_eq!(target.api_base, GITHUB_API);
+        assert_eq!(target.install_path, None);
+        assert!(target.pinned_origin.is_none());
+        assert_eq!(target.stall_timeout, STALL_TIMEOUT);
+    }
+
+    #[test]
+    fn a_loopback_base_url_applies_the_override() {
+        let target = Target::resolve_with(vars(&[
+            (ENV_TEST_BASE_URL, "http://127.0.0.1:4321/"),
+            (ENV_TEST_INSTALL_PATH, "/tmp/avocado-under-test"),
+            (ENV_TEST_TIMEOUT_SECS, "2"),
+        ]));
+
+        assert_eq!(target.api_base, "http://127.0.0.1:4321");
+        assert_eq!(
+            target.install_path,
+            Some(PathBuf::from("/tmp/avocado-under-test"))
+        );
+        assert_eq!(
+            target.pinned_origin.as_ref().map(Url::as_str),
+            Some("http://127.0.0.1:4321/")
+        );
+        assert_eq!(target.stall_timeout, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn no_override_variables_resolve_to_the_real_target() {
+        let target = Target::resolve_with(vars(&[]));
+
+        assert_eq!(target.api_base, GITHUB_API);
+        assert_eq!(target.install_path, None);
+        assert!(target.pinned_origin.is_none());
+    }
+
+    #[test]
+    fn release_url_names_the_latest_release_or_one_tag() {
+        assert_eq!(
+            release_url("https://api.example/repo", None).unwrap(),
+            "https://api.example/repo/releases/latest"
+        );
+        for tag in ["1.2.3", "v1.2.3", "1.2.3-rc.1+build5", "nightly_2026"] {
+            assert_eq!(
+                release_url("https://api.example/repo", Some(tag)).unwrap(),
+                format!("https://api.example/repo/releases/tags/{tag}")
+            );
+        }
+    }
+
+    #[test]
+    fn release_url_refuses_a_version_that_is_not_one_tag_segment() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "../../../../other/repo/releases/latest",
+            "a/b",
+            "a?b",
+            "a#b",
+            "a b",
+            "%2e%2e",
+        ] {
+            let err = release_url("https://api.example/repo", Some(bad)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Invalid version '{bad}': expected a release tag such as 1.2.3 or v1.2.3")
+            );
+        }
+    }
 }

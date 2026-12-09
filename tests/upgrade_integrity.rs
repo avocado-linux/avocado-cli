@@ -142,10 +142,16 @@ impl Env {
     }
 
     fn run(&self, base: &str, timeout_secs: Option<u64>) -> Output {
+        self.run_with(base, timeout_secs, &[])
+    }
+
+    /// `avocado upgrade` plus `extra` arguments.
+    fn run_with(&self, base: &str, timeout_secs: Option<u64>, extra: &[&str]) -> Output {
         let home = self.dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_avocado"));
         cmd.arg("upgrade")
+            .args(extra)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_CACHE_HOME", home.join("cache"))
@@ -364,15 +370,63 @@ fn stalled_download_times_out_and_keeps_executable() {
     no_stray_files(&env);
 }
 
+// The non-loopback case lives in src/commands/upgrade.rs as a unit test of
+// `Target::resolve_with`: running the binary with such a base URL would send
+// a real release lookup to api.github.com and, on a networked host, replace
+// the executable under test.
+
 #[test]
-fn non_loopback_override_is_ignored() {
-    // The override must not redirect a real self-upgrade: with a non-loopback
-    // base URL the install path override is ignored too, so the executable is
-    // untouched. Offline namespace: the real lookup fails, which is fine.
+fn a_version_that_climbs_out_of_the_tag_path_is_refused_before_any_request() {
     let env = Env::new();
     let before = env.exe_sha();
-    let out = env.run("http://192.0.2.1:9", Some(2));
-    assert_eq!(env.exe_sha(), before);
+    let archive = make_archive(GOOD_NEW_EXE);
+    let name = archive_name();
+    // A valid release answers exactly where `../../latest` would land after
+    // URL normalization, so a missing check shows as a completed upgrade.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let routes = Arc::new(vec![
+        (
+            "/latest".to_string(),
+            Reply::Body(200, release_json(&base, true)),
+        ),
+        (format!("/dl/{name}"), Reply::Body(200, archive.clone())),
+        (
+            format!("/dl/{name}.sha256"),
+            Reply::Body(
+                200,
+                format!("{}  {name}\n", sha256_hex(&archive)).into_bytes(),
+            ),
+        ),
+    ]);
+    spawn_on(listener, routes);
+
+    let out = env.run_with(&base, None, &["--version", "../../latest"]);
+
     assert_eq!(out.status.code(), Some(1), "stdout: {}", stdout(&out));
-    assert!(!stderr(&out).contains("192.0.2.1"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("Invalid version '../../latest'"),
+        "stderr: {}",
+        stderr(&out)
+    );
+    assert_eq!(env.exe_sha(), before);
+    no_stray_files(&env);
+}
+
+#[test]
+fn an_unmatched_version_reports_no_release_and_keeps_the_executable() {
+    let env = Env::new();
+    let before = env.exe_sha();
+    // No routes: every path, including /releases/tags/0.0.0, answers 404.
+    let server = serve(vec![]);
+
+    let out = env.run_with(&server.base, None, &["--version", "0.0.0"]);
+
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", stdout(&out));
+    assert!(
+        stderr(&out).contains("No releases match version '0.0.0'"),
+        "stderr: {}",
+        stderr(&out)
+    );
+    assert_eq!(env.exe_sha(), before);
 }

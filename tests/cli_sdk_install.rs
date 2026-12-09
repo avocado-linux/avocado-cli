@@ -550,12 +550,12 @@ fn dnf_args_reach_the_sdk_package_install_and_the_target_sysroot_install() {
     assert_eq!(run.code(), Some(0), "{}", run.text());
     let pkgs = run.sdk_packages_call().1;
     assert!(
-        pkgs.contains("    --nogpgcheck  \\\n    -y \\\n"),
+        pkgs.contains("    '--nogpgcheck'  \\\n    -y \\\n"),
         "dnf args precede -y in the SDK package install:\n{pkgs}"
     );
     let dev = run.script(TARGET_DEV);
     assert!(
-        dev.contains("--nogpgcheck "),
+        dev.contains("'--nogpgcheck' "),
         "dnf args are part of the target-sysroot install:\n{dev}"
     );
 }

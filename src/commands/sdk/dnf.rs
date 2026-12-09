@@ -109,7 +109,7 @@ impl SdkDnfCommand {
         // Use $DNF_SDK_COMBINED_REPO_CONF to include both SDK repos and target-specific repos
         // (including the extension repo: ${AVOCADO_TARGET}-target-ext)
         let dnf_args_str = if let Some(args) = &self.dnf_args {
-            format!(" {} ", args.join(" "))
+            format!(" {} ", crate::utils::shell::join_argv(args))
         } else {
             String::new()
         };

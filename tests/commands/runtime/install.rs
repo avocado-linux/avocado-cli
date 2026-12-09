@@ -277,7 +277,7 @@ async fn test_execute_passes_dnf_args_to_the_install() {
     let text = h.call_text();
     assert!(text.contains("AVOCADO_DNF_ARGS=--nogpgcheck"), "{text}");
     assert!(
-        text.contains("--refresh  --nogpgcheck  --exclude=gcc -y"),
+        text.contains("--refresh  '--nogpgcheck'  --exclude=gcc -y"),
         "{text}"
     );
 }

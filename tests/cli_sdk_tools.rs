@@ -961,7 +961,7 @@ fn dnf_arg_is_placed_between_the_repo_config_and_the_subcommand() {
     let dnf = scripts_with(&engine, "$DNF_SDK_HOST $DNF_SDK_HOST_OPTS");
     assert_eq!(dnf.len(), 1);
     assert!(
-        dnf[0].ends_with("$DNF_SDK_COMBINED_REPO_CONF  --nogpgcheck  'list'"),
+        dnf[0].ends_with("$DNF_SDK_COMBINED_REPO_CONF  '--nogpgcheck'  'list'"),
         "dnf line: {}",
         &dnf[0][dnf[0].len().saturating_sub(300)..]
     );

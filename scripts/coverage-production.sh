@@ -69,6 +69,12 @@ CFG_BODY = re.compile(r"\s*cfg\s*\((.*)\)\s*$", re.S)
 ITEM_SEMI = re.compile(r"(pub(\([^)]*\))?\s+)?(use|const|static|type)\b")
 ITEM_CONST_FN = re.compile(
     r"(pub(\([^)]*\))?\s+)?const\s+((unsafe|async|extern(\s*\"[^\"]*\")?)\s+)*fn\b")
+# What starts an item that ends at its closing brace or its `;`. Anything else
+# that carries a cfg attribute (a field, a variant, a match arm, a statement)
+# ends at a `,` or `;` too.
+ITEM_KW = re.compile(
+    r"(pub(\([^)]*\))?\s+)?((unsafe|async|default|extern(\s*\"[^\"]*\")?)\s+)*"
+    r"(fn|mod|impl|struct|enum|trait|union|use|const|static|type|macro_rules!|extern\s+crate)\b")
 CAP = Decimal(3)
 
 
@@ -207,23 +213,34 @@ def match_close(text, start, open_ch, close_ch):
 
 def item_end(text, pos):
     """Offset of the last character of the item starting at `pos`: the
-    closing brace of a braced item, or the `;` of a braceless one."""
+    closing brace of a braced item, or the `;` of a braceless one. A gated
+    struct field, enum variant or match arm is not an item: it ends at its
+    `,` or `;`, or just before the bracket that closes its enclosing scope,
+    so it never swallows the code that follows it."""
     head = text[pos:pos + 200]
     semi_only = ITEM_SEMI.match(head) and not ITEM_CONST_FN.match(head)
+    is_item = bool(ITEM_KW.match(head))
     depth = 0
     for k in range(pos, len(text)):
         ch = text[k]
         if ch in "([":
             depth += 1
         elif ch in ")]":
+            if depth == 0 and not is_item:
+                return k - 1
             depth -= 1
         elif ch == "{":
             if semi_only:
                 depth += 1
             elif depth == 0:
                 return match_close(text, k, "{", "}")
-        elif ch == "}" and semi_only:
-            depth -= 1
+        elif ch == "}":
+            if semi_only:
+                depth -= 1
+            elif depth == 0 and not is_item:
+                return k - 1
+        elif ch == "," and depth == 0 and not is_item:
+            return k
         elif ch == ";" and depth == 0:
             return k
     return len(text) - 1
@@ -536,11 +553,18 @@ self_test() {
   expect entry-without-marker 1 "entry \`src/sample.rs\` has no coverage-excluded marker" -- --lcov "$fx/sample.lcov" --check-exclusions
 
   # Excluding the whole sample file is far over the 3% cap.
-  { echo '// coverage-excluded: needs a real daemon'; cat "$fx/sample.rs"; } >"$t/src/sample.rs"
+  {
+    echo '// coverage-excluded: needs a real daemon'
+    cat "$fx/sample.rs"
+  } >"$t/src/sample.rs"
   expect cap-exceeded 1 "cap is 3%" -- --lcov "$fx/sample.lcov" --check-exclusions
 
   # 3 excluded lines next to 300 covered ones stay under the cap and leave the figure.
-  { echo '// coverage-excluded: needs a real daemon'; echo 'fn x() {}'; echo 'fn y() {}'; } >"$t/src/small.rs"
+  {
+    echo '// coverage-excluded: needs a real daemon'
+    echo 'fn x() {}'
+    echo 'fn y() {}'
+  } >"$t/src/small.rs"
   rm -f "$t/src/sample.rs"
   seq 1 300 | sed 's/.*/\/\/ filler/' >"$t/src/big.rs"
   printf 'src/small.rs | needs a real daemon\n' >"$t/excl.txt"
@@ -562,22 +586,53 @@ self_test() {
   cp "$fx/regions.rs" "$t/src/regions.rs"
   : >"$t/excl.txt"
   printf '10.0\n' >"$t/floor.txt"
-  expect test-regions-exact 0 "production lines: 18, covered: 0, excluded: 0" -- --lcov "$fx/regions.lcov" --check-exclusions
-  expect test-regions-files 1 "src/regions.rs: 0.00% (0/18, min 85%) FAIL" -- --lcov "$fx/regions.lcov" --files 'src/regions.rs'
+  expect test-regions-exact 0 "production lines: 26, covered: 0, excluded: 0" -- --lcov "$fx/regions.lcov" --check-exclusions
+  expect test-regions-files 1 "src/regions.rs: 0.00% (0/26, min 85%) FAIL" -- --lcov "$fx/regions.lcov" --files 'src/regions.rs'
 }
 
 while [[ $# -gt 0 ]]; do
   case $1 in
-    --lcov) LCOV=${2:?--lcov needs a file}; shift 2 ;;
-    --files) FILES=${2:?--files needs a glob}; MODE=files; shift 2 ;;
-    --min) MIN=${2:?--min needs a number}; shift 2 ;;
-    --check-exclusions) MODE=check; shift ;;
-    --write-floor) MODE=write-floor; shift ;;
-    --self-test) MODE=self-test; shift ;;
-    --root) ROOT=${2:?--root needs a directory}; shift 2 ;;
-    --exclusions) EXCL=${2:?--exclusions needs a file}; shift 2 ;;
-    --floor) FLOOR=${2:?--floor needs a file}; shift 2 ;;
-    -h | --help) sed -n '2,36p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --lcov)
+      LCOV=${2:?--lcov needs a file}
+      shift 2
+      ;;
+    --files)
+      FILES=${2:?--files needs a glob}
+      MODE=files
+      shift 2
+      ;;
+    --min)
+      MIN=${2:?--min needs a number}
+      shift 2
+      ;;
+    --check-exclusions)
+      MODE=check
+      shift
+      ;;
+    --write-floor)
+      MODE=write-floor
+      shift
+      ;;
+    --self-test)
+      MODE=self-test
+      shift
+      ;;
+    --root)
+      ROOT=${2:?--root needs a directory}
+      shift 2
+      ;;
+    --exclusions)
+      EXCL=${2:?--exclusions needs a file}
+      shift 2
+      ;;
+    --floor)
+      FLOOR=${2:?--floor needs a file}
+      shift 2
+      ;;
+    -h | --help)
+      sed -n '2,36p' "$SELF" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
     *) die "unknown argument $1" ;;
   esac
 done

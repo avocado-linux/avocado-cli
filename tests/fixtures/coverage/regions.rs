@@ -35,7 +35,8 @@ pub fn not_test() -> u32 {
 #[cfg(all(test, feature = "x"))]
 const LIMIT: [u8; 2] = [1, 2];
 
-#[cfg(test)] pub use other::{a, b};
+#[cfg(test)]
+pub use other::{a, b};
 
 pub fn last() -> u32 {
     5 // #[cfg(test)] inside a comment is not an attribute
@@ -48,5 +49,31 @@ mod tests {
     fn t() {
         let s = "}";
         assert_eq!(early(), 1);
+    }
+}
+
+pub struct Gated {
+    #[cfg(test)]
+    pub mock: bool,
+    pub real: u32,
+}
+
+impl Gated {
+    pub fn after_field(&self) -> u32 {
+        6
+    }
+}
+
+pub enum Kind {
+    #[cfg(test)]
+    OnlyTest,
+    Real,
+}
+
+pub fn pick(k: Kind) -> u32 {
+    match k {
+        #[cfg(test)]
+        Kind::OnlyTest => 7,
+        Kind::Real => 8,
     }
 }

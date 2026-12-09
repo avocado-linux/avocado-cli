@@ -538,7 +538,7 @@ fn dnf_args_reach_the_transaction_and_mark_the_stamp_nonstandard() {
     let dnf = scripts(&run, DNF_NEEDLE);
     assert_eq!(dnf.len(), 1);
     assert!(
-        call_text(dnf[0].1).contains(" --nogpgcheck "),
+        call_text(dnf[0].1).contains(" '--nogpgcheck' "),
         "dnf arg passed"
     );
     let written = stamps_written(&run);

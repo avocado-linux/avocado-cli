@@ -194,3 +194,111 @@ matrix! {
     newline => "line1\nline2",
     space_and_variable => "a $HOME b",
 }
+
+/// Run `site` with `[BEGIN, hostile, END]` passed as three `--dnf-arg` values
+/// and return the recorded script text from BEGIN through END.
+fn recorded_dnf_arg_text(site: Site, hostile: &str) -> String {
+    let mut engine = FakeEngine::new();
+    engine.rule("run", 0, "kernel-6.12\n", "");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("avocado.yaml"), CONFIG).unwrap();
+
+    let dnf_args = [
+        format!("--dnf-arg={BEGIN}"),
+        format!("--dnf-arg={hostile}"),
+        format!("--dnf-arg={END}"),
+    ];
+    let mut args: Vec<&str> = vec!["--offline", "--no-stamps"];
+    args.extend(site.cli());
+    args.extend(dnf_args.iter().map(String::as_str));
+    args.extend(["info", "somepkg"]);
+    let out = engine
+        .command(env!("CARGO_BIN_EXE_avocado"), &args)
+        .env("AVOCADO_REPO_URL", "http://127.0.0.1:9")
+        .current_dir(project.path())
+        .output()
+        .expect("run avocado");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{site:?} stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let scripts: Vec<String> = engine
+        .calls()
+        .into_iter()
+        .flat_map(|c| {
+            let mut texts = c.argv.clone();
+            texts.push(c.stdin_text());
+            texts
+        })
+        // The same words also travel in `-e AVOCADO_DNF_ARGS=...`, an
+        // environment value the script only assigns; the script text is the
+        // call under test.
+        .filter(|t| t.contains(BEGIN) && !t.starts_with("AVOCADO_DNF_ARGS="))
+        .collect();
+    assert_eq!(
+        scripts.len(),
+        1,
+        "{site:?}: expected exactly one recorded script carrying the dnf args, got {scripts:?}"
+    );
+    let script = &scripts[0];
+    let mut start = script.rfind(BEGIN).unwrap();
+    if script[..start].ends_with('\'') {
+        start -= 1;
+    }
+    let mut end = script.rfind(END).unwrap() + END.len();
+    if script[end..].starts_with('\'') {
+        end += 1;
+    }
+    script[start..end].to_string()
+}
+
+fn check_dnf_arg(site: Site, hostile_template: &str) {
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("expanded.rpm"), "").unwrap();
+    let pwned = work.path().join("pwned_verify_dnf_arg");
+    let hostile = hostile_template.replace("{PWN}", &pwned.display().to_string());
+
+    let text = recorded_dnf_arg_text(site, &hostile);
+    let words = replay(&text, work.path());
+
+    assert_eq!(
+        words,
+        vec![BEGIN.to_string(), hostile.clone(), END.to_string()],
+        "{site:?} did not deliver the --dnf-arg value {hostile:?} as one unexpanded word; recorded text: {text:?}"
+    );
+    assert!(
+        !pwned.exists(),
+        "{site:?}: the --dnf-arg value {hostile:?} ran a command inside the container script"
+    );
+}
+
+macro_rules! dnf_arg_matrix {
+    ($($arg_name:ident => $value:expr),+ $(,)?) => {
+        dnf_arg_matrix!(@site sdk_dnf_arg, Site::SdkDnf, $($arg_name => $value),+);
+        dnf_arg_matrix!(@site ext_dnf_arg, Site::ExtDnf, $($arg_name => $value),+);
+        dnf_arg_matrix!(@site runtime_dnf_arg, Site::RuntimeDnf, $($arg_name => $value),+);
+    };
+    (@site $module:ident, $site:expr, $($arg_name:ident => $value:expr),+) => {
+        mod $module {
+            use super::*;
+            $(
+                #[test]
+                fn $arg_name() {
+                    check_dnf_arg($site, $value);
+                }
+            )+
+        }
+    };
+}
+
+dnf_arg_matrix! {
+    space => "a b",
+    single_quote => "it's",
+    variable => "$HOME",
+    glob => "*.rpm",
+    dollar_paren_substitution => "$(touch {PWN})",
+    semicolon_payload => "x; touch {PWN}",
+}

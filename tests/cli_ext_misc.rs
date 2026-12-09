@@ -434,7 +434,7 @@ fn dnf_passes_the_dnf_args_to_the_transaction() {
     assert_eq!(run.code(), Some(0), "{}", run.text());
     let dnf = run.calls_with("--installroot=");
     assert_eq!(dnf.len(), 1, "{:#?}", run.texts());
-    assert!(dnf[0].contains(" --nogpgcheck "), "{}", dnf[0]);
+    assert!(dnf[0].contains(" '--nogpgcheck' "), "{}", dnf[0]);
     assert!(dnf[0].contains("'list'"), "{}", dnf[0]);
 }
 

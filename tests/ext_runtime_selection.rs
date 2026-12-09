@@ -53,6 +53,18 @@ fn run_ext(
     subcommand: &str,
     runtime: Option<&str>,
 ) -> Output {
+    run_ext_env(engine, project, config, subcommand, runtime, None)
+}
+
+/// `run_ext` with `AVOCADO_RUNTIME` set to `env_runtime` when given.
+fn run_ext_env(
+    engine: &FakeEngine,
+    project: &Path,
+    config: &str,
+    subcommand: &str,
+    runtime: Option<&str>,
+    env_runtime: Option<&str>,
+) -> Output {
     std::fs::write(project.join("avocado.yaml"), config).expect("write avocado.yaml");
     let mut args = vec!["--offline", "--no-stamps", "ext", subcommand];
     // `dnf` takes the extension through -e and requires a dnf command; every
@@ -71,13 +83,13 @@ fn run_ext(
     if subcommand == "dnf" {
         args.extend(["--", "list"]);
     }
-    engine
-        .command(env!("CARGO_BIN_EXE_avocado"), &args)
-        .env("AVOCADO_REPO_URL", "http://127.0.0.1:9")
-        .env_remove("AVOCADO_RUNTIME")
-        .current_dir(project)
-        .output()
-        .expect("run avocado ext")
+    let mut cmd = engine.command(env!("CARGO_BIN_EXE_avocado"), &args);
+    cmd.env("AVOCADO_REPO_URL", "http://127.0.0.1:9");
+    match env_runtime {
+        Some(name) => cmd.env("AVOCADO_RUNTIME", name),
+        None => cmd.env_remove("AVOCADO_RUNTIME"),
+    };
+    cmd.current_dir(project).output().expect("run avocado ext")
 }
 
 fn assert_unknown_runtime_fails(subcommand: &str) {
@@ -174,6 +186,68 @@ fn no_runtime_requested_and_none_defined_keeps_the_legacy_resolution() {
         assert!(
             !stderr.contains("No runtime specified") && !stderr.contains("is not defined"),
             "`ext {subcommand}` with no runtime and none defined failed on runtime resolution: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_runtime_from_the_environment_fails_every_ext_subcommand() {
+    for subcommand in SUBCOMMANDS {
+        let engine = FakeEngine::new();
+        let project = tempfile::tempdir().unwrap();
+
+        let out = run_ext_env(
+            &engine,
+            project.path(),
+            CONFIG,
+            subcommand,
+            None,
+            Some("nosuch"),
+        );
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "`ext {subcommand}` with AVOCADO_RUNTIME=nosuch exited 0; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains(
+                "Runtime 'nosuch' (from environment variable (AVOCADO_RUNTIME)) is not defined. Available: rt"
+            ),
+            "`ext {subcommand}` error does not name the runtime and its source: {stderr}"
+        );
+        assert!(
+            engine.calls().is_empty(),
+            "`ext {subcommand}` reached the container engine despite the unknown runtime"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_default_runtime_in_the_config_fails_every_ext_subcommand() {
+    let config = format!("{CONFIG}default_runtime: nosuch\n");
+    for subcommand in SUBCOMMANDS {
+        let engine = FakeEngine::new();
+        let project = tempfile::tempdir().unwrap();
+
+        let out = run_ext(&engine, project.path(), &config, subcommand, None);
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "`ext {subcommand}` with default_runtime: nosuch exited 0; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains(
+                "`default_runtime: nosuch` does not match any defined runtime. Available: rt"
+            ),
+            "`ext {subcommand}` error does not name the runtime and the available ones: {stderr}"
+        );
+        assert!(
+            engine.calls().is_empty(),
+            "`ext {subcommand}` reached the container engine despite the unknown runtime"
         );
     }
 }

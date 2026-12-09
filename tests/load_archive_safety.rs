@@ -334,3 +334,79 @@ fn symlinked_avocado_yaml_is_not_copied_into_the_project() {
         "a symlinked avocado.yaml must not be restored"
     );
 }
+
+#[test]
+fn symlinked_src_directory_is_refused_and_pulls_no_host_files_into_the_project() {
+    let fx = Fixture::new();
+    let outside = fx.outside_dir();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[Item::Symlink(
+            "avocado-state/src",
+            outside.to_str().unwrap(),
+        )],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert!(
+        combined(&out).contains("avocado-state/src"),
+        "message must name the entry: {}",
+        combined(&out)
+    );
+    assert!(
+        !fx.project().join("keep.txt").exists(),
+        "the host directory's files must not be copied into the project"
+    );
+}
+
+#[test]
+fn symlink_planted_by_the_config_restore_is_not_written_through_by_the_src_restore() {
+    let fx = Fixture::new();
+    let victim = fx.sentinel_file();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::Symlink("avocado-state/config/.avocado/x", victim.to_str().unwrap()),
+            Item::Dir("avocado-state/src", 0o755),
+            Item::Dir("avocado-state/src/.avocado", 0o755),
+            Item::File("avocado-state/src/.avocado/x", b"attacker bytes"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        SENTINEL_TEXT,
+        "a file outside the project was overwritten through a symlink the archive planted"
+    );
+}
+
+#[test]
+fn directory_symlink_planted_by_the_config_restore_gets_no_files_from_the_src_restore() {
+    let fx = Fixture::new();
+    let outside = fx.outside_dir();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::Symlink("avocado-state/config/.avocado/d", outside.to_str().unwrap()),
+            Item::Dir("avocado-state/src", 0o755),
+            Item::Dir("avocado-state/src/.avocado", 0o755),
+            Item::Dir("avocado-state/src/.avocado/d", 0o755),
+            Item::File("avocado-state/src/.avocado/d/evil.txt", b"attacker bytes"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert_eq!(listing(&outside), ["keep.txt"]);
+}

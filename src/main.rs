@@ -2102,14 +2102,20 @@ fn resolve_runtime_at_path(config_path: &str, cli_runtime: Option<&str>) -> Resu
 /// Resolve the runtime an `ext` subcommand works against, or `None` for the
 /// legacy per-target layout.
 ///
-/// A runtime the caller named with `--runtime` that cannot be resolved is an
-/// error: dropping it would run the command against the legacy layout and exit
-/// 0 for a mistyped name. With no `--runtime`, an unresolvable runtime (no
-/// `runtimes:` block, or several with no default) keeps the legacy `None`.
+/// A runtime the caller named, with `--runtime` or `AVOCADO_RUNTIME`, that
+/// cannot be resolved is an error: dropping it would run the command against
+/// the legacy layout and exit 0 for a mistyped name. With no runtime named, an
+/// unresolvable runtime (no `runtimes:` block, or several with no default)
+/// keeps the legacy `None`.
 fn resolve_ext_runtime(config_path: &str, cli_runtime: Option<&str>) -> Result<Option<String>> {
     match resolve_runtime_at_path(config_path, cli_runtime) {
         Ok(runtime) => Ok(Some(runtime)),
-        Err(e) if cli_runtime.is_some() => Err(e),
+        Err(e)
+            if cli_runtime.is_some()
+                || avocado_cli::utils::runtime::get_runtime_from_env().is_some() =>
+        {
+            Err(e)
+        }
         Err(_) => Ok(None),
     }
 }
