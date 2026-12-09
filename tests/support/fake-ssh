@@ -16,13 +16,23 @@
 #             argument holding a newline stays one argument
 #     stdin   present only with FAKE_SSH_RECORD_STDIN=1
 #
-# Script: $FAKE_SSH_DIR/script (optional), one line per call number, TAB-separated:
-#     N <TAB> EXIT [<TAB> STDOUT_FILE [<TAB> STDERR_FILE]]
-#   N            the call number, unpadded or padded (3 or 0003)
+# Script: $FAKE_SSH_DIR/script (optional), one line per rule, TAB-separated:
+#     SELECTOR <TAB> EXIT [<TAB> STDOUT_FILE [<TAB> STDERR_FILE]]
+#   SELECTOR     which call the rule answers, one of
+#                  N         the call number, unpadded or padded (3 or 0003)
+#                  @NEEDLE   any call whose argv (arguments joined by a space)
+#                            or recorded stdin contains the literal text
+#                            NEEDLE. Use it where call numbers are not stable
+#                            (parallel or retried ssh), and pair it with
+#                            FAKE_SSH_RECORD_STDIN=1 to match on a request body.
+#                            NEEDLE cannot contain a TAB or a newline.
 #   EXIT         exit status returned to the caller
 #   STDOUT_FILE  file under $FAKE_SSH_DIR whose bytes go to stdout, or `-`
 #   STDERR_FILE  same for stderr; omitted or `-` for none
-# A call with no line exits 0 and prints nothing.
+# The first rule in file order whose selector matches the call answers it, so a
+# specific rule goes before a broader one. A call with no matching rule exits 0
+# and prints nothing. A line whose SELECTOR is neither a number nor @NEEDLE is
+# ignored.
 set -eu
 
 dir=${FAKE_SSH_DIR:?FAKE_SSH_DIR is not set}
@@ -48,11 +58,30 @@ if [ "${FAKE_SSH_RECORD_STDIN:-}" = 1 ]; then
   cat >"$call/stdin"
 fi
 
+# What an @NEEDLE selector searches: the argv joined by spaces, then the stdin.
+haystack="$*"
+if [ -f "$call/stdin" ]; then
+  haystack="$haystack
+$(cat "$call/stdin")"
+fi
+
 tab=$(printf '\t')
 if [ -f "$dir/script" ]; then
-  while IFS=$tab read -r num code out err || [ -n "$num" ]; do
-    [ -n "$num" ] || continue
-    [ "$((num + 0))" -eq "$n" ] || continue
+  while IFS=$tab read -r sel code out err || [ -n "$sel" ]; do
+    [ -n "$sel" ] || continue
+    case "$sel" in
+      @*)
+        needle=${sel#@}
+        case "$haystack" in
+          *"$needle"*) ;;
+          *) continue ;;
+        esac
+        ;;
+      *[!0-9]*) continue ;;
+      *)
+        [ "$((sel + 0))" -eq "$n" ] || continue
+        ;;
+    esac
     if [ -n "${out:-}" ] && [ "$out" != "-" ]; then
       cat "$dir/$out"
     fi
