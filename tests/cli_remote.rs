@@ -194,6 +194,23 @@ fn malformed_host_specs_are_refused_with_the_reason() {
     assert_eq!(refused("root@"), "Hostname cannot be empty in 'root@'");
 }
 
+#[test]
+fn a_host_spec_that_could_be_an_ssh_option_is_refused() {
+    let refused = |spec: &str| RemoteHost::parse(spec).unwrap_err().to_string();
+    assert_eq!(
+        refused("-oProxyCommand=x"),
+        "Invalid remote host '-oProxyCommand=x': must not start with '-'"
+    );
+    assert_eq!(
+        refused("-x@host"),
+        "Invalid remote host '-x@host': must not start with '-'"
+    );
+    assert_eq!(
+        refused("user@-host"),
+        "Invalid remote host 'user@-host': the hostname must not start with '-'"
+    );
+}
+
 // ===========================================================================
 // SshClient
 // ===========================================================================
@@ -209,7 +226,7 @@ fn run_command_sends_batch_options_target_then_command_and_trims_stdout() {
         .unwrap();
     assert_eq!(out, "hello");
     let mut want = batch_args();
-    want.extend(argv(&["root@box", "echo hello"]));
+    want.extend(argv(&["--", "root@box", "echo hello"]));
     assert_eq!(ssh.calls(), vec![want]);
 }
 
@@ -239,7 +256,13 @@ fn run_command_with_a_control_path_reuses_that_connection() {
         .with_control_path(PathBuf::from("/tmp/cm.sock"));
     rt().block_on(c.run_command("true")).unwrap();
     let mut want = batch_args();
-    want.extend(argv(&["-o", "ControlPath=/tmp/cm.sock", "box", "true"]));
+    want.extend(argv(&[
+        "-o",
+        "ControlPath=/tmp/cm.sock",
+        "--",
+        "box",
+        "true",
+    ]));
     assert_eq!(ssh.calls(), vec![want]);
 }
 
@@ -274,7 +297,7 @@ fn captured_command_success_with_verbose_runs_the_same_command() {
     assert!(out.success);
     assert_eq!(out.stdout, "ok");
     let mut want = batch_args();
-    want.extend(argv(&["u@box", "uname"]));
+    want.extend(argv(&["--", "u@box", "uname"]));
     assert_eq!(ssh.calls(), vec![want]);
 }
 
@@ -321,7 +344,7 @@ fn command_with_stdin_delivers_the_bytes_untouched() {
     assert_eq!(out, "enrolled");
     assert_eq!(ssh.stdin_of(1), payload);
     let mut want = batch_args();
-    want.extend(argv(&["root@dev", "cat > /tmp/x"]));
+    want.extend(argv(&["--", "root@dev", "cat > /tmp/x"]));
     assert_eq!(ssh.calls(), vec![want]);
 }
 
@@ -367,6 +390,7 @@ fn interactive_command_allocates_a_tty_and_reports_the_remote_exit() {
                 "-o",
                 "ControlPath=/tmp/cm.sock",
                 "-tt",
+                "--",
                 "u@box",
                 "make"
             ]),
@@ -374,6 +398,7 @@ fn interactive_command_allocates_a_tty_and_reports_the_remote_exit() {
                 "-o",
                 "StrictHostKeyChecking=accept-new",
                 "-tt",
+                "--",
                 "box",
                 "make"
             ]),
@@ -393,7 +418,13 @@ fn architecture_is_what_uname_prints() {
         .unwrap();
     assert_eq!(arch, "aarch64");
     let mut want = batch_args();
-    want.extend(argv(&["-o", "ConnectTimeout=10", "u@box", "uname -m"]));
+    want.extend(argv(&[
+        "-o",
+        "ConnectTimeout=10",
+        "--",
+        "u@box",
+        "uname -m",
+    ]));
     assert_eq!(ssh.calls(), vec![want]);
 }
 
@@ -421,7 +452,14 @@ fn connectivity_probe_runs_echo_ok_with_a_connect_timeout() {
     rt().block_on(client("u@box").with_verbose(true).check_connectivity())
         .unwrap();
     let mut want = batch_args();
-    want.extend(argv(&["-o", "ConnectTimeout=10", "u@box", "echo", "ok"]));
+    want.extend(argv(&[
+        "-o",
+        "ConnectTimeout=10",
+        "--",
+        "u@box",
+        "echo",
+        "ok",
+    ]));
     assert_eq!(ssh.calls(), vec![want]);
 }
 
@@ -486,9 +524,10 @@ fn version_check_accepts_a_remote_that_is_newer_behind_a_login_banner() {
     let call = &calls[0];
     assert_eq!(&call[..4], batch_args().as_slice());
     assert_eq!(&call[4..6], argv(&["-o", "ConnectTimeout=10"]).as_slice());
-    assert_eq!(call[6], "u@10.0.0.9");
+    assert_eq!(call[6], "--");
+    assert_eq!(call[7], "u@10.0.0.9");
     assert_eq!(
-        call[7],
+        call[8],
         "test -f ~/.profile && . ~/.profile; test -f ~/.bashrc && . ~/.bashrc; \
          avocado --version 2>/dev/null || echo 'not-installed'"
     );
@@ -601,6 +640,7 @@ fn control_master_starts_a_background_master_and_stop_closes_it() {
             &format!("ControlPath={}", path.display()),
             "-o",
             "ControlPersist=yes",
+            "--",
             "u@10.0.0.9",
         ])
     );
@@ -620,6 +660,7 @@ fn control_master_starts_a_background_master_and_stop_closes_it() {
             &format!("ControlPath={}", path.display()),
             "-O",
             "exit",
+            "--",
             "u@10.0.0.9"
         ])
     );
@@ -669,6 +710,7 @@ fn tunnel_forwards_the_remote_socket_to_the_local_one() {
             "-N",
             "-R",
             &format!("/tmp/remote.sock:{}", local.display()),
+            "--",
             "u@10.0.0.9",
         ])]
     );
@@ -848,9 +890,10 @@ fn container_run_builds_one_quoted_docker_command_and_runs_it_on_a_tty() {
     assert!(ok);
     let call = &ssh.calls()[0];
     assert_eq!(call[2], "-tt");
-    assert_eq!(call[3], "u@box");
+    assert_eq!(call[3], "--");
+    assert_eq!(call[4], "u@box");
     assert_eq!(
-        call[4],
+        call[5],
         "docker run --rm -v src:/opt/src -v st:/opt/st -e A=1 -e B=x y --net=host \
          img:1 bash -c 'echo '\\''hi'\\'' && exit 3'"
     );
@@ -887,7 +930,6 @@ fn local_ip_for_an_unresolvable_spec_names_the_host() {
 /// be refused or follow `--`. This pins that for every way the client spawns ssh.
 #[test]
 #[serial]
-#[ignore = "bug: src/utils/remote.rs puts the host in ssh's argv with no `--` before it and RemoteHost::parse accepts a leading '-', so a host spec like -oProxyCommand=... is read as an ssh option"]
 fn a_host_argument_never_reaches_ssh_as_an_option() {
     let spec = "-oProxyCommand=touch /tmp/pwned";
     let Ok(h) = RemoteHost::parse(spec) else {
@@ -917,6 +959,37 @@ fn a_host_argument_never_reaches_ssh_as_an_option() {
             at > 0 && call[at - 1] == "--",
             "host {spec:?} reached ssh as an option, with no `--` before it: {call:?}"
         );
+    }
+}
+
+/// The `--` is a second line of defence behind `RemoteHost::parse`: it holds
+/// even for a host built without going through the parser.
+#[test]
+#[serial]
+fn ssh_calls_put_dashdash_before_a_host_built_without_the_parser() {
+    let spec = "-oProxyCommand=x";
+    let h = RemoteHost {
+        user: None,
+        host: spec.to_string(),
+    };
+    let mut ssh = Ssh::new();
+    ssh.on_match("avocado --version", 0, "avocado 999.0.0\n", "");
+    ssh.activate(false);
+    let c = SshClient::new(h);
+    let r = rt();
+    let _ = r.block_on(c.run_command("true"));
+    let _ = r.block_on(c.run_command_captured("true"));
+    let _ = r.block_on(c.run_command_interactive("true"));
+    let _ = r.block_on(c.get_architecture());
+    let _ = r.block_on(c.check_connectivity());
+    let _ = r.block_on(c.check_cli_version());
+    ssh.activate(true);
+    let _ = r.block_on(c.run_command_with_stdin("cat", b"x"));
+    let calls = ssh.calls();
+    assert_eq!(calls.len(), 7, "{calls:?}");
+    for call in &calls {
+        let at = call.iter().position(|a| a == spec).expect("host in argv");
+        assert_eq!(call[at - 1], "--", "{call:?}");
     }
 }
 

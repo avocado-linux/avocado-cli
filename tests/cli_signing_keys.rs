@@ -1408,6 +1408,39 @@ fn enroll_sends_the_derived_passphrase_on_stdin_and_confirms_the_keyslot() {
 }
 
 #[test]
+fn enroll_with_a_device_that_looks_like_an_ssh_option_is_refused_before_any_ssh_call() {
+    let sb = Sandbox::new();
+    install_secret(&sb, "master", &MASTER);
+    let cfg = var_config(&sb, Some("master"));
+    let ssh = FakeSsh::new();
+    let out = sb
+        .command(&[
+            "var-key",
+            "enroll",
+            "dev",
+            "--device=-oProxyCommand=touch /tmp/pwned",
+            "-C",
+            cfg.to_str().unwrap(),
+        ])
+        .env("FAKE_SSH_DIR", ssh.dir.path())
+        .env("FAKE_SSH_RECORD_STDIN", "1")
+        .output()
+        .expect("run enroll");
+    assert_ne!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "Invalid remote host '-oProxyCommand=touch /tmp/pwned': must not start with '-'"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !ssh.dir.path().join("calls").exists(),
+        "no ssh call may be made"
+    );
+}
+
+#[test]
 fn enroll_verbose_shows_the_device_output() {
     let sb = Sandbox::new();
     install_secret(&sb, "master", &MASTER);

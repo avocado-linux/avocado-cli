@@ -229,6 +229,36 @@ fn sdk_install(engine: &FakeEngine, ssh: &Ssh, project: &Path, flags: &[&str]) -
     avocado(engine, ssh, project, &args)
 }
 
+#[test]
+fn runs_on_with_a_host_that_looks_like_an_ssh_option_is_refused_before_any_ssh_call() {
+    let engine = FakeEngine::new();
+    let ssh = healthy_ssh();
+    let project = tempfile::tempdir().unwrap();
+    let out = avocado(
+        &engine,
+        &ssh,
+        project.path(),
+        &[
+            "--offline",
+            "--no-stamps",
+            "--runs-on=-oProxyCommand=touch /tmp/pwned",
+            "sdk",
+            "run",
+            "--",
+            "true",
+        ],
+    );
+    assert_ne!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "Invalid remote host '-oProxyCommand=touch /tmp/pwned': must not start with '-'"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(ssh.calls(), Vec::<Vec<String>>::new());
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -387,8 +417,8 @@ fn sdk_run_on_a_remote_host_mounts_nfs_volumes_runs_the_container_and_tears_ever
     assert_eq!(cmds.len(), 12, "no other ssh call: {cmds:?}");
     let last = &calls[11];
     assert_eq!(
-        &last[last.len() - 3..],
-        ["-O", "exit", HOST],
+        &last[last.len() - 4..],
+        ["-O", "exit", "--", HOST],
         "the ControlMaster is stopped last: {last:?}"
     );
 
@@ -751,6 +781,7 @@ fn remote_volume_failure_after_the_nfs_server_started_removes_the_container_and_
             .is_some_and(|_| ssh.calls().last().is_some_and(|argv| argv.ends_with(&[
                 "-O".into(),
                 "exit".into(),
+                "--".into(),
                 HOST.into()
             ]))),
         "the ControlMaster is stopped after the failed setup: {cmds:?}"
@@ -785,7 +816,7 @@ fn architecture_probe_failure_aborts_the_remote_run_and_still_tears_down() {
 fn failing_remote_container_exits_nonzero_and_still_removes_volumes_and_the_nfs_container() {
     let engine = engine();
     let mut ssh = healthy_ssh();
-    ssh.on_match(" -tt user@127.0.0.2 docker run", 3, "", "");
+    ssh.on_match(" -tt -- user@127.0.0.2 docker run", 3, "", "");
     let project = tempfile::tempdir().unwrap();
 
     let out = sdk_run(&engine, &ssh, project.path(), &[], &[]);
