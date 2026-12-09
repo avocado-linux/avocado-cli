@@ -314,6 +314,7 @@ fn import_archive(
                 OutputLevel::Normal,
             );
         } else {
+            refuse_symlink_destination(config_path)?;
             fs::copy(&archive_yaml, config_path)
                 .with_context(|| format!("Failed to restore {}", config_path.display()))?;
         }
@@ -323,6 +324,7 @@ fn import_archive(
     let archive_avocado_dir = archive_config_dir.join(".avocado");
     if archive_avocado_dir.is_dir() {
         let dest_avocado_dir = config_dir.join(".avocado");
+        refuse_symlink_destination(&dest_avocado_dir)?;
         copy_dir_recursive(&archive_avocado_dir, &dest_avocado_dir)
             .with_context(|| "Failed to restore .avocado/ directory")?;
     }
@@ -357,6 +359,7 @@ fn import_archive(
                 OutputLevel::Normal,
             );
         } else {
+            refuse_symlink_destination(&dest_lockfile)?;
             fs::copy(&src, &dest_lockfile).with_context(|| "Failed to restore avocado.lock")?;
         }
     }
@@ -370,6 +373,21 @@ fn import_archive(
     // Restore src_dir if archive includes it
     let archive_src_dir = temp_path.join("avocado-state/src");
     if archive_src_dir.is_dir() {
+        // The src restore runs last and recreates symlinks, so a symlink at one
+        // of these names would sit in the project for the next restore, or the
+        // next command that writes there, to write through.
+        for name in [
+            config_filename,
+            std::ffi::OsStr::new(".avocado"),
+            std::ffi::OsStr::new("avocado.lock"),
+        ] {
+            if is_symlink(&archive_src_dir.join(name)) {
+                anyhow::bail!(
+                    "Archive entry is a symlink, not a project file: {}",
+                    name.to_string_lossy()
+                );
+            }
+        }
         if verbose {
             print_info("Restoring src_dir...", OutputLevel::Normal);
         }
@@ -555,6 +573,18 @@ fn stream_volume_entries(input_path: &Path, out: impl Write) -> Result<()> {
     Ok(())
 }
 
+/// A destination the restore is about to write through. A symlink here was
+/// planted by an earlier restore or an earlier archive and points outside.
+fn refuse_symlink_destination(path: &Path) -> Result<()> {
+    if is_symlink(path) {
+        anyhow::bail!(
+            "Refusing to write through a symlink in the project: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
@@ -562,6 +592,15 @@ fn is_symlink(path: &Path) -> bool {
 /// Recursively copy a directory tree, recreating symlinks rather than
 /// following them.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    // `src` lives in the extraction directory, where a symlink can only come
+    // from the archive. Matching the restore root by name misses a differently
+    // cased entry on a case-insensitive filesystem, so check what is on disk.
+    if is_symlink(src) {
+        anyhow::bail!(
+            "Archive entry is a symlink, not a directory: {}",
+            src.display()
+        );
+    }
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;

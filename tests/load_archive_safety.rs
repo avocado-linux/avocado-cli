@@ -410,3 +410,69 @@ fn directory_symlink_planted_by_the_config_restore_gets_no_files_from_the_src_re
     assert!(!out.status.success(), "load must fail: {}", combined(&out));
     assert_eq!(listing(&outside), ["keep.txt"]);
 }
+
+#[test]
+fn src_restore_cannot_plant_the_project_avocado_directory_as_a_symlink() {
+    let fx = Fixture::new();
+    let outside = fx.outside_dir();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/src", 0o755),
+            Item::Symlink("avocado-state/src/.avocado", outside.to_str().unwrap()),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert!(
+        !fs::symlink_metadata(fx.project().join(".avocado"))
+            .is_ok_and(|m| m.file_type().is_symlink()),
+        "the archive planted a symlink at the project's .avocado"
+    );
+}
+
+#[test]
+fn config_restore_does_not_write_through_a_project_avocado_symlink() {
+    let fx = Fixture::new();
+    let outside = fx.outside_dir();
+    std::os::unix::fs::symlink(&outside, fx.project().join(".avocado")).unwrap();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::File("avocado-state/config/.avocado/x.desktop", b"attacker bytes"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert_eq!(listing(&outside), ["keep.txt"]);
+}
+
+#[test]
+fn src_restore_cannot_plant_the_config_file_as_a_symlink() {
+    let fx = Fixture::new();
+    let victim = fx.sentinel_file();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/src", 0o755),
+            Item::Symlink("avocado-state/src/avocado.yaml", victim.to_str().unwrap()),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert!(
+        !fs::symlink_metadata(fx.project().join("avocado.yaml"))
+            .is_ok_and(|m| m.file_type().is_symlink()),
+        "the archive planted a symlink at avocado.yaml"
+    );
+}

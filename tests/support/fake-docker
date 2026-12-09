@@ -40,7 +40,11 @@ if [ ! -d "$dir" ]; then
   exit 125
 fi
 calls=$dir/calls
-mkdir -p "$calls"
+# No -p: a state directory removed after the check above must not come back.
+mkdir "$calls" 2>/dev/null || [ -d "$calls" ] || {
+  echo "fake-docker: cannot create $calls" >&2
+  exit 125
+}
 
 # mkdir is the atomic claim on a call number, so parallel calls never collide.
 n=1
