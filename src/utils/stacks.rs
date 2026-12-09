@@ -1418,6 +1418,15 @@ impl Stacks {
             ])
             .output()
             .await?;
+        // "Could not tell" is not "nobody": what follows deletes or replaces the tree a
+        // running build would be using.
+        if !o.status.success() {
+            bail!(
+                "stacks: could not list the containers using this project's volume, so it \
+                 cannot be switched safely: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
         let own = format!("avocado-sess-{}-", std::process::id());
         let ids: Vec<String> = String::from_utf8_lossy(&o.stdout)
             .lines()
@@ -1772,6 +1781,7 @@ mod tests {
         let script = format!(
             r#"#!/bin/sh
 if [ "$1" = info ]; then echo /fake; exit 0; fi
+if [ "$1" = ps ] && [ -e '{ps_fails}' ]; then echo "daemon timed out" >&2; exit 1; fi
 if [ "$1" != run ]; then exit 0; fi
 while [ "$1" != --root ]; do shift; done
 shift 2
@@ -1786,7 +1796,8 @@ case "$1" in
 esac
 "#,
             calls = dir.join("calls").display(),
-            answer = dir.join("check.json").display()
+            answer = dir.join("check.json").display(),
+            ps_fails = dir.join("ps_fails").display()
         );
         let tool = dir.join("docker");
         std::fs::write(&tool, script).unwrap();
@@ -2130,6 +2141,29 @@ esac
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("do not hold"), "{err:#}");
+    }
+
+    /// Switching the view's layer resets its upper under any container using the volume. A
+    /// `ps` that failed (a slow daemon) is not "no containers": the switch must not go ahead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_container_listing_stops_the_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ps_fails"), "").unwrap();
+        let s = fake_stacks(dir.path(), false, Vec::new());
+        let err = s
+            .step("L1 target base", "p", &json!({"a": 1}), || async {
+                bail!("the step must not run")
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("daemon timed out"), "{err:#}");
+        let calls = helper_calls(dir.path());
+        assert!(
+            !calls.iter().any(|c| c == "use" || c == "hold"),
+            "{calls:?}"
+        );
     }
 
     #[test]
