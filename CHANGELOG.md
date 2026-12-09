@@ -67,6 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   built by an earlier CLI cannot stream to a device running that avocadoctl.
 
 ### Fixed
+- **Signing out of the default Connect profile no longer leaves you signed
+  out after signing in again.** `connect auth logout` of the default profile
+  makes the first remaining profile by name the default, and says which
+  profile and server that is (JSON output gains `default_profile`). `connect
+  auth login` makes the profile it saves the default whenever the default
+  names no profile, so a credentials file an older CLI left pointing at a
+  removed profile heals on the next login.
 - **`avocado unlock -e` no longer leaves a stale extension definition in
   charge.** A package extension's definition is cached under the SDK's
   `includes/<name>` the first time it is fetched, and `install` kept that
