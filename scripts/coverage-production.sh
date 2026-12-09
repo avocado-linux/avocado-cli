@@ -29,7 +29,8 @@
 #   --files GLOB[,GLOB] check only the matching files, each at --min PCT
 #   --min PCT           per-file minimum for --files (default 85)
 #   --check-exclusions  check the exclusions and cap, skip the floor
-#   --write-floor       write coverage-floor.txt: production coverage rounded
+#   --write-floor       write coverage-floor.txt: production coverage less 0.1
+#                       (margin for one-line run-to-run variation), rounded
 #                       down to 0.1, never lower than the current floor
 #   --self-test         run the built-in checks against tests/fixtures/coverage
 # Test hooks: --root DIR (repository root), --exclusions FILE, --floor FILE.
@@ -431,7 +432,8 @@ for p in problems:
 status = 1 if problems else 0
 
 if mode == "write-floor":
-    new_tenths = cov * 1000 // counted
+    # One tenth below the measurement: a rerun can differ by a line.
+    new_tenths = max(0, (cov * 1000 - counted) // counted)
     old = None
     if os.path.exists(floor_path):
         for raw in open(floor_path, encoding="utf-8"):
@@ -442,8 +444,8 @@ if mode == "write-floor":
     if problems:
         print("floor not written: the exclusion checks failed")
     elif old is not None and Decimal(new_tenths) / 10 <= old:
-        print("floor stays %s%%: measured %d.%d%% is not higher" % (
-            old, new_tenths // 10, new_tenths % 10))
+        print("floor stays %s%%: measured %s%% less the 0.1 margin is not higher" % (
+            old, value))
     else:
         with open(floor_path, "w", encoding="utf-8") as fh:
             fh.write("%d.%d\n" % (new_tenths // 10, new_tenths % 10))
@@ -460,7 +462,9 @@ elif mode == "gate":
     if floor is None:
         fatal("floor file %s holds no number" % floor_path)
     if Decimal(cov) * 100 < floor * counted:
-        print("FAIL: production coverage %s%% is below the floor %s%%" % (value, floor))
+        exact = (Decimal(cov) * 100 / Decimal(counted)).quantize(
+            Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+        print("FAIL: production coverage %s%% is below the floor %s%%" % (exact, floor))
         status = 1
     else:
         print("floor: %s%%, ok" % floor)
@@ -509,11 +513,11 @@ self_test() {
   # 3 of 7 production lines run; the test module (4 lines, all run) is dropped.
   expect production-excludes-test-module 1 "production coverage: 42.86%" -- --lcov "$fx/sample.lcov"
   expect blended-reported-not-gated 1 "blended coverage: 63.64%" -- --lcov "$fx/sample.lcov"
-  expect below-floor-fails 1 "below the floor 60.0%" -- --lcov "$fx/sample.lcov"
+  expect below-floor-fails 1 "production coverage 42.8571% is below the floor 60.0%" -- --lcov "$fx/sample.lcov"
   printf '42.8\n' >"$t/floor.txt"
   expect at-floor-passes 0 "floor: 42.8%, ok" -- --lcov "$fx/sample.lcov"
   printf '10.0\n' >"$t/floor.txt"
-  expect write-floor-rounds-down 0 "floor written: 42.8%" -- --lcov "$fx/sample.lcov" --write-floor
+  expect write-floor-leaves-margin 0 "floor written: 42.7%" -- --lcov "$fx/sample.lcov" --write-floor
   printf '70.0\n' >"$t/floor.txt"
   expect write-floor-never-lowers 0 "floor stays 70.0%" -- --lcov "$fx/sample.lcov" --write-floor
   if [[ $(cat "$t/floor.txt") != 70.0 ]]; then

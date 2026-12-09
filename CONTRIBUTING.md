@@ -63,7 +63,7 @@ The full suite needs `swtpm`, `tpm2-tools` and `libtpm2-pkcs11` (CI installs `cm
 
 `scripts/coverage-production.sh` measures production lines only: lines inside `#[cfg(test)]`-gated items are dropped from the count. It fails when production coverage is below `coverage-floor.txt`.
 
-- **Floor ratchet.** `coverage-floor.txt` holds one percentage. It only goes up: `scripts/coverage-production.sh --write-floor` writes the current figure rounded down to 0.1 and never lowers it, and CI fails a pull request that lowers the value against its base.
+- **Floor ratchet.** `coverage-floor.txt` holds one percentage. It only goes up: `scripts/coverage-production.sh --write-floor` writes a floor 0.1 points below the measured value, as margin for one-line run-to-run variation, and never lowers it, and CI fails a pull request that lowers the value against its base.
 - **Exclusions.** `coverage-exclusions.txt` lists files left out of the figure, one `<path-glob> | <reason>` per line. An entry counts only when the matching file also carries a `// coverage-excluded: <reason>` marker line before its first `#[cfg(test)]`. A marker without an entry, or an entry without a marker, fails the check, and excluded lines may not exceed 3% of production lines. The file has no entries today; each addition is reviewed in its pull request.
 - **Other modes.** `--files GLOB[,GLOB]` (with `--min PCT`, default 85) checks only the matching files, `--check-exclusions` checks the exclusions and cap without the floor, `--lcov FILE` reuses an export, and `--self-test` runs the script's own checks.
 
