@@ -273,6 +273,7 @@ fn test_keyid_generation() {
 // state the others are using.
 #[test]
 #[serial]
+#[ignore = "needs a provisioned tpm2-pkcs11 store (TPM2_PKCS11_STORE); CI has none, so these never ran on main either. Run with --ignored once the store is provisioned"]
 fn test_tpm_connection() {
     if !require_tpm_prerequisites() {
         return;
@@ -315,6 +316,7 @@ fn test_tpm_connection() {
 
 #[test]
 #[serial]
+#[ignore = "needs a provisioned tpm2-pkcs11 store (TPM2_PKCS11_STORE); CI has none, so these never ran on main either. Run with --ignored once the store is provisioned"]
 fn test_tpm_key_generation() {
     if !require_tpm_prerequisites() {
         return;
@@ -359,6 +361,7 @@ fn test_tpm_key_generation() {
 
 #[test]
 #[serial]
+#[ignore = "needs a provisioned tpm2-pkcs11 store (TPM2_PKCS11_STORE); CI has none, so these never ran on main either. Run with --ignored once the store is provisioned"]
 fn test_tpm_signing() {
     if !require_tpm_prerequisites() {
         return;
@@ -424,6 +427,7 @@ fn test_manual_instructions() {
 
 #[test]
 #[serial]
+#[ignore = "needs a provisioned tpm2-pkcs11 store (TPM2_PKCS11_STORE); CI has none, so these never ran on main either. Run with --ignored once the store is provisioned"]
 fn test_end_to_end_tpm_workflow() {
     if !require_tpm_prerequisites() {
         return;
@@ -495,6 +499,7 @@ fn test_end_to_end_tpm_workflow() {
 
 #[test]
 #[serial]
+#[ignore = "needs a provisioned tpm2-pkcs11 store (TPM2_PKCS11_STORE); CI has none, so these never ran on main either. Run with --ignored once the store is provisioned"]
 fn test_tpm_key_registration_and_removal() {
     if !require_tpm_prerequisites() {
         return;
