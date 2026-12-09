@@ -1040,15 +1040,20 @@ fn mounts_inside_volume(volume: &str) -> Vec<String> {
 }
 
 pub fn view_name(volume: &str, target: &str) -> Result<String> {
-    // It becomes a directory under views/ and part of an overlay `-o` string in the root
-    // helper, and a project's default_target is untrusted input.
-    if target.is_empty()
+    // It becomes a directory under views/, part of an overlay `-o` string in the root
+    // helper, and the directory the view mounts at inside the volume; a project's
+    // default_target is untrusted input. A leading letter or digit: `.` would mount the view
+    // over the volume root (and an adopt would empty it, other targets' SDKs included).
+    if !target.starts_with(|c: char| c.is_ascii_alphanumeric())
         || target.contains("..")
         || !target
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
-        bail!("target '{target}' cannot name a stack view: use only letters, digits, '.', '_' and '-'");
+        bail!(
+            "target '{target}' cannot name a stack view: start with a letter or digit, then \
+             use only letters, digits, '.', '_' and '-'"
+        );
     }
     Ok(format!("{volume}-{target}"))
 }
@@ -2427,7 +2432,19 @@ esac
             view_name("avo-1", "qemux86_64.v2").unwrap(),
             "avo-1-qemux86_64.v2"
         );
-        for bad in ["", "a,lowerdir=/", "../x", "a/b", "a..b", "a b", "a\n"] {
+        for bad in [
+            "",
+            ".",
+            ".x",
+            "-x",
+            "_",
+            "a,lowerdir=/",
+            "../x",
+            "a/b",
+            "a..b",
+            "a b",
+            "a\n",
+        ] {
             assert!(view_name("avo-1", bad).is_err(), "{bad:?}");
         }
     }

@@ -1305,6 +1305,20 @@ impl Stacks {
         adopt: bool,
     ) -> Result<ViewRecord> {
         check_view_name(name).map_err(anyhow::Error::msg)?;
+        // `Path` drops a trailing `.`, so `<volume>/.` would pass the adopt's mount-point check
+        // against its parent while naming the volume root itself: an adopt would empty it.
+        if let Some(a) = at {
+            if !a.is_absolute()
+                || a.to_string_lossy()
+                    .split('/')
+                    .any(|seg| seg == "." || seg == "..")
+            {
+                bail!(
+                    "mount point {} must be an absolute path without . or .. components",
+                    a.display()
+                );
+            }
+        }
         // Shared GC lock: GC clears tmp/ (where the staging mount lives) and must see the lease.
         let _gc = self.gc_lock(false)?;
         let mut v = self.view(name)?.unwrap_or(ViewRecord {
@@ -2285,6 +2299,26 @@ mod tests {
         assert!(built(&st).is_empty());
         taint(built_one("k3"));
         assert_eq!(built(&st), ["k3"]);
+        let _ = fs::remove_dir_all(&st.root);
+    }
+
+    /// A view's mount point names its target directory inside a volume. `<volume>/.` is the
+    /// volume itself (`Path` hides the `.`), where an adopt would delete every other target.
+    #[test]
+    fn a_mount_point_with_dot_segments_is_refused() {
+        let st = bare_store();
+        fs::create_dir_all(st.root.join("views")).unwrap();
+        for at in [
+            "/vol/_data/.",
+            "/vol/_data/../x",
+            "/vol/./_data/t",
+            "vol/_data/t",
+        ] {
+            let e = st
+                .mount_view_at("avo-1-t", None, &[], Some(Path::new(at)), None, true)
+                .unwrap_err();
+            assert!(format!("{e:#}").contains("mount point"), "{at}: {e:#}");
+        }
         let _ = fs::remove_dir_all(&st.root);
     }
 
