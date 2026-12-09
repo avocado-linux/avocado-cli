@@ -4,10 +4,15 @@
 #   scripts/coverage-production.sh [MODE] [OPTIONS]
 #
 # Coverage comes from a cargo llvm-cov lcov export. For every file under src/
-# the lines at or after the first `#[cfg(test)]` are dropped from both the
-# covered count and the total, so inline test modules cannot inflate the
-# figure. The lcov carries no source text, so the split reads the file named
-# by each SF: record.
+# the lines inside test-only regions are dropped from both the covered count
+# and the total, so inline test code cannot inflate the figure. A region is a
+# `#[cfg(test)]`-style attribute (any cfg that needs `test`; `cfg(not(test))`
+# stays production), its stacked attributes, and the item it gates: through
+# the matching closing brace, or through the `;` of a braceless item (use,
+# const, static, type, declaration). Brace counting skips comments, strings,
+# raw strings and char literals; macro-generated braces are not modelled.
+# The lcov carries no source text, so the split reads the file named by each
+# SF: record.
 #
 # Exclusions: coverage-exclusions.txt holds `<path-glob> | <reason>` entries.
 # A source file is excluded when it carries a `// coverage-excluded: <reason>`
@@ -48,6 +53,7 @@ die() {
 
 PY=$(
   cat <<'PYEOF'
+import bisect
 import fnmatch
 import os
 import re
@@ -56,7 +62,12 @@ from decimal import Decimal, ROUND_HALF_EVEN
 
 mode, root, lcov, excl_path, floor_path, files_arg, min_arg = sys.argv[1:8]
 MARKER = re.compile(r"^\s*//\s*coverage-excluded:(.*)$")
-CFG_TEST = re.compile(r"^\s*#\[cfg\(test\)\]")
+RAW_OPEN = re.compile(r'b?r(#*)"')
+ATTR_OPEN = re.compile(r"#(!?)\[")
+CFG_BODY = re.compile(r"\s*cfg\s*\((.*)\)\s*$", re.S)
+ITEM_SEMI = re.compile(r"(pub(\([^)]*\))?\s+)?(use|const|static|type)\b")
+ITEM_CONST_FN = re.compile(
+    r"(pub(\([^)]*\))?\s+)?const\s+((unsafe|async|extern(\s*\"[^\"]*\")?)\s+)*fn\b")
 CAP = Decimal(3)
 
 
@@ -84,12 +95,176 @@ def read_lines(rel):
         fatal("cannot read source %s: %s" % (rel, exc))
 
 
-def cutoff(lines):
-    """1-based number of the first #[cfg(test)] line, or None."""
-    for n, text in enumerate(lines, 1):
-        if CFG_TEST.match(text):
-            return n
-    return None
+def sanitize(src):
+    """Blank comments, string, raw string and char literals, keeping every
+    newline and offset, so brace and attribute scans see code only. Limits:
+    macro-generated braces and unusual lifetime/char lookalikes are not
+    modelled; a `'` is a char literal when it closes within one char or
+    after a backslash escape, otherwise a lifetime."""
+    out = list(src)
+    n = len(src)
+
+    def blank(a, b):
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    i = 0
+    while i < n:
+        c = src[i]
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+        elif src.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if src.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif src.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            blank(i, j)
+            i = j
+        elif c in "br" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")) \
+                and RAW_OPEN.match(src, i):
+            m = RAW_OPEN.match(src, i)
+            close = '"' + m.group(1)
+            j = src.find(close, m.end())
+            j = n if j < 0 else j + len(close)
+            blank(i, j)
+            i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            blank(i, j + 1)
+            i = j + 1
+        elif c == "'":
+            if i + 1 < n and src[i + 1] == "\\":
+                j = src.find("'", i + 3)
+                j = n - 1 if j < 0 else j
+                blank(i, j + 1)
+                i = j + 1
+            elif i + 2 < n and src[i + 2] == "'" and src[i + 1] != "\n":
+                blank(i, i + 3)
+                i += 3
+            else:
+                i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def requires_test(expr):
+    """True when a cfg expression holds only if `test` is set."""
+    toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|[(),=]", expr)
+    pos = 0
+
+    def parse():
+        nonlocal pos
+        if pos >= len(toks) or not re.match(r"[A-Za-z_]", toks[pos]):
+            return False
+        name = toks[pos]
+        pos += 1
+        if pos < len(toks) and toks[pos] == "=":
+            pos += 1  # key = "value": the value was blanked
+            return False
+        if pos < len(toks) and toks[pos] == "(":
+            pos += 1
+            args = []
+            while pos < len(toks) and toks[pos] != ")":
+                if toks[pos] == ",":
+                    pos += 1
+                    continue
+                args.append(parse())
+            pos += 1
+            if name == "all":
+                return any(args)
+            if name == "any":
+                return bool(args) and all(args)
+            return False  # not(...) and unknown predicates
+        return name == "test"
+
+    return parse()
+
+
+def match_close(text, start, open_ch, close_ch):
+    """Offset of the bracket closing the one at `start`, or len(text)-1."""
+    depth = 0
+    for k in range(start, len(text)):
+        if text[k] == open_ch:
+            depth += 1
+        elif text[k] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return k
+    return len(text) - 1
+
+
+def item_end(text, pos):
+    """Offset of the last character of the item starting at `pos`: the
+    closing brace of a braced item, or the `;` of a braceless one."""
+    head = text[pos:pos + 200]
+    semi_only = ITEM_SEMI.match(head) and not ITEM_CONST_FN.match(head)
+    depth = 0
+    for k in range(pos, len(text)):
+        ch = text[k]
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "{":
+            if semi_only:
+                depth += 1
+            elif depth == 0:
+                return match_close(text, k, "{", "}")
+        elif ch == "}" and semi_only:
+            depth -= 1
+        elif ch == ";" and depth == 0:
+            return k
+    return len(text) - 1
+
+
+def test_lines(src):
+    """Set of 1-based line numbers inside test-only regions: each attribute
+    whose cfg requires `test` (`cfg(test)`, `cfg(all(test, ..))`,
+    `cfg(any(test, ..))` with every arm needing it; never `cfg(not(test))`),
+    any attributes stacked after it, and the item they gate through its
+    closing brace or its `;`. An inner `#![cfg(test)]` takes the whole file."""
+    text = sanitize(src)
+    starts = [0]
+    for m in re.finditer("\n", text):
+        starts.append(m.end())
+
+    def line_of(off):
+        return bisect.bisect_right(starts, off)
+
+    region = set()
+    cursor = 0
+    for m in ATTR_OPEN.finditer(text):
+        if m.start() < cursor:
+            continue
+        close = match_close(text, m.end() - 1, "[", "]")
+        cfg = CFG_BODY.match(text[m.end():close])
+        if not cfg or not requires_test(cfg.group(1)):
+            continue
+        if m.group(1):
+            return set(range(1, len(starts) + 1))
+        pos = close + 1
+        while True:
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            nxt = ATTR_OPEN.match(text, pos)
+            if not nxt or nxt.group(1):
+                break
+            pos = match_close(text, nxt.end() - 1, "[", "]") + 1
+        end = item_end(text, pos) if pos < len(text) else len(text) - 1
+        region.update(range(line_of(m.start()), line_of(end) + 1))
+        cursor = end + 1
+    return region
 
 
 def parse_lcov(path):
@@ -150,9 +325,9 @@ def find_markers():
     found = {}
     for rel in source_files():
         lines = read_lines(rel)
-        end = cutoff(lines) or len(lines) + 1
-        for n, text in enumerate(lines[: end - 1], 1):
-            m = MARKER.match(text)
+        tests = test_lines("\n".join(lines))
+        for n, text in enumerate(lines, 1):
+            m = MARKER.match(text) if n not in tests else None
             if m:
                 found.setdefault(rel, []).append((n, m.group(1).strip()))
     return found
@@ -160,13 +335,13 @@ def find_markers():
 
 data = parse_lcov(lcov)
 
-# Production lines per file: src/ files only, test module dropped.
+# Production lines per file: src/ files only, test-only regions dropped.
 prod = {}
 for rel, lines in data.items():
     if not rel.startswith("src/"):
         continue
-    end = cutoff(read_lines(rel))
-    prod[rel] = {n: c for n, c in lines.items() if end is None or n < end}
+    tests = test_lines("\n".join(read_lines(rel)))
+    prod[rel] = {n: c for n, c in lines.items() if n not in tests}
 
 blended_tot = sum(len(v) for v in data.values())
 blended_cov = sum(sum(1 for c in v.values() if c) for v in data.values())
@@ -305,7 +480,7 @@ self_test() {
   T=$(mktemp -d "${TMPDIR:-/tmp}/coverage-selftest.XXXXXX")
   t=$T
   RAN_TESTS=0
-  trap 'rm -rf "$T"; echo "self-test: $RAN_TESTS/12 run"' EXIT
+  trap 'rm -rf "$T"; echo "self-test: $RAN_TESTS/14 run"' EXIT
   mkdir -p "$t/src"
   cp "$fx/sample.rs" "$t/src/sample.rs"
   : >"$t/excl.txt"
@@ -374,6 +549,17 @@ self_test() {
     echo end_of_record
   } >"$t/cov2.lcov"
   expect exclusion-leaves-figure 0 "production coverage: 100.00%" -- --lcov "$t/cov2.lcov" --check-exclusions
+
+  # Test-only regions: an early cfg(test) use and fn, a cfg(test) fn inside an
+  # impl, braceless items, and cfg(not(test)) stay exact. The first marker is
+  # on line 2, so the old first-marker rule saw no production lines at all.
+  t=$T/regions
+  mkdir -p "$t/src"
+  cp "$fx/regions.rs" "$t/src/regions.rs"
+  : >"$t/excl.txt"
+  printf '10.0\n' >"$t/floor.txt"
+  expect test-regions-exact 0 "production lines: 18, covered: 0, excluded: 0" -- --lcov "$fx/regions.lcov" --check-exclusions
+  expect test-regions-files 1 "src/regions.rs: 0.00% (0/18, min 85%) FAIL" -- --lcov "$fx/regions.lcov" --files 'src/regions.rs'
 }
 
 while [[ $# -gt 0 ]]; do
