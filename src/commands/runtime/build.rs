@@ -2290,6 +2290,25 @@ echo "Set active runtime -> runtimes/$BUILD_ID""#,
         let mut signer =
             crate::utils::update_signing::resolve_signing_key(signing_key_name.as_deref())?;
 
+        // Fatal preflight, before any trust anchor or image is written: a
+        // Connect project's signing and content keys must be ones Connect
+        // takes. The later TUF staging step only warns on failure, so a check
+        // there would let the build finish with an unusable anchor.
+        // Connect only: a sideload build leaves a content-key problem to the
+        // non-fatal staging step, as before.
+        if is_connect {
+            let content_signer = crate::utils::update_signing::resolve_content_key(
+                config
+                    .get_runtime_content_key_name(&self.runtime_name)
+                    .as_deref(),
+                None,
+            )?;
+            crate::utils::update_signing::ensure_connect_signers(
+                true,
+                &[signer.as_ref(), content_signer.as_ref()],
+            )?;
+        }
+
         // Auto-generate a development signing key if none configured and not a Connect project
         if signer.is_none() && !is_connect {
             let dev_key_name = crate::utils::signing_keys::ensure_dev_signing_key()?;
@@ -5387,6 +5406,7 @@ runtimes:
                 snapshot: "20260531T120000Z-qemux86-64".to_string(),
                 repo_url: None,
                 created: None,
+                org: None,
             },
         );
         lock.save(temp.path()).unwrap();
@@ -5467,6 +5487,7 @@ runtimes:
                 snapshot: "20260531T120000Z-qemux86-64".to_string(),
                 repo_url: None,
                 created: None,
+                org: None,
             },
         );
         lock.save(temp.path()).unwrap();

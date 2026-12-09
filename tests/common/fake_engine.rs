@@ -135,10 +135,24 @@ impl FakeEngine {
     }
 
     /// Every recorded call, in order.
+    ///
+    /// The fake claims a call directory before it writes `argv` and `stdin`,
+    /// so a read that lands in between sees a directory with a file missing.
+    /// That is a call still being recorded, not a corrupt one: read again.
     pub fn calls(&self) -> Vec<Call> {
+        for _ in 0..200 {
+            if let Some(calls) = self.try_calls() {
+                return calls;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("a recorded call stayed incomplete (argv or stdin missing)");
+    }
+
+    fn try_calls(&self) -> Option<Vec<Call>> {
         let dir = self.state_dir().join("calls");
         let Ok(entries) = fs::read_dir(&dir) else {
-            return Vec::new();
+            return Some(Vec::new());
         };
         let mut names: Vec<String> = entries
             .map(|e| {
@@ -153,17 +167,17 @@ impl FakeEngine {
             .into_iter()
             .map(|name| {
                 let call = dir.join(name);
-                let argv_raw = fs::read(call.join("argv")).expect("read argv");
+                let argv_raw = fs::read(call.join("argv")).ok()?;
                 let mut argv: Vec<String> = argv_raw
                     .split(|b| *b == 0)
                     .map(|a| String::from_utf8_lossy(a).into_owned())
                     .collect();
                 // Each argument ends in NUL, so the split leaves one empty tail.
                 argv.pop();
-                Call {
+                Some(Call {
                     argv,
-                    stdin: fs::read(call.join("stdin")).expect("read stdin"),
-                }
+                    stdin: fs::read(call.join("stdin")).ok()?,
+                })
             })
             .collect()
     }

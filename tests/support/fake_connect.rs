@@ -277,11 +277,12 @@ impl Drop for FakeConnect {
 }
 
 /// A `http://127.0.0.1:<port>` URL nothing listens on (connection refused).
+///
+/// A fixed port below the ephemeral range, not one bound and released here: a
+/// released ephemeral port can be handed to another test's fake server a
+/// moment later, and this test's requests would then reach that server.
 pub fn closed_url() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    drop(l);
-    url
+    "http://127.0.0.1:9".to_string()
 }
 
 /// The `credentials.json` text for one default profile named `default`.

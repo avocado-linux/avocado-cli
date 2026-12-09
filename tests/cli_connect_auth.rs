@@ -391,7 +391,7 @@ fn logout_json_confirms_the_removed_profile() {
     out.assert_ok();
     assert_eq!(
         out.json_stdout(),
-        json!({"logged_out": true, "profile_name": "default"})
+        json!({"logged_out": true, "profile_name": "default", "default_profile": null})
     );
 }
 

@@ -7,7 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`distro.org` takes the whole distro from an organization's private feed.**
+  `distro: { release: 2026, channel: next, org: <org-id> }` points the SDK and
+  target repositories at `https://repos.peridio.com/private/<release>/orgs/<org>/<channel>`
+  (an explicit `distro.repo.url` still wins). The CLI mints one Connect feed
+  token per run, from your login or `AVOCADO_CONNECT_TOKEN`/`AVOCADO_CONNECT_URL`
+  in CI, and sends it to every distro repository: the SDK host and target
+  repositories, the rootfs, initramfs, runtime and extension sysroots, add-on
+  feeds, and the CLI's own snapshot and preflight requests. The token never
+  reaches dnf's command line, logs or the SDK volume: dnf reads it from private,
+  in-memory copies of the distro's repo files. Third-party `repos:` feeds never
+  get it, and under `distro.org` a `repos:` feed may not take a distro repo name
+  (`avocado-sdk`, `<target>-*`). Snapshot pinning works as on the public feed,
+  and the lock's `repo-snapshot` and the SBOM's feed provenance record the `org`. `AVOCADO_DISTRO_ORG`
+  overrides the key; an empty value clears it. Omit `org` for Avocado's
+  public feed, which is unchanged.
+
 ### Changed
+- **TUF signing treats the keytype as data.** Root, targets, snapshot,
+  timestamp and delegation metadata can now carry key lists and thresholds
+  above 1, and each key is written with its own `keytype` and `scheme`. The
+  default output is unchanged: one Ed25519 key per role, threshold 1, byte for
+  byte what earlier releases wrote. `connect trust promote-root` and
+  `rotate-server-key` sign through the same signer as `build` and `deploy`.
+  An experimental ML-DSA-65 keytype (`signing-keys create --algorithm
+  ml-dsa-65`) is refused unless `AVOCADO_TUF_EXPERIMENTAL_KEYTYPES=1` is set,
+  because devices without a verifier for it would stop taking updates. Its
+  private key file carries an `ml-dsa-65:` prefix so image signing (in this
+  and older releases) refuses it instead of signing with a derived Ed25519
+  key, and Connect projects refuse it at build time. A role or delegation made
+  only of ML-DSA-65 keys is refused: no released avocadoctl verifies it, so it
+  is allowed only next to an Ed25519 key.
+  `connect keys register` now refuses a non-Ed25519 key, which Connect would
+  have recorded as Ed25519.
 - **An extension's SBOM excludes packages inherited from its seed dependency.**
   When an extension's package database was seeded from the extension it
   `depends_on`, the SBOM now lists only the packages the extension itself adds,
@@ -76,6 +109,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key's files, read-only.
 - **A panicking scheduler task fails `build` and `install`.** The run exits
   with an error instead of hanging.
+- **Signing out of the default Connect profile no longer leaves you signed
+  out after signing in again.** `connect auth logout` of the default profile
+  makes the first remaining profile by name the default, and says which
+  profile and server that is (JSON output gains `default_profile`). `connect
+  auth login` makes the profile it saves the default whenever the default
+  names no profile, so a credentials file an older CLI left pointing at a
+  removed profile heals on the next login.
+- **`avocado unlock -e` no longer leaves a stale extension definition in
+  charge.** A package extension's definition is cached under the SDK's
+  `includes/<name>` the first time it is fetched, and `install` kept that
+  cached copy without checking which version it came from. After `unlock -e`,
+  the next `install` therefore resolved the old version again even though the
+  feed had a newer one, and nothing said so; only `ext fetch -f` fixed it. A
+  cached package extension that the lock does not pin to a version is now
+  fetched again. A pinned one, a path or git extension, and any extension under
+  `--offline` keep the cached copy.
 - **`--offline` reaches the replay's `sdk install`.** `provision --bundle`
   passes `AVOCADO_OFFLINE=1` to the `sdk install` child it runs when the
   replay is offline, so that child makes no snapshot or feed request either.

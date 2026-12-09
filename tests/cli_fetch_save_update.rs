@@ -775,6 +775,7 @@ fn old_pin() -> RepoSnapshot {
         snapshot: "snap-old".into(),
         repo_url: None,
         created: None,
+        org: None,
     }
 }
 

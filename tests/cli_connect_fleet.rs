@@ -1312,7 +1312,7 @@ fn promote_root_unknown_key_fails_before_proposing() {
     ]);
     assert_eq!(code(&out), 1);
     assert!(
-        stderr(&out).contains("Key 'ghost' not found in registry"),
+        stderr(&out).contains("Signing key 'ghost' not found in registry"),
         "{}",
         stderr(&out)
     );
@@ -1335,7 +1335,7 @@ fn promote_root_missing_private_key_file_fails_before_proposing() {
     ]);
     assert_eq!(code(&out), 1);
     assert!(
-        stderr(&out).contains("Failed to read private key file"),
+        stderr(&out).contains("Failed to read private key"),
         "{}",
         stderr(&out)
     );
@@ -1381,7 +1381,7 @@ fn promote_root_wrong_length_seed_reports_invalid_seed() {
     ]);
     assert_eq!(code(&out), 1);
     assert!(
-        stderr(&out).contains("Invalid seed bytes"),
+        stderr(&out).contains("Invalid ed25519 seed length"),
         "{}",
         stderr(&out)
     );
@@ -1559,7 +1559,7 @@ fn rotate_server_key_at_level_two_unknown_key_fails_before_proposing() {
     ]);
     assert_eq!(code(&out), 1);
     assert!(
-        stderr(&out).contains("Key 'ghost' not found in registry"),
+        stderr(&out).contains("Signing key 'ghost' not found in registry"),
         "{}",
         stderr(&out)
     );
@@ -1691,9 +1691,12 @@ fn rotate_server_key_at_level_two_bad_pending_root_aborts_before_committing() {
 #[test]
 fn rotate_server_key_at_level_two_corrupt_key_files_fail_before_proposing() {
     for (content, want) in [
-        (None, "Failed to read private key file"),
+        (None, "Failed to read private key"),
         (Some("%%%".to_string()), "Failed to decode private key"),
-        (Some(BASE64_STANDARD.encode([1u8; 5])), "Invalid seed bytes"),
+        (
+            Some(BASE64_STANDARD.encode([1u8; 5])),
+            "Invalid ed25519 seed length",
+        ),
     ] {
         let rig = Rig::new();
         rig.local_key(KEY_NAME, 7);

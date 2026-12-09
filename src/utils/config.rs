@@ -1656,6 +1656,13 @@ pub struct DistroConfig {
     /// Absent with `repos:` present means only the distro feed is enabled.
     #[serde(default)]
     pub feeds: Option<Vec<String>>,
+    /// The organization whose private feed serves the whole distro (SDK and
+    /// target repositories). Omitted means Avocado's public feed. With it, the
+    /// repository base is [`Config::PRIVATE_REPO_URL`], the releasever is
+    /// `<release>/orgs/<org>/<channel>`, and every distro repository is fetched
+    /// with a Connect feed token.
+    #[serde(default)]
+    pub org: Option<String>,
 }
 
 impl DistroConfig {
@@ -2343,6 +2350,10 @@ impl Config {
     /// the default from here, so the resolver pins against the same feed the
     /// container's dnf fetches from.
     pub const DEFAULT_REPO_URL: &'static str = "https://repo.avocadolinux.org";
+    /// Base of the private feeds, which `distro.org` selects. An org's feed hangs
+    /// off it as `<release>/orgs/<org>/<channel>`, with the same layout as the
+    /// public feed, so the SDK image's built-in `.repo` files resolve unchanged.
+    pub const PRIVATE_REPO_URL: &'static str = "https://repos.peridio.com/private";
 
     /// Validate that the running CLI version satisfies the `cli_requirement` if set.
     pub fn validate_cli_requirement(&self) -> Result<()> {
@@ -5377,7 +5388,12 @@ impl Config {
             return Some(url.clone());
         }
         // Legacy fallback: sdk.repo_url
-        self.sdk.as_ref()?.repo_url.as_ref().cloned()
+        if let Some(url) = self.sdk.as_ref().and_then(|s| s.repo_url.as_ref()) {
+            return Some(url.clone());
+        }
+        // An org feed with no explicit URL is served from the private base.
+        self.get_distro_org()
+            .map(|_| Self::PRIVATE_REPO_URL.to_string())
     }
 
     /// Effective repo base URL: the configured value, or [`Self::DEFAULT_REPO_URL`]
@@ -5957,9 +5973,9 @@ impl Config {
         if let Some(rv) = self.sdk.as_ref().and_then(|s| s.repo_release.as_ref()) {
             return Some(rv.clone());
         }
-        // Derive from distro.release/distro.channel
+        // Derive from distro.release/distro.channel (and distro.org)
         let release = self.get_distro_release()?;
-        let channel = self.get_distro_channel()?;
+        let channel = self.get_distro_feed_channel()?;
         Some(format!("{release}/{channel}"))
     }
 
@@ -5991,6 +6007,52 @@ impl Config {
             return Some(channel);
         }
         self.distro.as_ref()?.channel.as_ref().cloned()
+    }
+
+    /// The organization whose private feed serves the distro.
+    /// Priority: AVOCADO_DISTRO_ORG > distro.org. An empty value means none, so
+    /// CI can clear it with `AVOCADO_DISTRO_ORG=`.
+    pub fn get_distro_org(&self) -> Option<String> {
+        if let Ok(org) = env::var("AVOCADO_DISTRO_ORG") {
+            return (!org.is_empty()).then_some(org);
+        }
+        self.distro
+            .as_ref()?
+            .org
+            .as_ref()
+            .filter(|o| !o.is_empty())
+            .cloned()
+    }
+
+    /// The channel as it appears in feed paths: `orgs/<org>/<channel>` for an
+    /// org's private feed, the channel itself otherwise. Everything that builds
+    /// a path under `<repo_url>/<release>/` (the releasever, the snapshot
+    /// pointer, a pinned snapshot, the add-on index) goes through this, so an
+    /// org feed composes with snapshot pinning like the public one.
+    pub fn get_distro_feed_channel(&self) -> Option<String> {
+        let channel = self.get_distro_channel()?;
+        Some(match self.get_distro_org() {
+            Some(org) => format!("orgs/{org}/{channel}"),
+            None => channel,
+        })
+    }
+
+    /// `distro.org` is interpolated into the feed path, the token-mint URL and
+    /// the generated dnf configuration, so it must be one URL-safe segment.
+    pub fn validate_distro_org(&self) -> Result<()> {
+        if let Some(org) = self.get_distro_org() {
+            let ok = org.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && org
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            if !ok {
+                anyhow::bail!(
+                    "distro.org: '{org}' must be a single path segment matching \
+                     [A-Za-z0-9][A-Za-z0-9._-]* (it is part of the feed URL)"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Deprecated: use get_repo_url() instead
@@ -17648,6 +17710,7 @@ sdk:
                     snapshot: "320".to_string(),
                     repo_url: None,
                     created: None,
+                    org: None,
                 },
             );
             lock.save(dir.path()).unwrap();

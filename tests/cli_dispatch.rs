@@ -1987,7 +1987,7 @@ case!(
         "--key",
         "nokey"
     ],
-    exits(1).err("Key 'nokey' not found in registry")
+    exits(1).err("Signing key 'nokey' not found in registry")
 );
 
 case!(

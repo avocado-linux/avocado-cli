@@ -1655,6 +1655,7 @@ fn pin(release: &str, channel: &str, snapshot: &str, url: Option<&str>) -> RepoS
         snapshot: snapshot.into(),
         repo_url: url.map(String::from),
         created: None,
+        org: None,
     }
 }
 
@@ -1698,29 +1699,29 @@ fn pin_status_matches_only_the_same_release_channel_and_feed() {
     use snap::{pin_status, PinStatus};
     let p = pin("0.1.0", "edge", "s1", Some("https://feed.example/"));
     assert_eq!(
-        pin_status(None, "0.1.0", "edge", "https://feed.example"),
+        pin_status(None, "0.1.0", "edge", None, "https://feed.example"),
         PinStatus::None
     );
     assert_eq!(
-        pin_status(Some(&p), "0.1.0", "edge", "https://feed.example"),
+        pin_status(Some(&p), "0.1.0", "edge", None, "https://feed.example"),
         PinStatus::Matches,
         "a trailing slash is not a different feed"
     );
     assert_eq!(
-        pin_status(Some(&p), "0.2.0", "edge", "https://feed.example"),
+        pin_status(Some(&p), "0.2.0", "edge", None, "https://feed.example"),
         PinStatus::Mismatch
     );
     assert_eq!(
-        pin_status(Some(&p), "0.1.0", "stable", "https://feed.example"),
+        pin_status(Some(&p), "0.1.0", "stable", None, "https://feed.example"),
         PinStatus::Mismatch
     );
     assert_eq!(
-        pin_status(Some(&p), "0.1.0", "edge", "https://other.example"),
+        pin_status(Some(&p), "0.1.0", "edge", None, "https://other.example"),
         PinStatus::Mismatch
     );
     let legacy = pin("0.1.0", "edge", "s1", None);
     assert_eq!(
-        pin_status(Some(&legacy), "0.1.0", "edge", "https://anything"),
+        pin_status(Some(&legacy), "0.1.0", "edge", None, "https://anything"),
         PinStatus::Matches,
         "a pin recorded without a URL matches any feed"
     );
@@ -1764,6 +1765,7 @@ fn resolve_latest_reads_the_pointer_into_a_pin_for_this_feed() {
             snapshot: "snap-9".into(),
             repo_url: Some(server.base.clone()),
             created: Some("2026-12-01T00:00:00Z".into()),
+            org: None,
         }
     );
     assert_eq!(server.hits(), vec![format!("GET {POINTER}")]);

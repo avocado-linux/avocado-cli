@@ -78,6 +78,9 @@ strsim = "0.11"
 # No remote $ref resolution, so no HTTP stack.
 jsonschema = { version = "0.59", default-features = false }
 ed25519-compact = "2.2"
+# ML-DSA-65 for experimental TUF keytypes (src/utils/update_signing.rs). Already in
+# the tree through rustls/rcgen, so this links no new crypto library.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 rand = "0.10"
 base64 = "0.22"
 sha2 = "0.11"

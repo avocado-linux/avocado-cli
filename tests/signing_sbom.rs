@@ -946,7 +946,7 @@ fn tuf_signing_refuses_non_ed25519_pkcs11_and_unknown_uri_keys() {
     let err = resolve_signing_key(Some("ec")).err().unwrap();
     assert_eq!(
         err.to_string(),
-        "Signing key 'ec' uses algorithm 'ecdsa-p256', but TUF signing requires ed25519"
+        "Signing key 'ec' uses algorithm 'ecdsa-p256', which TUF signing does not support (supported: ed25519)"
     );
 
     register_entry("hw", "hwid", "ed25519", "pkcs11:token=t;object=o");
