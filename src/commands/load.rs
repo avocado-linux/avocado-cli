@@ -196,6 +196,8 @@ fn import_archive(
 
     let config_dir = crate::utils::config::config_file_dir(config_path);
 
+    check_archive_shape(temp_path, config_path)?;
+
     // Create new Docker volume
     let volume_name = format!("avo-{}", uuid::Uuid::new_v4());
 
@@ -301,9 +303,6 @@ fn import_archive(
         .file_name()
         .unwrap_or_else(|| std::ffi::OsStr::new("avocado.yaml"));
     let archive_yaml = archive_config_dir.join(config_filename);
-    if is_symlink(&archive_yaml) {
-        anyhow::bail!("Archive entry is a symlink, not a file: avocado.yaml");
-    }
     if archive_yaml.exists() {
         if config_path.exists() && !force {
             print_warning(
@@ -347,9 +346,6 @@ fn import_archive(
         }
     };
     if let Some(src) = archive_lockfile {
-        if is_symlink(&src) {
-            anyhow::bail!("Archive entry is a symlink, not a file: avocado.lock");
-        }
         if dest_lockfile.exists() && !force {
             print_warning(
                 &format!(
@@ -366,28 +362,13 @@ fn import_archive(
     // The canonical lock now lives at the top level; drop any legacy copy the
     // .avocado/ restore brought in so `load()` can't read a divergent file.
     let restored_legacy = LockFile::legacy_path(config_dir);
-    if restored_legacy.exists() {
+    if !is_symlink(&config_dir.join(".avocado")) && restored_legacy.exists() {
         let _ = fs::remove_file(&restored_legacy);
     }
 
     // Restore src_dir if archive includes it
     let archive_src_dir = temp_path.join("avocado-state/src");
     if archive_src_dir.is_dir() {
-        // The src restore runs last and recreates symlinks, so a symlink at one
-        // of these names would sit in the project for the next restore, or the
-        // next command that writes there, to write through.
-        for name in [
-            config_filename,
-            std::ffi::OsStr::new(".avocado"),
-            std::ffi::OsStr::new("avocado.lock"),
-        ] {
-            if is_symlink(&archive_src_dir.join(name)) {
-                anyhow::bail!(
-                    "Archive entry is a symlink, not a project file: {}",
-                    name.to_string_lossy()
-                );
-            }
-        }
         if verbose {
             print_info("Restoring src_dir...", OutputLevel::Normal);
         }
@@ -494,7 +475,7 @@ fn is_restore_root(path: &Path) -> bool {
         })
         .collect();
     matches!(
-        parts.join("/").as_str(),
+        parts.join("/").to_ascii_lowercase().as_str(),
         "avocado-state"
             | "avocado-state/config"
             | "avocado-state/src"
@@ -570,6 +551,45 @@ fn stream_volume_entries(input_path: &Path, out: impl Write) -> Result<()> {
         }
     }
     tar.into_inner()?.flush()?;
+    Ok(())
+}
+
+/// Refuse an archive that carries a symlink where the restore expects a file or
+/// a project-level name. Runs before the volume exists and before any project
+/// file is written, so a refusal leaves nothing half restored.
+fn check_archive_shape(temp_path: &Path, config_path: &Path) -> Result<()> {
+    let archive_config_dir = temp_path.join("avocado-state/config");
+    let config_filename = config_path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("avocado.yaml"));
+    if is_symlink(&archive_config_dir.join(config_filename)) {
+        anyhow::bail!("Archive entry is a symlink, not a file: avocado.yaml");
+    }
+    for lock in [
+        archive_config_dir.join("avocado.lock"),
+        archive_config_dir.join(".avocado").join("lock.json"),
+    ] {
+        if is_symlink(&lock) {
+            anyhow::bail!("Archive entry is a symlink, not a file: avocado.lock");
+        }
+    }
+    // The src restore runs last and recreates symlinks, so a symlink at one of
+    // these names would sit in the project for the next restore, or for the
+    // command that writes there, to write through.
+    let archive_src_dir = temp_path.join("avocado-state/src");
+    for name in [
+        config_filename,
+        std::ffi::OsStr::new(".avocado"),
+        std::ffi::OsStr::new("avocado.lock"),
+        std::ffi::OsStr::new(".avocado-state"),
+    ] {
+        if is_symlink(&archive_src_dir.join(name)) {
+            anyhow::bail!(
+                "Archive entry is a symlink, not a project file: {}",
+                name.to_string_lossy()
+            );
+        }
+    }
     Ok(())
 }
 

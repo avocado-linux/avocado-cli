@@ -124,6 +124,14 @@ impl VolumeState {
     /// Save volume state to .avocado-state file in the given directory
     pub fn save_to_dir(&self, dir_path: &Path) -> Result<()> {
         let state_file = dir_path.join(".avocado-state");
+        // `fs::write` follows a symlink, so one here would send the state to
+        // wherever it points.
+        if fs::symlink_metadata(&state_file).is_ok_and(|m| m.file_type().is_symlink()) {
+            anyhow::bail!(
+                "Refusing to write volume state through a symlink: {}",
+                state_file.display()
+            );
+        }
 
         let content = serde_json::to_string_pretty(self)
             .with_context(|| "Failed to serialize volume state")?;
@@ -777,6 +785,23 @@ fn inspect_outcome(success: bool, stderr: &str, volume_name: &str) -> Result<boo
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn saving_volume_state_refuses_a_symlinked_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::os::unix::fs::symlink(&victim, project.join(".avocado-state")).unwrap();
+
+        let err = VolumeState::new(project.clone(), "docker".into())
+            .save_to_dir(&project)
+            .unwrap_err();
+
+        assert!(err.to_string().contains("through a symlink"), "{err}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
 
     #[test]
     fn inspect_outcome_separates_missing_volume_from_daemon_errors() {

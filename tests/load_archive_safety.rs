@@ -49,18 +49,21 @@ impl Fixture {
     }
 
     fn load(&self, archive: &Path) -> std::process::Output {
+        self.load_with(archive, &[])
+    }
+
+    fn load_with(&self, archive: &Path, extra: &[&str]) -> std::process::Output {
         let project = self.project();
         let config = project.join("avocado.yaml");
         self.engine
             .command(
                 env!("CARGO_BIN_EXE_avocado"),
                 &[
-                    "load",
-                    "--input",
-                    archive.to_str().unwrap(),
-                    "--config",
-                    config.to_str().unwrap(),
-                ],
+                    &["load", "--input", archive.to_str().unwrap()][..],
+                    &["--config", config.to_str().unwrap()][..],
+                    extra,
+                ]
+                .concat(),
             )
             .current_dir(&project)
             .output()
@@ -475,4 +478,123 @@ fn src_restore_cannot_plant_the_config_file_as_a_symlink() {
             .is_ok_and(|m| m.file_type().is_symlink()),
         "the archive planted a symlink at avocado.yaml"
     );
+}
+
+#[test]
+fn src_restore_cannot_plant_the_volume_state_file_as_a_symlink() {
+    let fx = Fixture::new();
+    let victim = fx.sentinel_file();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/src", 0o755),
+            Item::Symlink("avocado-state/src/.avocado-state", victim.to_str().unwrap()),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        SENTINEL_TEXT,
+        "the volume state was written through a symlink the archive planted"
+    );
+}
+
+#[test]
+fn forced_config_restore_does_not_write_through_a_symlinked_avocado_yaml() {
+    let fx = Fixture::new();
+    let victim = fx.sentinel_file();
+    std::os::unix::fs::symlink(&victim, fx.project().join("avocado.yaml")).unwrap();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config", 0o755),
+            Item::File("avocado-state/config/avocado.yaml", b"attacker bytes"),
+        ],
+    );
+
+    let out = fx.load_with(&archive, &["--force"]);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), SENTINEL_TEXT);
+}
+
+#[test]
+fn forced_lock_restore_does_not_write_through_a_symlinked_avocado_lock() {
+    let fx = Fixture::new();
+    let victim = fx.sentinel_file();
+    std::os::unix::fs::symlink(&victim, fx.project().join("avocado.lock")).unwrap();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config", 0o755),
+            Item::File("avocado-state/config/avocado.lock", b"attacker bytes"),
+        ],
+    );
+
+    let out = fx.load_with(&archive, &["--force"]);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), SENTINEL_TEXT);
+}
+
+#[test]
+fn src_restore_cannot_plant_the_lock_file_as_a_symlink() {
+    let fx = Fixture::new();
+    let victim = fx.sentinel_file();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/src", 0o755),
+            Item::Symlink("avocado-state/src/avocado.lock", victim.to_str().unwrap()),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert!(
+        !fs::symlink_metadata(fx.project().join("avocado.lock"))
+            .is_ok_and(|m| m.file_type().is_symlink()),
+        "the archive planted a symlink at avocado.lock"
+    );
+}
+
+#[test]
+fn a_refused_archive_creates_no_volume_and_leaves_the_project_config_alone() {
+    let fx = Fixture::new();
+    let outside = fx.outside_dir();
+    fs::write(fx.project().join("avocado.yaml"), "old: config\n").unwrap();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config", 0o755),
+            Item::File("avocado-state/config/avocado.yaml", b"new: config\n"),
+            Item::Dir("avocado-state/src", 0o755),
+            Item::Symlink("avocado-state/src/.avocado", outside.to_str().unwrap()),
+        ],
+    );
+
+    let out = fx.load_with(&archive, &["--force"]);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert_eq!(
+        fs::read_to_string(fx.project().join("avocado.yaml")).unwrap(),
+        "old: config\n",
+        "the config was overwritten before the archive was refused"
+    );
+    let created: Vec<_> = fx
+        .engine
+        .calls()
+        .into_iter()
+        .filter(|c| c.argv.iter().take(2).eq(["volume", "create"].iter()))
+        .collect();
+    assert!(created.is_empty(), "a volume was created: {created:?}");
 }
