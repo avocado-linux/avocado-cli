@@ -7,6 +7,8 @@
 //! registered through `signing-keys create` in a throwaway HOME;
 //! PKCS11_MODULE_PATH points at a missing file so no token is ever touched.
 
+#![cfg(unix)]
+
 #[path = "common/fake_engine.rs"]
 mod fake_engine;
 

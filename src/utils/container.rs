@@ -411,6 +411,11 @@ fn remote_git_warning(src: &Path) -> Option<String> {
     }
 }
 
+/// Directory the kernel exposes its binfmt_misc handlers in. Tests point this at
+/// a directory they control, so a cross-architecture test does not depend on
+/// whether the machine it runs on has registered QEMU.
+pub const BINFMT_DIR_ENV: &str = "AVOCADO_BINFMT_MISC_DIR";
+
 /// Ensure QEMU binfmt_misc is registered for cross-architecture container emulation.
 ///
 /// When `--sdk-arch` specifies an architecture different from the host, Docker needs
@@ -418,7 +423,7 @@ fn remote_git_warning(src: &Path) -> Option<String> {
 /// Docker Desktop (macOS/Windows) ships this pre-configured, but on Linux with
 /// Docker Engine the handlers must be registered explicitly.
 ///
-/// This function checks `/proc/sys/fs/binfmt_misc/` for the required handler and,
+/// This function checks `/proc/sys/fs/binfmt_misc/` (or `$AVOCADO_BINFMT_MISC_DIR`) for the required handler and,
 /// if missing, attempts to register it via the `tonistiigi/binfmt` image.
 pub async fn ensure_cross_arch_emulation(container_tool: &str, sdk_arch: &str) -> Result<()> {
     let host_arch = std::env::consts::ARCH; // e.g. "x86_64", "aarch64"
@@ -440,8 +445,11 @@ pub async fn ensure_cross_arch_emulation(container_tool: &str, sdk_arch: &str) -
 
     // Check if binfmt_misc handler is already registered
     let binfmt_name = format!("qemu-{target_arch}");
-    let binfmt_path = format!("/proc/sys/fs/binfmt_misc/{binfmt_name}");
-    if Path::new(&binfmt_path).exists() {
+    let binfmt_dir = std::env::var_os(BINFMT_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/proc/sys/fs/binfmt_misc"));
+    let binfmt_path = binfmt_dir.join(&binfmt_name);
+    if binfmt_path.exists() {
         return Ok(());
     }
 
@@ -484,12 +492,13 @@ pub async fn ensure_cross_arch_emulation(container_tool: &str, sdk_arch: &str) -
     }
 
     // Verify the handler is now present
-    if !Path::new(&binfmt_path).exists() {
+    if !binfmt_path.exists() {
         return Err(anyhow::anyhow!(
             "QEMU binfmt handler registration appeared to succeed but \
-             {binfmt_path} was not created.\n\
+             {} was not created.\n\
              Please register manually:\n\n  \
-             {container_tool} run --privileged --rm tonistiigi/binfmt --install {docker_arch}\n"
+             {container_tool} run --privileged --rm tonistiigi/binfmt --install {docker_arch}\n",
+            binfmt_path.display()
         ));
     }
 

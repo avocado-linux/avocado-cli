@@ -53,8 +53,14 @@ impl FakeEngine {
             "home/.local/state",
             "home/.cache",
             "tmp",
+            "binfmt",
         ] {
             fs::create_dir_all(root.path().join(sub)).expect("create fake engine subdir");
+        }
+        // Both QEMU handlers are "registered", so no test depends on the host's
+        // binfmt_misc state; a test of the missing case empties this directory.
+        for handler in ["qemu-aarch64", "qemu-x86_64"] {
+            fs::write(root.path().join("binfmt").join(handler), "").expect("create binfmt handler");
         }
         Self {
             root,
@@ -130,6 +136,7 @@ impl FakeEngine {
             .env("XDG_STATE_HOME", home.join(".local/state"))
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("TMPDIR", self.tmp())
+            .env("AVOCADO_BINFMT_MISC_DIR", self.root.path().join("binfmt"))
             .stdin(Stdio::null());
         cmd
     }

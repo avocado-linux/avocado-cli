@@ -8,10 +8,12 @@
 //! tests (`update_check`, `kernel_resolver`) take the same lock so a parallel
 //! test never reads an environment another one is half way through changing.
 
+#![cfg(unix)]
+
 #[path = "common/fake_engine.rs"]
 mod fake_engine;
 
-use avocado_cli::utils::container::{SdkContainer, SessionContainers};
+use avocado_cli::utils::container::{ensure_cross_arch_emulation, SdkContainer, SessionContainers};
 use avocado_cli::utils::host_copy::copy_volume_path_to_host;
 use avocado_cli::utils::lockfile::{LockFile, SysrootType};
 use avocado_cli::utils::prerequisites::{
@@ -1193,5 +1195,58 @@ fn install_runs_the_kernel_repoquery_once_per_feed_not_once_per_sysroot() {
     assert_eq!(
         queries, 1,
         "the available-kernel list is memoized per process"
+    );
+}
+
+/// An architecture the machine running the test is not, and the arch name the
+/// `tonistiigi/binfmt` image takes for it.
+fn foreign_arch() -> (&'static str, &'static str) {
+    if std::env::consts::ARCH == "x86_64" {
+        ("aarch64", "arm64")
+    } else {
+        ("x86_64", "amd64")
+    }
+}
+
+#[test]
+fn cross_arch_emulation_is_left_alone_when_the_handler_is_registered() {
+    let scope = Scope::new(FakeEngine::new());
+    let (arch, _) = foreign_arch();
+
+    rt().block_on(ensure_cross_arch_emulation("docker", arch))
+        .unwrap();
+
+    assert!(scope.calls().is_empty(), "{:?}", scope.calls());
+}
+
+#[test]
+fn cross_arch_emulation_registers_a_missing_handler_and_checks_it_appeared() {
+    let scope = Scope::new(FakeEngine::new());
+    let (arch, docker_arch) = foreign_arch();
+    let dir = PathBuf::from(std::env::var_os("AVOCADO_BINFMT_MISC_DIR").unwrap());
+    std::fs::remove_file(dir.join(format!("qemu-{arch}"))).unwrap();
+
+    let err = rt()
+        .block_on(ensure_cross_arch_emulation("docker", arch))
+        .unwrap_err();
+
+    // The fake docker exits 0 but creates nothing, which is exactly the case the
+    // post-registration check exists for.
+    assert!(
+        err.to_string().contains("registration appeared to succeed"),
+        "{err}"
+    );
+    let calls = scope.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        calls[0].argv,
+        [
+            "run",
+            "--privileged",
+            "--rm",
+            "tonistiigi/binfmt",
+            "--install",
+            docker_arch
+        ]
     );
 }

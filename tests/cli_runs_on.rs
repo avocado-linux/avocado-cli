@@ -12,6 +12,8 @@
 //! container tool that is a script in a tempdir, so they touch no environment
 //! variable.
 
+#![cfg(unix)]
+
 #[path = "common/fake_engine.rs"]
 mod fake_engine;
 
