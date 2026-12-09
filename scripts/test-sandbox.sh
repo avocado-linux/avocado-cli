@@ -34,6 +34,16 @@ if [[ ${1:-} == --inner ]]; then
   if [[ "$(id -u)" == 0 ]]; then
     die "namespace entered as root, privilege drop failed"
   fi
+  # A namespace holds loopback and nothing else. Checked first because one
+  # unreachable address proves little: a firewall that drops 1.1.1.1 (a common
+  # DNS-over-HTTPS block) would let a namespace that was never applied pass the
+  # probe below.
+  # if_nameindex asks the kernel for the current namespace's interfaces; reading
+  # /sys/class/net instead would list the host's when sysfs was not remounted.
+  nics=$(python3 -I -c 'import socket; print(" ".join(sorted(n for _, n in socket.if_nameindex())))' 2>/dev/null)
+  if [[ $nics != lo ]]; then
+    die "network interfaces other than lo are visible (${nics:-none}), the namespace is not isolated"
+  fi
   # A connect outside loopback must fail before anything else runs.
   if timeout 4 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; then
     die "1.1.1.1:443 is reachable, the namespace is not isolated"

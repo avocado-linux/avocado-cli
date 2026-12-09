@@ -36,6 +36,12 @@
 set -eu
 
 dir=${FAKE_SSH_DIR:?FAKE_SSH_DIR is not set}
+# A call that outlives its test finds the state directory removed. Re-creating
+# it would leak a directory outside any TempDir, so stop instead.
+if [ ! -d "$dir" ]; then
+  echo "fake-ssh: $dir does not exist" >&2
+  exit 125
+fi
 calls=$dir/calls
 mkdir -p "$calls"
 
@@ -45,6 +51,12 @@ while :; do
   call=$calls/$(printf '%04d' "$n")
   if mkdir "$call" 2>/dev/null; then
     break
+  fi
+  # Failing for any reason but "already taken" (the directory vanished or
+  # refuses entries) means no number will ever be free: give up, never spin.
+  if [ ! -d "$calls" ] || [ "$n" -ge 100000 ]; then
+    echo "fake-ssh: cannot claim a call number in $calls" >&2
+    exit 125
   fi
   n=$((n + 1))
 done

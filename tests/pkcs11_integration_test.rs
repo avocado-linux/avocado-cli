@@ -20,6 +20,7 @@
 //! - Run tests
 //! - Clean up
 
+use serial_test::serial;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -266,7 +267,12 @@ fn test_keyid_generation() {
     assert_eq!(keyid, keyid2);
 }
 
+// Every test that starts a TPM simulator is #[serial]: they share one port pair,
+// one state directory and the process-wide TPM2TOOLS_TCTI, so running two at
+// once makes the second swtpm fail to bind and the first test's Drop delete the
+// state the others are using.
 #[test]
+#[serial]
 fn test_tpm_connection() {
     if !require_tpm_prerequisites() {
         return;
@@ -308,6 +314,7 @@ fn test_tpm_connection() {
 }
 
 #[test]
+#[serial]
 fn test_tpm_key_generation() {
     if !require_tpm_prerequisites() {
         return;
@@ -351,6 +358,7 @@ fn test_tpm_key_generation() {
 }
 
 #[test]
+#[serial]
 fn test_tpm_signing() {
     if !require_tpm_prerequisites() {
         return;
@@ -415,6 +423,7 @@ fn test_manual_instructions() {
 }
 
 #[test]
+#[serial]
 fn test_end_to_end_tpm_workflow() {
     if !require_tpm_prerequisites() {
         return;
@@ -485,6 +494,7 @@ fn test_end_to_end_tpm_workflow() {
 }
 
 #[test]
+#[serial]
 fn test_tpm_key_registration_and_removal() {
     if !require_tpm_prerequisites() {
         return;

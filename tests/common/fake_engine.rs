@@ -28,6 +28,16 @@ impl Call {
     }
 }
 
+/// The process temp directory as it was before any test pointed TMPDIR into an
+/// engine's directory. A test that wires the process to an engine sets TMPDIR to
+/// a directory that goes away with the engine, so a second engine created
+/// meanwhile would otherwise be nested in it and vanish under its feet. Every
+/// such wiring needs an engine first, so the first call sees the real value.
+fn base_tmp() -> &'static Path {
+    static BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::env::temp_dir)
+}
+
 pub struct FakeEngine {
     root: TempDir,
     rules: Vec<String>,
@@ -35,7 +45,7 @@ pub struct FakeEngine {
 
 impl FakeEngine {
     pub fn new() -> Self {
-        let root = TempDir::new().expect("create fake engine tempdir");
+        let root = TempDir::new_in(base_tmp()).expect("create fake engine tempdir");
         for sub in [
             "state",
             "home/.config",

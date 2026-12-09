@@ -144,6 +144,11 @@ jobs:
       - name: Fetch dependencies (networked)
         run: cargo fetch --locked
 
+      # The parser that decides which lines count as production: a regression
+      # in it would otherwise read as a coverage figure, not as a failure.
+      - name: Self-test the coverage script
+        run: scripts/coverage-production.sh --self-test
+
       - name: Production coverage against the floor
         # Runs cargo llvm-cov inside the sandbox; CARGO_NET_OFFLINE is passed
         # through so the instrumented build cannot reach the registry.

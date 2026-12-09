@@ -24,6 +24,9 @@ jobs:
       - name: Self-test the version check
         run: scripts/release-check-version.sh --self-test
 
+      - name: Self-test the release smoke matcher
+        run: scripts/release-smoke.sh --self-test
+
       - name: Compare the tag with Cargo.toml
         run: scripts/release-check-version.sh "$GITHUB_REF_NAME"
 
@@ -128,11 +131,11 @@ jobs:
 
       - name: cargo build release
         if: ${{ !contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: cross build release
         if: ${{ contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
-        run: cross build --release --target ${{ matrix.target }}
+        run: cross build --locked --release --target ${{ matrix.target }}
 
       # The certificate secrets reach this step only; the notarization
       # credentials stay out of it.

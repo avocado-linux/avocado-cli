@@ -23,6 +23,7 @@ jobs:
   windows-check:
     name: Windows compile check
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - name: Install build pre-reqs
         run: |
@@ -39,11 +40,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: cargo check (windows-msvc)
-        run: cargo check --target x86_64-pc-windows-msvc --all-targets
+        run: cargo check --locked --target x86_64-pc-windows-msvc --all-targets
 
   shell-lint:
     name: Shell lint
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
@@ -124,6 +126,7 @@ jobs:
   docs:
     name: Docs
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
@@ -141,6 +144,7 @@ jobs:
   tls-guard:
     name: TLS dependency guard
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
@@ -181,6 +185,7 @@ jobs:
   workflow-lint:
     name: Workflow lint
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
@@ -226,6 +231,7 @@ jobs:
   toolchain-guard:
     name: Toolchain pin guard
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 

@@ -1657,6 +1657,7 @@ mod tests {
         };
         let script = format!(
             r#"#!/bin/sh
+[ "$1" = --probe ] && exit 0
 out='{rec}'
 n=$(ls "$out" | wc -l)
 c="$out/call-$n"
@@ -1684,6 +1685,18 @@ exit 0
         let path = rec.parent().unwrap().join("fake-engine.sh");
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A parallel test that forks while the script is open for writing
+        // leaves it "text file busy" until that child execs. Run it with the
+        // no-op argument until the exec succeeds, so the real call cannot hit
+        // the window.
+        for _ in 0..200 {
+            match std::process::Command::new(&path).arg("--probe").status() {
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                _ => break,
+            }
+        }
         Box::leak(path.to_string_lossy().into_owned().into_boxed_str())
     }
 

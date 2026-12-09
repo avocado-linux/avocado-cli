@@ -114,3 +114,57 @@ fn child_environment_is_confined_to_the_tempdir() {
     assert_eq!(lines[2], "1");
     assert!(lines[3].starts_with("unix://") && lines[3].ends_with("/no-docker.sock"));
 }
+
+/// A fake that outlives its test finds its state directory gone. It must
+/// stop with a failure and leave nothing behind: re-creating the directory
+/// leaks it outside any TempDir, and a call-number loop that never ends spins
+/// a CPU until someone kills it (a 12-hour orphan was found this way).
+fn assert_fake_stops_when_its_state_dir_is_gone(script: &str, dir_var: &str) {
+    let parent = tempfile::tempdir().unwrap();
+    let gone = parent.path().join("state-that-was-removed");
+
+    let mut cmd = std::process::Command::new(format!(
+        "{}/tests/support/{script}",
+        env!("CARGO_MANIFEST_DIR")
+    ));
+    cmd.arg("ps")
+        .env(dir_var, &gone)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn the fake");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{script} was still running 10 s after its state directory vanished");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+
+    assert_eq!(status.code(), Some(125), "{script} stderr: {stderr}");
+    assert!(
+        stderr.contains("does not exist"),
+        "{script} should say why it stopped: {stderr}"
+    );
+    assert!(
+        !gone.exists(),
+        "{script} re-created the state directory it was handed"
+    );
+}
+
+#[test]
+fn fake_docker_stops_when_its_state_directory_is_gone() {
+    assert_fake_stops_when_its_state_dir_is_gone("fake-docker", "FAKE_DOCKER_DIR");
+}
+
+#[test]
+fn fake_ssh_stops_when_its_state_directory_is_gone() {
+    assert_fake_stops_when_its_state_dir_is_gone("fake-ssh", "FAKE_SSH_DIR");
+}
