@@ -234,12 +234,24 @@ if log:
         f.write(json.dumps(sys.argv[1:]) + "\n")
 "##;
 
+/// A short-lived process to take a pid from, by absolute path. `Fx::empty_path`
+/// blanks the process-wide PATH for the tests that hold the env lock, and a test
+/// that does not hold it can run at that moment, so a lookup by name fails.
+const TRUE: &str = "/usr/bin/true";
+
 fn python3() -> &'static str {
     static PY: OnceLock<String> = OnceLock::new();
     PY.get_or_init(|| {
         let path = std::env::var_os("PATH").unwrap_or_default();
         for dir in std::env::split_paths(&path) {
             let cand = dir.join("python3");
+            if cand.is_file() {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+        // The process PATH may be blanked by a test holding the env lock.
+        for dir in ["/usr/bin", "/usr/local/bin", "/bin"] {
+            let cand = std::path::Path::new(dir).join("python3");
             if cand.is_file() {
                 return cand.to_string_lossy().into_owned();
             }
@@ -1829,7 +1841,7 @@ fn ssh_banner(port: u16) -> String {
 fn vm_start_boots_through_the_supervisor_and_records_its_state() {
     let vm = Vm::new();
     // A pidfile left by a dead VM must not block the start.
-    let mut dead = Command::new("true").spawn().unwrap();
+    let mut dead = Command::new(TRUE).spawn().unwrap();
     let dead_pid = dead.id();
     dead.wait().unwrap();
     std::fs::create_dir_all(vm.state()).unwrap();
@@ -2027,7 +2039,7 @@ fn vm_stop_when_nothing_runs_cleans_stragglers_and_status_reports_not_running() 
     let vm = Vm::new();
     let state = vm.state();
     std::fs::create_dir_all(&state).unwrap();
-    let mut dead = Command::new("true").spawn().unwrap();
+    let mut dead = Command::new(TRUE).spawn().unwrap();
     let dead_pid = dead.id();
     dead.wait().unwrap();
     std::fs::write(state.join("qemu.pid"), dead_pid.to_string()).unwrap();
@@ -2824,7 +2836,7 @@ fn vm_shell_explains_each_way_the_vm_can_be_unreachable() {
         text(&out)
     );
 
-    let mut dead = Command::new("true").spawn().unwrap();
+    let mut dead = Command::new(TRUE).spawn().unwrap();
     let dead_pid = dead.id();
     dead.wait().unwrap();
     std::fs::write(state.join("qemu.pid"), dead_pid.to_string()).unwrap();

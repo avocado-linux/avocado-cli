@@ -2246,6 +2246,7 @@ mod pkcs11 {
     }
 
     #[test]
+    #[ignore = "needs a provisioned tpm2-pkcs11 store (TPM2_PKCS11_STORE); CI has none and it has not run green anywhere yet. Run with --ignored once the store is provisioned"]
     fn a_software_tpm_generates_finds_and_signs_with_ecc_and_rsa_keys() {
         let mut env = Env::new();
         let missing = if !have("swtpm") {
