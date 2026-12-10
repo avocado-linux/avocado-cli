@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`source_date_epoch` also pins SDK package RPMs.** With the key set,
+  `avocado sdk package` exports `SOURCE_DATE_EPOCH` to the packaging step and
+  builds each RPM with its build time and file times fixed to that value, so the
+  same inputs produce the same RPM. Unset, SDK package RPMs keep their natural
+  times, as before. The schema description of `source_date_epoch` now says so.
 - **`distro.org` takes the whole distro from an organization's private feed.**
   `distro: { release: 2026, channel: next, org: <org-id> }` points the SDK and
   target repositories at `https://repos.peridio.com/private/<release>/orgs/<org>/<channel>`
