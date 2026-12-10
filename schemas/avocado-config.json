@@ -18,7 +18,7 @@
       "title": "Source date epoch",
       "type": "integer",
       "minimum": 0,
-      "description": "Fixed Unix timestamp for reproducible images: extension images (mkfs.erofs -T, and mksquashfs through SOURCE_DATE_EPOCH), rootfs erofs images and initramfs file mtimes. Treated as 0 when unset. When set, it is also exported as SOURCE_DATE_EPOCH to rootfs and initramfs builds.",
+      "description": "Fixed Unix timestamp for reproducible images: extension images (mkfs.erofs -T, and mksquashfs through SOURCE_DATE_EPOCH), rootfs erofs images and initramfs file mtimes. It also fixes the build time and file times of SDK package RPMs (avocado sdk package). Treated as 0 when unset for images; SDK package RPMs keep their natural times when unset. When set, it is also exported as SOURCE_DATE_EPOCH to rootfs, initramfs and SDK package builds.",
       "examples": [
         1700000000,
         0
