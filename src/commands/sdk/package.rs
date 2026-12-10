@@ -523,11 +523,9 @@ impl SdkPackageCommand {
 
         // With a pinned epoch, rpmbuild clamps the build time and file mtimes to
         // SOURCE_DATE_EPOCH, and the script verifies the build time it recorded.
-        let (epoch_defines, buildtime_check) = match epoch {
-            Some(e) => (
-                " --define \"use_source_date_epoch_as_buildtime 1\" --define \"build_mtime_policy clamp_to_source_date_epoch\"".to_string(),
-                format!(
-                    r#"
+        let buildtime_check = match epoch {
+            Some(e) => format!(
+                r#"
 # BEGIN buildtime check
 EXPECTED_BUILDTIME={e}
 for rpm_path in "$TMPDIR"/RPMS/*/*.rpm; do
@@ -539,10 +537,25 @@ for rpm_path in "$TMPDIR"/RPMS/*/*.rpm; do
 done
 # END buildtime check
 "#
-                ),
             ),
-            None => (String::new(), String::new()),
+            None => String::new(),
         };
+
+        let spec = render_spec(&SpecFields {
+            name,
+            epoch_line: &epoch_line,
+            version,
+            release,
+            summary,
+            license,
+            vendor,
+            url_line: &url_line,
+            requires_lines: &requires_lines,
+            description,
+            split_spec_sections: &split_spec_sections,
+            main_files_section: &main_files_section,
+        });
+        let rpmbuild_line = rpmbuild_command_line(arch, epoch);
 
         let script = format!(
             r#"
@@ -584,35 +597,11 @@ mkdir -p "$TMPDIR/BUILD" "$TMPDIR/RPMS" "$TMPDIR/SOURCES" "$TMPDIR/SPECS" "$TMPD
 # Note: heredoc is single-quoted so no shell expansion inside.
 # The staging path is passed via rpmbuild --define so it becomes an RPM macro.
 cat > "$TMPDIR/SPECS/package.spec" << 'SPEC_EOF'
-%define _buildhost reproducible
-AutoReqProv: no
-
-Name: {name}{epoch_line}
-Version: {version}
-Release: {release}
-Summary: {summary}
-License: {license}
-Vendor: {vendor}
-{url_line}
-{requires_lines}
-
-%description
-{description}
-
-{split_spec_sections}
-
-%install
-mkdir -p %{{buildroot}}
-cp -a %{{staging_dir}}/. %{{buildroot}}/
-
-{main_files_section}
-
-%clean
-%changelog
+{spec}
 SPEC_EOF
 
 # Run rpmbuild; pass staging_dir so %install can reference it as an RPM macro
-rpmbuild --define "_topdir $TMPDIR" --define "staging_dir $STAGING" --define "_arch {arch}"{epoch_defines} --target {arch} -bb "$TMPDIR/SPECS/package.spec"
+{rpmbuild_line}
 {buildtime_check}
 # Move RPMs to output
 find "$TMPDIR/RPMS" -name '*.rpm' | while read rpm_path; do
@@ -803,6 +792,84 @@ Summary: {summary}
 /// Double every `%` so rpm reads the text literally instead of as a macro.
 fn escape_spec_percent(text: &str) -> String {
     text.replace('%', "%%")
+}
+
+/// The already-rendered pieces the spec text is assembled from.
+struct SpecFields<'a> {
+    name: &'a str,
+    epoch_line: &'a str,
+    version: &'a str,
+    release: &'a str,
+    summary: &'a str,
+    license: &'a str,
+    vendor: &'a str,
+    url_line: &'a str,
+    requires_lines: &'a str,
+    description: &'a str,
+    split_spec_sections: &'a str,
+    main_files_section: &'a str,
+}
+
+/// The spec text written into the build script's heredoc (no trailing newline).
+fn render_spec(f: &SpecFields) -> String {
+    let SpecFields {
+        name,
+        epoch_line,
+        version,
+        release,
+        summary,
+        license,
+        vendor,
+        url_line,
+        requires_lines,
+        description,
+        split_spec_sections,
+        main_files_section,
+    } = f;
+    format!(
+        r#"%define _buildhost reproducible
+AutoReqProv: no
+
+Name: {name}{epoch_line}
+Version: {version}
+Release: {release}
+Summary: {summary}
+License: {license}
+Vendor: {vendor}
+{url_line}
+{requires_lines}
+
+%description
+{description}
+
+{split_spec_sections}
+
+%install
+mkdir -p %{{buildroot}}
+cp -a %{{staging_dir}}/. %{{buildroot}}/
+
+{main_files_section}
+
+%clean
+%changelog"#
+    )
+}
+
+/// The two rpmbuild defines that pin the build time and clamp file times to
+/// SOURCE_DATE_EPOCH; empty when no epoch is pinned.
+fn rpmbuild_epoch_defines(epoch: Option<u64>) -> &'static str {
+    match epoch {
+        Some(_) => " --define \"use_source_date_epoch_as_buildtime 1\" --define \"build_mtime_policy clamp_to_source_date_epoch\"",
+        None => "",
+    }
+}
+
+/// The rpmbuild line of the build script; it reads `$TMPDIR` and `$STAGING`.
+fn rpmbuild_command_line(arch: &str, epoch: Option<u64>) -> String {
+    let epoch_defines = rpmbuild_epoch_defines(epoch);
+    format!(
+        "rpmbuild --define \"_topdir $TMPDIR\" --define \"staging_dir $STAGING\" --define \"_arch {arch}\"{epoch_defines} --target {arch} -bb \"$TMPDIR/SPECS/package.spec\""
+    )
 }
 
 #[cfg(test)]
@@ -1488,5 +1555,134 @@ sdk:
             assert!(err.contains("provides"), "{err}");
             assert!(err.contains("empty"), "{err}");
         }
+    }
+
+    const PROOF_EPOCH: u64 = 1_700_000_000;
+    /// Older than `PROOF_EPOCH`, so the clamp must leave it alone.
+    const OLD_FILE_MTIME: u64 = 1_000_000_000;
+    /// Newer than `PROOF_EPOCH`, so the clamp must pull it back to the epoch.
+    const NEW_FILE_MTIME: u64 = PROOF_EPOCH + 1_000_000;
+
+    fn set_mtime(path: &std::path::Path, secs: u64) {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    fn run_bash(script: &str, source_date_epoch: u64) {
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .env("SOURCE_DATE_EPOCH", source_date_epoch.to_string())
+            .output()
+            .expect("bash must be runnable");
+        assert!(
+            out.status.success(),
+            "build failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Build the production spec for `staging` with the production rpmbuild line
+    /// and copy the one RPM it produces to `out`.
+    fn build_rpm(staging: &std::path::Path, out: &std::path::Path, epoch: Option<u64>) {
+        let script = gen_script_epoch(&bare_pkg(), Some(PROOF_EPOCH)).unwrap();
+        let spec = spec_of(&script);
+        let top = tempfile::tempdir().unwrap();
+        for dir in ["BUILD", "RPMS", "SOURCES", "SPECS", "SRPMS"] {
+            std::fs::create_dir_all(top.path().join(dir)).unwrap();
+        }
+        std::fs::write(top.path().join("SPECS/package.spec"), spec).unwrap();
+        let line = rpmbuild_command_line("aarch64", epoch);
+        run_bash(
+            &format!(
+                "set -e\nTMPDIR='{}'\nSTAGING='{}'\n{line}",
+                top.path().display(),
+                staging.display()
+            ),
+            PROOF_EPOCH,
+        );
+        let built = std::fs::read_dir(top.path().join("RPMS/aarch64"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|x| x == "rpm"))
+            .expect("rpmbuild produced no rpm");
+        // The build tree is dropped on return, so move the result out of it.
+        std::fs::copy(&built, out).unwrap();
+    }
+
+    fn rpm_query(rpm: &std::path::Path, qf: &str) -> String {
+        let out = std::process::Command::new("rpm")
+            .args(["-qp", "--qf", qf])
+            .arg(rpm)
+            .output()
+            .expect("rpm must be runnable");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    // Host RPM is 6.0.1 while production runs the SDK image's RPM 4.20.1; the two
+    // defines behave the same on both (checked by hand on 4.20.1), so the test
+    // proves the macros rather than one RPM release.
+    // Fails, never skips, when rpmbuild is missing: an early return would read as a pass.
+    #[test]
+    #[ignore = "Requires rpmbuild installed"]
+    fn reproducible_rpm_bytes_with_an_epoch() {
+        let staging = tempfile::tempdir().unwrap();
+        let payload = staging.path().join("usr/share/proof");
+        std::fs::create_dir_all(&payload).unwrap();
+        let old = payload.join("old.txt");
+        let new = payload.join("new.txt");
+        std::fs::write(&old, "old\n").unwrap();
+        std::fs::write(&new, "new\n").unwrap();
+        set_mtime(&old, OLD_FILE_MTIME);
+        set_mtime(&new, NEW_FILE_MTIME);
+
+        let out = tempfile::tempdir().unwrap();
+        let first = out.path().join("first.rpm");
+        let second = out.path().join("second.rpm");
+        build_rpm(staging.path(), &first, Some(PROOF_EPOCH));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        build_rpm(staging.path(), &second, Some(PROOF_EPOCH));
+
+        assert!(
+            std::fs::read(&first).unwrap() == std::fs::read(&second).unwrap(),
+            "RPMs differ with the epoch defines"
+        );
+        assert_eq!(
+            rpm_query(&first, "%{BUILDTIME}"),
+            PROOF_EPOCH.to_string(),
+            "build time must equal the epoch"
+        );
+        let times = rpm_query(&second, "[%{FILENAMES} %{FILEMTIMES}\\n]");
+        assert!(
+            times.contains(&format!("/usr/share/proof/new.txt {PROOF_EPOCH}\n")),
+            "newer file must be clamped to the epoch: {times}"
+        );
+        assert!(
+            times.contains(&format!("/usr/share/proof/old.txt {OLD_FILE_MTIME}\n")),
+            "older file must keep its recorded time: {times}"
+        );
+
+        // Without the two defines the build time follows the wall clock, so the
+        // identity assertion above is able to fail.
+        let plain_a = out.path().join("plain-a.rpm");
+        let plain_b = out.path().join("plain-b.rpm");
+        build_rpm(staging.path(), &plain_a, None);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        build_rpm(staging.path(), &plain_b, None);
+        assert!(
+            std::fs::read(&plain_a).unwrap() != std::fs::read(&plain_b).unwrap(),
+            "RPMs are identical even without the defines"
+        );
     }
 }
