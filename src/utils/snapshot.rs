@@ -476,7 +476,7 @@ fn pin_ignored_notice(config: &Config, src_dir: &Path, target: &str) -> Option<S
     ))
 }
 
-/// Print the [`pin_ignored_notice`] once per process. Returns true when it
+/// Print the `pin_ignored_notice` once per process. Returns true when it
 /// printed. Reads the lock file and the environment only and opens no
 /// connection, so a command that never resolves a pin, such as `ext fetch`,
 /// can announce an override without adding a snapshot request.

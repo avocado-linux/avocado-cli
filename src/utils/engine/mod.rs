@@ -98,7 +98,36 @@ fn program(tool: &str) -> (std::ffi::OsString, Option<&'static str>) {
             return (exe.into_os_string(), Some(SHIM_ARG));
         }
     }
-    (tool.into(), None)
+    (resolve_tool(tool, test_docker().as_deref()), None)
+}
+
+/// `tool` as spawned: the bare `docker` becomes `docker_override` when one is
+/// given, anything else is spawned as given. Production passes no override.
+fn resolve_tool(tool: &str, docker_override: Option<&std::path::Path>) -> std::ffi::OsString {
+    match docker_override {
+        Some(path) if tool == "docker" => path.into(),
+        _ => tool.into(),
+    }
+}
+
+/// Unit-test builds never reach a real daemon: `docker` is the recording fake
+/// in `tests/support`, with its call log in a per-process temp dir unless the
+/// test run names one in `FAKE_DOCKER_DIR`.
+#[cfg(test)]
+fn test_docker() -> Option<std::path::PathBuf> {
+    static LOG_DIR: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    LOG_DIR.get_or_init(|| {
+        if std::env::var_os("FAKE_DOCKER_DIR").is_none() {
+            // Kept for the life of the process; the fake writes into it.
+            std::env::set_var("FAKE_DOCKER_DIR", tempfile::tempdir().unwrap().keep());
+        }
+    });
+    Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-docker"))
+}
+
+#[cfg(not(test))]
+fn test_docker() -> Option<std::path::PathBuf> {
+    None
 }
 
 /// `tokio::process::Command` for a container tool. Use in place of
@@ -141,7 +170,7 @@ fn command_line_len<S: AsRef<str>>(argv: &[S]) -> usize {
 ///
 /// That script rides as `bash -c <script>` and runs to tens of kilobytes,
 /// more than a Windows command line can hold. With the built-in client the
-/// argv never has to be one: past [`COMMAND_LINE_BUDGET`] on Windows it is
+/// argv never has to be one: past `COMMAND_LINE_BUDGET` on Windows it is
 /// written to a temporary file and the child is started as
 /// `avocado __docker @<file>`; the script then travels in the Engine API
 /// request body, which has no such limit. Keep the returned file alive
@@ -992,11 +1021,53 @@ mod tests {
 
     #[test]
     fn only_the_bare_docker_tool_is_replaced() {
-        // Under `cfg(test)` nothing is rerouted, so this pins the half that
-        // matters for every fake-tool test: other tools are spawned as given.
-        for tool in ["docker", "podman", "/usr/bin/docker", "/tmp/x/fake-tool"] {
+        // Under `cfg(test)` the bare `docker` is the fake; every other tool
+        // is spawned as given, which fake-tool tests rely on.
+        for tool in ["podman", "/usr/bin/docker", "/tmp/x/fake-tool"] {
             assert_eq!(program(tool), (tool.into(), None));
         }
+    }
+
+    #[test]
+    fn under_test_docker_is_the_fake_by_absolute_path() {
+        let (prog, lead) = program("docker");
+        assert_eq!(lead, None);
+        let path = std::path::PathBuf::from(&prog);
+        assert!(path.is_absolute(), "{path:?}");
+        assert!(path.ends_with("tests/support/fake-docker"), "{path:?}");
+        assert_eq!(
+            path,
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-docker")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "fake-docker is not executable");
+        }
+        assert!(std::env::var_os("FAKE_DOCKER_DIR").is_some());
+    }
+
+    #[test]
+    fn without_the_test_override_docker_stays_bare() {
+        // `resolve_tool` is what the production path runs, with no override.
+        assert_eq!(
+            resolve_tool("docker", None),
+            std::ffi::OsString::from("docker")
+        );
+        assert_eq!(
+            resolve_tool("podman", None),
+            std::ffi::OsString::from("podman")
+        );
+        let fake = std::path::Path::new("/x/fake-docker");
+        assert_eq!(resolve_tool("docker", Some(fake)), fake.as_os_str());
+        assert_eq!(
+            resolve_tool("podman", Some(fake)),
+            std::ffi::OsString::from("podman")
+        );
+        // A non-test build's override is always absent.
+        #[cfg(not(test))]
+        assert!(test_docker().is_none());
     }
 
     #[test]

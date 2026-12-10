@@ -740,7 +740,7 @@ pub struct TargetLocks {
     ///
     /// `None` means "no writer has recorded a feed set for this target"; an empty
     /// vec means "a writer recorded that this target resolves no named feeds".
-    /// [`LockFile::merge_with`] needs the two apart: a writer that changes the
+    /// `LockFile::merge_with` needs the two apart: a writer that changes the
     /// record to an empty vec keeps it empty, so removing the last named feed
     /// from a config clears the record instead of having `save()` bring the old
     /// list back from disk. A writer that did not change the record takes the

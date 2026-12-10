@@ -5,4 +5,5 @@
 #![allow(dead_code)]
 
 pub mod commands;
+pub mod completion;
 pub mod utils;

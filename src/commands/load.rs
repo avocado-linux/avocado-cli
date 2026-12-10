@@ -196,6 +196,8 @@ fn import_archive(
 
     let config_dir = crate::utils::config::config_file_dir(config_path);
 
+    check_archive_shape(temp_path, config_path)?;
+
     // Create new Docker volume
     let volume_name = format!("avo-{}", uuid::Uuid::new_v4());
 
@@ -311,6 +313,7 @@ fn import_archive(
                 OutputLevel::Normal,
             );
         } else {
+            refuse_symlink_destination(config_path)?;
             fs::copy(&archive_yaml, config_path)
                 .with_context(|| format!("Failed to restore {}", config_path.display()))?;
         }
@@ -320,6 +323,7 @@ fn import_archive(
     let archive_avocado_dir = archive_config_dir.join(".avocado");
     if archive_avocado_dir.is_dir() {
         let dest_avocado_dir = config_dir.join(".avocado");
+        refuse_symlink_destination(&dest_avocado_dir)?;
         copy_dir_recursive(&archive_avocado_dir, &dest_avocado_dir)
             .with_context(|| "Failed to restore .avocado/ directory")?;
     }
@@ -351,13 +355,14 @@ fn import_archive(
                 OutputLevel::Normal,
             );
         } else {
+            refuse_symlink_destination(&dest_lockfile)?;
             fs::copy(&src, &dest_lockfile).with_context(|| "Failed to restore avocado.lock")?;
         }
     }
     // The canonical lock now lives at the top level; drop any legacy copy the
     // .avocado/ restore brought in so `load()` can't read a divergent file.
     let restored_legacy = LockFile::legacy_path(config_dir);
-    if restored_legacy.exists() {
+    if !is_symlink(&config_dir.join(".avocado")) && restored_legacy.exists() {
         let _ = fs::remove_file(&restored_legacy);
     }
 
@@ -380,7 +385,7 @@ fn import_archive(
 /// owners, hardlinks and special files as `save` wrote them.
 fn unpack_host_entries<R: Read>(archive: &mut tar::Archive<R>, temp_path: &Path) -> Result<bool> {
     let mut has_volume = false;
-    let mut dir_modes = Vec::new();
+    let mut dir_modes: Vec<(PathBuf, u32, PathBuf)> = Vec::new();
     for entry in archive
         .entries()
         .with_context(|| "Failed to extract archive (corrupted or not a valid tar.gz?)")?
@@ -392,34 +397,113 @@ fn unpack_host_entries<R: Read>(archive: &mut tar::Archive<R>, temp_path: &Path)
             has_volume = true;
             continue;
         }
+        // A `..`, root or prefix component would leave the extraction root;
+        // `unpack_in` skips such an entry without an error, so refuse it here.
+        if !path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            anyhow::bail!("Archive entry escapes the archive root: {}", path.display());
+        }
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_hard_link() {
+            let escapes = entry.link_name()?.is_some_and(|l| {
+                !l.components()
+                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+            });
+            if escapes {
+                anyhow::bail!(
+                    "Archive entry links outside the archive root: {}",
+                    path.display()
+                );
+            }
+        }
+        // The restore reads these directories with `read_dir`, which follows a
+        // symlink, so one of them as a symlink entry would pull whatever it
+        // points at into the project.
+        if entry_type.is_symlink() && is_restore_root(&path) {
+            anyhow::bail!(
+                "Archive entry is a symlink, not a directory: {}",
+                path.display()
+            );
+        }
         // As `Archive::unpack` does, a directory gets its mode only after its
         // children are written, so a read-only one does not refuse them.
-        if entry.header().entry_type().is_dir() {
-            if !path
-                .components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-            {
-                anyhow::bail!("Archive entry escapes the archive root: {}", path.display());
-            }
+        if entry_type.is_dir() {
             let dir = temp_path.join(&path);
-            fs::create_dir_all(&dir)?;
+            create_dir_below_root(temp_path, &path)?;
             if let Ok(mode) = entry.header().mode() {
-                dir_modes.push((dir, mode));
+                dir_modes.push((dir, mode, path));
             }
             continue;
         }
-        entry
+        let unpacked = entry
             .unpack_in(temp_path)
             .with_context(|| "Failed to extract archive (corrupted or not a valid tar.gz?)")?;
+        if !unpacked {
+            anyhow::bail!(
+                "Archive entry resolves outside the archive root: {}",
+                path.display()
+            );
+        }
     }
     #[cfg(unix)]
-    for (dir, mode) in dir_modes.iter().rev() {
+    for (dir, mode, entry) in dir_modes.iter().rev() {
         use std::os::unix::fs::PermissionsExt;
+        // A later entry may have replaced the directory with a symlink, which
+        // `set_permissions` would follow.
+        if fs::symlink_metadata(dir)?.file_type().is_symlink() {
+            anyhow::bail!(
+                "Archive entry resolves outside the archive root: {}",
+                entry.display()
+            );
+        }
         fs::set_permissions(dir, fs::Permissions::from_mode(*mode))?;
     }
     #[cfg(not(unix))]
     let _ = dir_modes;
     Ok(has_volume)
+}
+
+/// The archive directories `import_archive` restores from.
+fn is_restore_root(path: &Path) -> bool {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    matches!(
+        parts.join("/").to_ascii_lowercase().as_str(),
+        "avocado-state"
+            | "avocado-state/config"
+            | "avocado-state/src"
+            | "avocado-state/config/.avocado"
+    )
+}
+
+/// Create `rel` under `root` one component at a time, refusing any component
+/// that already exists as a symlink: following one could create directories
+/// anywhere the archive's own symlink points.
+fn create_dir_below_root(root: &Path, rel: &Path) -> Result<()> {
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => anyhow::bail!(
+                "Archive entry resolves outside the archive root: {}",
+                rel.display()
+            ),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&current)?,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Where `save` puts the volume's contents in the archive.
@@ -470,17 +554,106 @@ fn stream_volume_entries(input_path: &Path, out: impl Write) -> Result<()> {
     Ok(())
 }
 
-/// Recursively copy a directory tree.
+/// Refuse an archive that carries a symlink where the restore expects a file or
+/// a project-level name. Runs before the volume exists and before any project
+/// file is written, so a refusal leaves nothing half restored.
+fn check_archive_shape(temp_path: &Path, config_path: &Path) -> Result<()> {
+    let archive_config_dir = temp_path.join("avocado-state/config");
+    let config_filename = config_path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("avocado.yaml"));
+    if is_symlink(&archive_config_dir.join(config_filename)) {
+        anyhow::bail!("Archive entry is a symlink, not a file: avocado.yaml");
+    }
+    for lock in [
+        archive_config_dir.join("avocado.lock"),
+        archive_config_dir.join(".avocado").join("lock.json"),
+    ] {
+        if is_symlink(&lock) {
+            anyhow::bail!("Archive entry is a symlink, not a file: avocado.lock");
+        }
+    }
+    // The src restore runs last and recreates symlinks, so a symlink at one of
+    // these names would sit in the project for the next restore, or for the
+    // command that writes there, to write through.
+    let archive_src_dir = temp_path.join("avocado-state/src");
+    for name in [
+        config_filename,
+        std::ffi::OsStr::new(".avocado"),
+        std::ffi::OsStr::new("avocado.lock"),
+        std::ffi::OsStr::new(".avocado-state"),
+    ] {
+        if is_symlink(&archive_src_dir.join(name)) {
+            anyhow::bail!(
+                "Archive entry is a symlink, not a project file: {}",
+                name.to_string_lossy()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A destination the restore is about to write through. A symlink here was
+/// planted by an earlier restore or an earlier archive and points outside.
+fn refuse_symlink_destination(path: &Path) -> Result<()> {
+    if is_symlink(path) {
+        anyhow::bail!(
+            "Refusing to write through a symlink in the project: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Recursively copy a directory tree, recreating symlinks rather than
+/// following them.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    // `src` lives in the extraction directory, where a symlink can only come
+    // from the archive. Matching the restore root by name misses a differently
+    // cased entry on a case-insensitive filesystem, so check what is on disk.
+    if is_symlink(src) {
+        anyhow::bail!(
+            "Archive entry is a symlink, not a directory: {}",
+            src.display()
+        );
+    }
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let dst_path = dst.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_dir_recursive(&entry.path(), &dst_path)?;
+        if file_type.is_symlink() {
+            // Recreated, never followed: copying would pull the target's
+            // content (a host file, or a whole tree) into the project.
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(entry.path())?;
+                if fs::symlink_metadata(&dst_path).is_ok() {
+                    fs::remove_file(&dst_path)?;
+                }
+                std::os::unix::fs::symlink(target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            anyhow::bail!("Archive contains a symlink: {}", entry.path().display());
         } else {
-            fs::copy(entry.path(), &dst_path)?;
+            // The destination may be a symlink an earlier restore pass made
+            // from the archive; `create_dir_all` and `fs::copy` both follow
+            // it and would put the archive's bytes wherever it points.
+            if is_symlink(&dst_path) {
+                anyhow::bail!(
+                    "Refusing to write through a symlink from the archive: {}",
+                    dst_path.display()
+                );
+            }
+            if file_type.is_dir() {
+                copy_dir_recursive(&entry.path(), &dst_path)?;
+            } else {
+                fs::copy(entry.path(), &dst_path)?;
+            }
         }
     }
     Ok(())

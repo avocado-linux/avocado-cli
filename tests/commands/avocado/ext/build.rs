@@ -16,7 +16,7 @@ fn test_ext_build_missing_extension() {
 }
 
 #[test]
-fn test_ext_build_with_fixture_extension() {
+fn test_ext_build_without_install_fails_with_missing_lockfile_state() {
     let config_path = std::env::current_dir()
         .unwrap()
         .join("tests")
@@ -25,6 +25,16 @@ fn test_ext_build_with_fixture_extension() {
         .join("with-confext.yaml");
     let result =
         common::cli_with_config(&["ext", "build", "test-confext"], None, Some(&config_path));
-    // Should complete regardless of Docker availability
-    common::assert_command_completes(&result);
+    assert_eq!(
+        result.exit_code, 1,
+        "stdout: {}\nstderr: {}",
+        result.stdout, result.stderr
+    );
+    assert!(
+        result.stderr.contains(
+            "Error: No lockfile state for target 'qemux86-64'. Run 'avocado install' (or 'avocado runtime install -r default') first."
+        ),
+        "stderr: {}",
+        result.stderr
+    );
 }

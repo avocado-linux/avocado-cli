@@ -2,7 +2,7 @@
 
 Ensure you have the Avocado CLI set up and available in your path, (eg, ensure `which avocado` and `avocado --help` give expected output).
 
-If you do not have it installed, see [Installation](installation.md).
+If you do not have it installed, see [Install](../README.md#install).
 
 ## Running Tests
 

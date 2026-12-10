@@ -95,7 +95,7 @@ pub fn print_warning_above(message: &str) {
 /// swallow it.
 ///
 /// The three-way routing had been open-coded three times (here,
-/// [`crate::utils::container::print_failure_notice`], and
+/// `crate::utils::container::print_failure_notice`, and
 /// `commands/runtime/build.rs`), each copy re-deriving the same policy. This is
 /// the one implementation; [`warning_sink`] stays separate as the pure,
 /// testable statement of that policy.
@@ -219,7 +219,7 @@ fn stderr_notice_line(formatted: &str, json_requested: bool) -> Option<&str> {
     (!json_requested).then_some(formatted)
 }
 
-/// The warning severity of [`print_stderr_notice`], which documents the routing.
+/// The warning severity of `print_stderr_notice`, which documents the routing.
 pub fn print_warning_stderr(message: &str) {
     let _ = print_stderr_notice(&format!("\x1b[93m[WARNING]\x1b[0m {message}"));
 }

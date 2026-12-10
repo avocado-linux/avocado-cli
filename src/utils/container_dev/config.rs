@@ -4,7 +4,7 @@
 //! `runtimes.<name>.container_dev` block enables Container Dev Mode for that
 //! runtime; an absent block means the feature is off. A `container_dev` block
 //! placed anywhere other than under a runtime is not honored — only the typed
-//! [`RuntimeConfig::container_dev`] field enables the feature.
+//! `RuntimeConfig::container_dev` field enables the feature.
 
 use serde::{Deserialize, Serialize};
 

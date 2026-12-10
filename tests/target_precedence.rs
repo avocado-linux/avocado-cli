@@ -181,10 +181,6 @@ fn test_init_command_creates_default_target() {
 
     if !result.success {
         cleanup();
-        // Don't fail the test if it's just a cargo issue - focus on testing the config content
-        if result.stderr.contains("could not find `Cargo.toml`") {
-            return; // Skip this test in environments without proper Cargo setup
-        }
         panic!("Init command should succeed: {}", result.stderr);
     }
 

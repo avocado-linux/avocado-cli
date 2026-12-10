@@ -673,74 +673,6 @@ impl ComposedConfig {
             .map(|s| s.as_str())
             .unwrap_or(&self.config_path)
     }
-
-    /// Resolve a path relative to an extension's source directory.
-    ///
-    /// For extensions from remote/external sources, paths are resolved relative to
-    /// that extension's src_dir (or config directory if src_dir is not specified).
-    /// For extensions from the main config, paths resolve relative to the main src_dir.
-    ///
-    /// # Arguments
-    /// * `ext_name` - The name of the extension
-    /// * `path` - The path to resolve (may be relative or absolute)
-    ///
-    /// # Returns
-    /// The resolved absolute path
-    #[allow(dead_code)]
-    pub fn resolve_path_for_extension(&self, ext_name: &str, path: &str) -> PathBuf {
-        let target_path = Path::new(path);
-
-        // If it's already absolute, return as-is
-        if target_path.is_absolute() {
-            return target_path.to_path_buf();
-        }
-
-        // Get the source config path for this extension
-        let source_config = self.get_extension_source_config(ext_name);
-        let source_config_path = Path::new(source_config);
-
-        // Try to load the source config to get its src_dir
-        // This handles the case where the extension's config has its own src_dir
-        if let Ok(content) = fs::read_to_string(source_config_path) {
-            if let Ok(parsed) = Config::parse_config_value(source_config, &content) {
-                if let Ok(ext_config) = serde_yaml::from_value::<Config>(parsed) {
-                    // Use the extension's resolved src_dir
-                    if let Some(src_dir) = ext_config.get_resolved_src_dir(source_config) {
-                        return src_dir.join(target_path);
-                    }
-                }
-            }
-        }
-
-        // Fallback: resolve relative to the source config's directory
-        let config_dir = config_file_dir(source_config_path);
-        config_dir.join(target_path)
-    }
-
-    /// Get the src_dir for an extension.
-    ///
-    /// Returns the src_dir from the extension's source config, or the directory
-    /// containing that config file if src_dir is not specified.
-    #[allow(dead_code)]
-    pub fn get_extension_src_dir(&self, ext_name: &str) -> PathBuf {
-        let source_config = self.get_extension_source_config(ext_name);
-        let source_config_path = Path::new(source_config);
-        let config_dir = config_file_dir(source_config_path);
-
-        // Try to load the source config to get its src_dir
-        if let Ok(content) = fs::read_to_string(source_config_path) {
-            if let Ok(parsed) = Config::parse_config_value(source_config, &content) {
-                if let Ok(ext_config) = serde_yaml::from_value::<Config>(parsed) {
-                    if let Some(src_dir) = ext_config.get_resolved_src_dir(source_config) {
-                        return src_dir;
-                    }
-                }
-            }
-        }
-
-        // Fallback: use the config directory
-        config_dir.to_path_buf()
-    }
 }
 
 /// Configuration error type
@@ -748,9 +680,6 @@ impl ComposedConfig {
 pub enum ConfigError {
     #[error("Configuration file '{0}' not found")]
     FileNotFound(String),
-    #[error("Failed to parse configuration: {0}")]
-    #[allow(dead_code)]
-    ParseError(String),
     #[error("Validation error: {0}")]
     ValidationError(String),
     #[error("IO error: {0}")]
@@ -1384,7 +1313,7 @@ pub struct ImageConfig {
     ///     type: kab               # "kab" wraps the produced image with
     ///                             # kabtool; absent / "raw" keeps the
     ///                             # raw artifact.
-    ///     args: "-b -t kos.layer.basefs -v <ver> --tag <target>"
+    ///     args: `"-b -t kos.layer.basefs -v <ver> --tag <target>"`
     /// Read dynamically via `get_ext_image_type` / `get_ext_image_args`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<serde_yaml::Value>,
@@ -1482,7 +1411,7 @@ pub struct RubiconConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub analyzer: BTreeMap<String, RubiconBus>,
     /// What this CLI can't read, set aside at load (see
-    /// [`set_aside_unknown_rubicon`]): `rubicon.run.<name>` or
+    /// `set_aside_unknown_rubicon`): `rubicon.run.<name>` or
     /// `provision.<profile>.rubicon` → the step or key it doesn't know.
     /// Using one fails; loading a config that merely has one doesn't.
     #[serde(skip)]
@@ -2598,7 +2527,7 @@ impl Config {
 
     /// Resolve a runtime's `rootfs:` field to a concrete [`ImageConfig`].
     /// See [`Self::resolve_runtime_kernel`] for ref semantics.
-    #[allow(dead_code)] // Consumed by per-runtime layout work (Phase 1+).
+    #[cfg(test)]
     pub fn resolve_runtime_rootfs(&self, runtime_name: &str) -> Option<&ImageConfig> {
         let rt = self.runtimes.as_ref()?.get(runtime_name)?;
         match rt.rootfs.as_ref()? {
@@ -2635,9 +2564,9 @@ impl Config {
     /// Get merged configuration for any section type with target-specific overrides.
     ///
     /// This function implements the hierarchical merging pattern:
-    /// - Base section: [section_name]
-    /// - Target-specific: [section_name.<target>]
-    /// - For named sections: [section_type.name] + [section_type.name.<target>]
+    /// - Base section: `[section_name]`
+    /// - Target-specific: `[section_name.<target>]`
+    /// - For named sections: `[section_type.name]` + `[section_type.name.<target>]`
     ///
     /// # Arguments
     /// * `section_path` - The base section path (e.g., "sdk", "runtimes.prod", "extensions.avocado-dev")
@@ -4216,22 +4145,6 @@ impl Config {
         Some(current)
     }
 
-    /// Filter out target-specific subsections from a YAML value
-    #[allow(dead_code)] // Helper for merging system
-    fn filter_target_subsections(
-        &self,
-        mut value: serde_yaml::Value,
-        supported_targets: &[String],
-    ) -> serde_yaml::Value {
-        if let serde_yaml::Value::Mapping(ref mut map) = value {
-            // Remove any keys that match supported targets
-            for target in supported_targets {
-                map.remove(serde_yaml::Value::String(target.clone()));
-            }
-        }
-        value
-    }
-
     /// Merge two YAML values with the target value taking precedence
     #[allow(dead_code)] // Helper for merging system
     #[allow(clippy::only_used_in_recursion)] // Recursive merge function needs self parameter
@@ -4703,7 +4616,7 @@ impl Config {
     }
 
     /// Get merged provision configuration for a specific profile and target
-    #[allow(dead_code)] // Future API for command integration
+    #[cfg(test)]
     pub fn get_merged_provision_config(
         &self,
         profile_name: &str,
@@ -4792,7 +4705,7 @@ impl Config {
     /// Get merged section for nested paths (e.g., "extensions.name.packages", "runtimes.name.packages")
     /// For target-specific overrides, the target is inserted between base_path and nested_path:
     /// Base: [extensions.name.packages] + Target: [extensions.name.<target>.packages]
-    #[allow(dead_code)] // Future API for command integration
+    #[cfg(test)]
     pub fn get_merged_nested_section(
         &self,
         base_path: &str,
@@ -5364,7 +5277,7 @@ impl Config {
     ///
     /// The typed field above is the base document, so a `target-<name>`
     /// override of `var.hardware` is invisible to it. `var.encrypt` right next
-    /// to it is read through the resolved value (see [`var_encrypt_runtimes`]),
+    /// to it is read through the resolved value (see `var_encrypt_runtimes`),
     /// so reading this one unresolved silently drops a per-target `caam` and
     /// builds an initramfs that degrades to `auto` instead of failing closed.
     pub fn get_runtime_var_hardware_for_target(
@@ -5412,7 +5325,7 @@ impl Config {
 
     /// Load configuration from a YAML string
     /// Used primarily in tests
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn load_from_str(content: &str) -> Result<Self> {
         serde_yaml::from_str::<Config>(content)
             .with_context(|| "Failed to parse YAML configuration")
@@ -6380,7 +6293,7 @@ impl Config {
     }
 
     /// Get signing keys mapping (name -> keyid or global name)
-    #[allow(dead_code)] // Public API for future use
+    #[cfg(test)]
     pub fn get_signing_keys(&self) -> Option<&HashMap<String, String>> {
         self.signing_keys.as_ref()
     }
@@ -6396,7 +6309,7 @@ impl Config {
     }
 
     /// Get all signing key names
-    #[allow(dead_code)] // Public API for future use
+    #[cfg(test)]
     pub fn get_signing_key_names(&self) -> Vec<String> {
         self.signing_keys
             .as_ref()
@@ -7090,29 +7003,6 @@ impl Config {
         self.get_extensions_dir(config_path, target).join(ext_name)
     }
 
-    /// Get the container path expression for extensions directory
-    ///
-    /// Returns: `$AVOCADO_PREFIX/includes`
-    #[allow(dead_code)]
-    pub fn get_extensions_container_path() -> &'static str {
-        "$AVOCADO_PREFIX/includes"
-    }
-
-    /// Check if a remote extension is already installed
-    #[allow(dead_code)]
-    pub fn is_remote_extension_installed(
-        &self,
-        config_path: &str,
-        ext_name: &str,
-        target: &str,
-    ) -> bool {
-        let install_path = self.get_extension_install_path(config_path, ext_name, target);
-        // Check if the directory exists and contains an avocado.yaml
-        install_path.exists()
-            && (install_path.join("avocado.yaml").exists()
-                || install_path.join("avocado.yml").exists())
-    }
-
     /// Find an extension in the full dependency tree (local and external)
     /// This is a comprehensive search that looks through all runtime dependencies
     /// and their transitive extension dependencies
@@ -7461,7 +7351,7 @@ impl Config {
     /// Check if there are any compile sections defined (regardless of whether they have dependencies)
     ///
     /// This is used to determine if the target-sysroot should be installed.
-    /// The target-sysroot is needed whenever there's any sdk.compile.<name> section,
+    /// The target-sysroot is needed whenever there's any `sdk.compile.<name>` section,
     /// even if it doesn't define any dependencies.
     pub fn has_compile_sections(&self) -> bool {
         if let Some(sdk) = &self.sdk {
@@ -7810,6 +7700,7 @@ impl Config {
 
     /// Get target from configuration
     /// Returns the target if there's exactly one runtime configuration
+    #[cfg(test)]
     pub fn get_target(&self) -> Option<String> {
         let runtime = self.runtimes.as_ref()?;
 
@@ -7862,7 +7753,7 @@ impl Config {
 
     /// Get merged SDK configuration for a specific target.
     ///
-    /// This merges the base [sdk] section with the target-specific [sdk.<target>] section,
+    /// This merges the base `[sdk]` section with the target-specific `[sdk.<target>]` section,
     /// where target-specific values override base values.
     ///
     /// # Arguments
@@ -7917,7 +7808,7 @@ impl Config {
     ///
     /// # Returns
     /// Merged dependencies map or None if no dependencies are defined
-    #[allow(dead_code)] // Future API for other SDK commands
+    #[cfg(test)]
     pub fn get_merged_sdk_dependencies(
         &self,
         target: &str,
@@ -8176,7 +8067,7 @@ fn scope_contains(targets: Option<Vec<&str>>, target_key: Option<&str>, target: 
     }
 }
 
-/// [`scope_contains`] for the typed runtime config.
+/// `scope_contains` for the typed runtime config.
 pub fn runtime_in_scope(runtime: &RuntimeConfig, target: &str) -> bool {
     scope_contains(
         runtime
@@ -8188,7 +8079,7 @@ pub fn runtime_in_scope(runtime: &RuntimeConfig, target: &str) -> bool {
     )
 }
 
-/// [`scope_contains`] for a runtime node in the composed YAML.
+/// `scope_contains` for a runtime node in the composed YAML.
 pub fn runtime_value_in_scope(runtime: &serde_yaml::Value, target: &str) -> bool {
     scope_contains(
         runtime
@@ -8207,7 +8098,7 @@ pub fn runtime_value_declares_scope(runtime: &serde_yaml::Value) -> bool {
 }
 
 /// The targets a runtime declares, or None when it is unscoped. Same
-/// precedence as [`scope_contains`]; used for messages that name the scope.
+/// precedence as `scope_contains`; used for messages that name the scope.
 pub fn declared_runtime_scope(runtime: &RuntimeConfig) -> Option<Vec<String>> {
     runtime
         .targets
@@ -8223,7 +8114,7 @@ pub fn declared_runtime_scope(runtime: &RuntimeConfig) -> Option<Vec<String>> {
 ///
 /// A runtime whose only `target:` sits inside a `target-<t>:` override block is
 /// relevant just to the targets it names there - see
-/// [`declares_target_only_for_other_targets`], which exists because override
+/// `declares_target_only_for_other_targets`, which exists because override
 /// resolution has already stripped those blocks by the time the merged runtime
 /// is read here.
 ///

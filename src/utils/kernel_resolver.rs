@@ -175,7 +175,7 @@ fn kernel_version_cache() -> &'static KernelVersionCache {
 /// provider, or the recommend as unsatisfiable (which is the right outcome for
 /// a feature that isn't shipped on the chosen kernel).
 ///
-/// Cheap because it reuses [`get_available_kernel_versions`]'s cache; the
+/// Cheap because it reuses `get_available_kernel_versions`'s cache; the
 /// repoquery only runs the first time the resolver is asked.
 pub async fn off_kernel_dnf_excludes(
     params: &ResolveParams<'_>,

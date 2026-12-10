@@ -1,8 +1,8 @@
 //! `qemu-system-*` process management.
 //!
-//! Composes a complete command line from a [`manifest::Manifest`] and a
-//! [`state::VmPaths`], spawns it daemonized (via `setsid` + redirected
-//! stdio), records the pid, and surfaces a [`QemuHandle`] the lifecycle
+//! Composes a complete command line from a `manifest::Manifest` and a
+//! `state::VmPaths`, spawns it daemonized (via `setsid` + redirected
+//! stdio), records the pid, and surfaces a `QemuHandle` the lifecycle
 //! layer can stop later.
 
 use anyhow::{bail, Context, Result};

@@ -654,7 +654,7 @@ pub const ENV_PROFILE: &str = "AVOCADO_CONNECT_TOKEN";
 
 /// The config a command authenticates with. `AVOCADO_CONNECT_TOKEN`, when
 /// set, replaces the stored profiles (at `AVOCADO_CONNECT_URL`, else
-/// https://connect.peridio.com), as it does for feeds, so CI needs no
+/// <https://connect.peridio.com>), as it does for feeds, so CI needs no
 /// `credentials.json`. Commands that write profiles back read
 /// [`load_stored_config`] instead, so the env token is never saved.
 ///
@@ -767,31 +767,6 @@ impl ConnectClient {
             api_url: profile.api_url.clone(),
             token: profile.token.clone(),
         })
-    }
-
-    /// Verify auth by calling GET /api/me.
-    #[allow(dead_code)]
-    pub async fn get_me(&self) -> Result<MeResponse> {
-        let res = self
-            .http
-            .get(format!("{}/api/me", self.api_url))
-            .header("authorization", format!("Bearer {}", self.token))
-            .send()
-            .await
-            .context("Failed to connect to API")?;
-
-        if !res.status().is_success() {
-            anyhow::bail!("Auth check failed (HTTP {})", res.status());
-        }
-
-        let body: serde_json::Value = res.json().await?;
-        let user_val = body
-            .get("data")
-            .and_then(|d| d.get("user"))
-            .cloned()
-            .context("Response missing data.user")?;
-        let me: MeResponse = serde_json::from_value(user_val)?;
-        Ok(me)
     }
 
     /// Fetch full user info including organizations from GET /api/me.
@@ -1658,13 +1633,10 @@ struct DelegateKeyWrapper {
 #[allow(dead_code)]
 pub struct DelegateKeyData {
     pub keyid: String,
-    pub public_key_hex: String,
     pub status: String,
     pub key_type: String,
     #[serde(default)]
     pub user_id: Option<String>,
-    #[serde(default)]
-    pub staged_at: Option<String>,
     #[serde(default)]
     pub activated_at: Option<String>,
 }
@@ -1920,31 +1892,6 @@ impl ConnectClient {
 
         let resp: CommitWrapper = res.json().await?;
         Ok(resp.data)
-    }
-
-    /// Cancel a pending root promotion.
-    #[allow(dead_code)]
-    pub async fn cancel_promote_root(&self, org: &str) -> Result<()> {
-        let url = format!(
-            "{}/api/orgs/{}/trust/promote-root/pending",
-            self.api_url, org
-        );
-
-        let res = self
-            .http
-            .delete(&url)
-            .header("authorization", format!("Bearer {}", self.token))
-            .send()
-            .await
-            .context("Failed to cancel root promotion")?;
-
-        let status = res.status();
-        if !status.is_success() {
-            let body = res.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to cancel root promotion (HTTP {status}): {body}");
-        }
-
-        Ok(())
     }
 
     /// Rotate server signing key at Level 0/1 (no user action needed).

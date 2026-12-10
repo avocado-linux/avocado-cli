@@ -266,6 +266,51 @@ fn bind_source_reaches_engine(src_path: &Path) -> bool {
     vm_workspace().is_some_and(|ws| crate::utils::vm::share::translate_to_vm(src_path, &ws).is_ok())
 }
 
+/// `-v` values that expose the files of the registry key `key_name` (and only
+/// those) read-only under `/opt/signing-keys`. Empty for a key that is not in
+/// the registry, is not file-backed (PKCS#11), or whose files the engine cannot
+/// bind. The registry file itself and every other key stay out of the mount.
+fn signing_key_file_mounts(key_name: &str) -> Vec<String> {
+    let Ok(registry) = crate::utils::signing_keys::KeysRegistry::load() else {
+        return Vec::new();
+    };
+    let Some(entry) = registry.get_key(key_name) else {
+        return Vec::new();
+    };
+    if !crate::utils::signing_keys::is_file_uri(&entry.uri) {
+        return Vec::new();
+    }
+    let base = PathBuf::from(entry.uri.trim_start_matches("file://"));
+    let mut mounts = Vec::new();
+    for ext in ["key", "pub", "crt"] {
+        let file = base.with_extension(ext);
+        let Some(file_name) = file.file_name() else {
+            continue;
+        };
+        if !file.is_file() {
+            continue;
+        }
+        if !bind_source_reaches_engine(&file) {
+            crate::utils::output::print_warning(
+                &format!(
+                    "Signing key file {} is outside the folder shared with the avocado-vm, \
+                     so this run cannot use it. Set AVOCADO_SIGNING_KEYS_DIR to a folder \
+                     inside the shared workspace.",
+                    file.display()
+                ),
+                OutputLevel::Normal,
+            );
+            return Vec::new();
+        }
+        mounts.push(format!(
+            "{}:/opt/signing-keys/{}:ro",
+            translate_bind_for_vm(&file).display(),
+            file_name.to_string_lossy()
+        ));
+    }
+    mounts
+}
+
 /// Container paths where a git common dir may be mounted, besides the
 /// avocado-vm share. git needs the common dir at exactly the path it
 /// resolves, so the mount cannot be moved somewhere safe. A list of paths to
@@ -366,6 +411,11 @@ fn remote_git_warning(src: &Path) -> Option<String> {
     }
 }
 
+/// Directory the kernel exposes its binfmt_misc handlers in. Tests point this at
+/// a directory they control, so a cross-architecture test does not depend on
+/// whether the machine it runs on has registered QEMU.
+pub const BINFMT_DIR_ENV: &str = "AVOCADO_BINFMT_MISC_DIR";
+
 /// Ensure QEMU binfmt_misc is registered for cross-architecture container emulation.
 ///
 /// When `--sdk-arch` specifies an architecture different from the host, Docker needs
@@ -373,7 +423,7 @@ fn remote_git_warning(src: &Path) -> Option<String> {
 /// Docker Desktop (macOS/Windows) ships this pre-configured, but on Linux with
 /// Docker Engine the handlers must be registered explicitly.
 ///
-/// This function checks `/proc/sys/fs/binfmt_misc/` for the required handler and,
+/// This function checks `/proc/sys/fs/binfmt_misc/` (or `$AVOCADO_BINFMT_MISC_DIR`) for the required handler and,
 /// if missing, attempts to register it via the `tonistiigi/binfmt` image.
 pub async fn ensure_cross_arch_emulation(container_tool: &str, sdk_arch: &str) -> Result<()> {
     let host_arch = std::env::consts::ARCH; // e.g. "x86_64", "aarch64"
@@ -395,8 +445,11 @@ pub async fn ensure_cross_arch_emulation(container_tool: &str, sdk_arch: &str) -
 
     // Check if binfmt_misc handler is already registered
     let binfmt_name = format!("qemu-{target_arch}");
-    let binfmt_path = format!("/proc/sys/fs/binfmt_misc/{binfmt_name}");
-    if Path::new(&binfmt_path).exists() {
+    let binfmt_dir = std::env::var_os(BINFMT_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/proc/sys/fs/binfmt_misc"));
+    let binfmt_path = binfmt_dir.join(&binfmt_name);
+    if binfmt_path.exists() {
         return Ok(());
     }
 
@@ -439,12 +492,13 @@ pub async fn ensure_cross_arch_emulation(container_tool: &str, sdk_arch: &str) -
     }
 
     // Verify the handler is now present
-    if !Path::new(&binfmt_path).exists() {
+    if !binfmt_path.exists() {
         return Err(anyhow::anyhow!(
             "QEMU binfmt handler registration appeared to succeed but \
-             {binfmt_path} was not created.\n\
+             {} was not created.\n\
              Please register manually:\n\n  \
-             {container_tool} run --privileged --rm tonistiigi/binfmt --install {docker_arch}\n"
+             {container_tool} run --privileged --rm tonistiigi/binfmt --install {docker_arch}\n",
+            binfmt_path.display()
         ));
     }
 
@@ -2871,37 +2925,25 @@ impl SdkContainer {
             ));
         }
 
-        // Mount signing keys directory if it exists (read-only for security)
-        let signing_keys_env =
-            if let Ok(signing_keys_dir) = crate::utils::signing_keys::get_signing_keys_dir() {
-                if signing_keys_dir.exists() && !bind_source_reaches_engine(&signing_keys_dir) {
-                    // A Windows path the avocado-vm cannot see is not a
-                    // bind source the engine accepts; the run would die on
-                    // "invalid volume specification" before it starts.
-                    crate::utils::output::print_warning(
-                        &format!(
-                            "Signing keys in {} are outside the folder shared with the \
-                             avocado-vm, so this run cannot use them. Set \
-                             AVOCADO_SIGNING_KEYS_DIR to a folder inside the shared workspace.",
-                            signing_keys_dir.display()
-                        ),
-                        OutputLevel::Normal,
-                    );
+        // Mount only the key files of the key this step signs with, read-only.
+        // A step without a signing key mounts no key material: whatever runs in
+        // the container (package scripts, build hooks) can read what is mounted.
+        let signing_keys_env = match config.signing_key_name.as_deref() {
+            Some(key_name) => {
+                let mounts = signing_key_file_mounts(key_name);
+                if mounts.is_empty() {
                     None
-                } else if signing_keys_dir.exists() {
-                    container_cmd.push("-v".to_string());
-                    container_cmd.push(format!(
-                        "{}:/opt/signing-keys:ro",
-                        translate_bind_for_vm(&signing_keys_dir).display()
-                    ));
+                } else {
+                    for mount in mounts {
+                        container_cmd.push("-v".to_string());
+                        container_cmd.push(mount);
+                    }
                     // Return environment variable so container knows where keys are mounted
                     Some("/opt/signing-keys".to_string())
-                } else {
-                    None
                 }
-            } else {
-                None
-            };
+            }
+            None => None,
+        };
 
         // Mount extension source paths for bindfs
         // Each extension path is mounted at /mnt/ext/<ext_name> and will be bindfs'd

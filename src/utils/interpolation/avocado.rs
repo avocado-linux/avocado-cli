@@ -367,7 +367,7 @@ impl AvocadoContext {
 /// * `context` - Optional avocado context with pre-resolved values from main config
 ///
 /// # Returns
-/// Result with Option<String> - Some(value) if available, None to leave template as-is
+/// Result with `Option<String>` - Some(value) if available, None to leave template as-is
 ///
 /// # Examples
 /// ```

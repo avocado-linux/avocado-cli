@@ -744,7 +744,7 @@ impl RuntimeInstallCommand {
                 // `sdk dnf` / `ext dnf` / `runtime dnf` are the interactive path.
                 let yes = "-y";
                 let dnf_args_str = if let Some(args) = &self.dnf_args {
-                    format!(" {} ", args.join(" "))
+                    format!(" {} ", crate::utils::shell::join_argv(args))
                 } else {
                     String::new()
                 };

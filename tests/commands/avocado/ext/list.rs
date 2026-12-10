@@ -13,8 +13,16 @@ fn test_short_help() {
 }
 
 #[test]
-fn test_ext_list() {
+fn test_ext_list_with_no_extensions_reports_zero() {
     let result = common::run_cli_in_temp_with_config(&["ext", "list"]);
-    // Should complete regardless of whether extensions exist
-    common::assert_command_completes(&result);
+    assert_eq!(
+        result.exit_code, 0,
+        "stdout: {}\nstderr: {}",
+        result.stdout, result.stderr
+    );
+    assert!(
+        result.stdout.contains("Listed 0 extension(s)."),
+        "stdout: {}",
+        result.stdout
+    );
 }

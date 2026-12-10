@@ -89,6 +89,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   built by an earlier CLI cannot stream to a device running that avocadoctl.
 
 ### Fixed
+- **`avocado upgrade` fails with a non-zero exit and says why.** A lookup,
+  download, checksum or apply failure now exits 1 with the cause. A release
+  with no pre-built binary for the target or no `.sha256` asset, or a tag that
+  does not exist, is an error too; it used to print a message and exit 0. The
+  archive's sha256 is checked against the published `.sha256` before the
+  executable is replaced, a rollback copy is kept and restored if the new
+  binary fails `--version`, and a stalled download times out.
+- **`ext ... --runtime` rejects an undefined runtime.** `avocado ext install`,
+  `build`, `checkout`, `dnf`, `clean`, `image` and `package` with `--runtime X`
+  exit non-zero naming `X` and the available runtimes, instead of silently
+  using the legacy layout.
+- **`avocado connect upload` refuses a deploy option without a cohort.**
+  `--deploy-name`, `--deploy-tag` or `--deploy-activate` without
+  `--deploy-cohort` is refused before any request: it exits non-zero and names
+  `--deploy-cohort`.
+- **`avocado sign` honors `--no-stamps` and `--sdk-arch`.** The shortcut now
+  forwards both flags like `avocado runtime sign`.
+- **`avocado load` refuses archive entries that escape the extraction root.**
+  Symlinked ancestors, `../` components and hardlinks that climb out fail with
+  the entry named, and symlinks are recreated instead of followed.
+- **SDK containers mount only the signing key a step uses.** The whole
+  signing-keys directory is no longer mounted; a signing step gets its own
+  key's files, read-only.
+- **A panicking scheduler task fails `build` and `install`.** The run exits
+  with an error instead of hanging.
 - **Signing out of the default Connect profile no longer leaves you signed
   out after signing in again.** `connect auth logout` of the default profile
   makes the first remaining profile by name the default, and says which

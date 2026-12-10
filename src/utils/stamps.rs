@@ -133,7 +133,7 @@ pub const SYSROOT_POST_INSTALL: &str = "kernel-module-deps-1";
 /// Input hashes that determine if a stamp is stale
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StampInputs {
-    /// Hash of the relevant config section (e.g., sdk.dependencies, ext.<name>.dependencies)
+    /// Hash of the relevant config section (e.g., sdk.dependencies, ext.`<name>`.dependencies)
     pub config_hash: String,
     /// Hash of the declared package list from config
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -628,14 +628,14 @@ impl StampRequirement {
         Self::new(StampCommand::Build, StampComponent::Runtime, Some(name))
     }
 
-    /// Runtime sign requirement (used in tests and for API completeness)
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Runtime sign requirement (used in tests)
+    #[cfg(test)]
     pub fn runtime_sign(name: &str) -> Self {
         Self::new(StampCommand::Sign, StampComponent::Runtime, Some(name))
     }
 
-    /// Runtime provision requirement (used in tests and for API completeness)
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Runtime provision requirement (used in tests)
+    #[cfg(test)]
     pub fn runtime_provision(name: &str) -> Self {
         Self::new(StampCommand::Provision, StampComponent::Runtime, Some(name))
     }
@@ -740,7 +740,7 @@ impl StampRequirement {
     ///
     /// For SDK stamps with a specific host architecture (from --runs-on), the fix
     /// command will suggest running on the remote to install the SDK for that arch.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn fix_command(&self) -> String {
         self.fix_command_with_remote(None)
     }
@@ -806,12 +806,8 @@ impl fmt::Display for StampRequirement {
 pub enum StampStatus {
     /// Stamp exists and is current (stamp data available for future caching/logging)
     Current(#[allow(unused)] Stamp),
-    /// Stamp exists but is stale (inputs changed) - stamp data for future caching
-    Stale {
-        #[allow(unused)]
-        stamp: Stamp,
-        reason: String,
-    },
+    /// Stamp exists but is stale (inputs changed)
+    Stale { reason: String },
     /// Stamp does not exist
     Missing,
     /// Stamp exists but its JSON does not parse. Kept apart from `Missing`
@@ -1130,7 +1126,7 @@ impl StampValidationError {
         serde_json::json!({ "event": "error", "message": self.to_string() })
     }
 
-    /// Print the error with formatted [ERROR]/[INFO] tags matching CLI output style,
+    /// Print the error with formatted `[ERROR]`/`[INFO]` tags matching CLI output style,
     /// then exit with a non-zero status code.
     pub fn print_and_exit(&self) -> ! {
         use crate::utils::output::{print_error, print_info, print_warning, OutputLevel};
@@ -1731,7 +1727,7 @@ pub fn compute_compile_deps_input_hash(
 ///
 /// - the `sdk.compile.<section>` node itself
 /// - the bytes of `script`, the compile script that runs (resolved for the
-///   target), found the way [`fold_package_scripts`] finds it
+///   target), found the way `fold_package_scripts` finds it
 /// - the `package_files` tree and `source` of every extension in `exts`. The
 ///   lists are the only declared record of the sources a compile script reads
 ///   (see [`sdk_compile_inputs_are_complete`])
@@ -1905,7 +1901,7 @@ fn compile_script_root<'a>(
 }
 
 /// Digest of the lockfile pins of one sysroot of `target`, the same digest the
-/// sysroot install stamps record ([`package_list_hash`]). The SDK and
+/// sysroot install stamps record (`package_list_hash`). The SDK and
 /// compile-deps stamps hash only config, so a re-pin moves neither of them.
 /// A compile section folds this instead, so it runs again against the new
 /// toolchain or libraries.
@@ -3938,23 +3934,6 @@ pub fn validate_stamps_parsed(
     validation
 }
 
-/// Generate shell script to compute package list hash
-/// (For future caching/staleness detection based on installed packages)
-#[allow(unused)]
-pub fn generate_package_hash_script(installroot: &str) -> String {
-    format!(
-        r#"rpm --root={installroot} -qa --queryformat '%{{NAME}}-%{{VERSION}}-%{{RELEASE}}\n' 2>/dev/null | LC_ALL=C sort | sha256sum | cut -d' ' -f1"#
-    )
-}
-
-/// Generate shell script to check if stamp exists
-/// (For future quick existence checks without reading full content)
-#[allow(unused)]
-pub fn generate_stamp_exists_script(req: &StampRequirement) -> String {
-    let stamp_path = req.relative_path();
-    format!(r#"test -f "$AVOCADO_PREFIX/.stamps/{stamp_path}""#)
-}
-
 use crate::utils::config::RuntimeExtDep;
 
 /// Resolve required stamps for a command based on component type and dependencies
@@ -4157,7 +4136,7 @@ pub fn validate_stamp(
                             } else {
                                 "config hash mismatch".to_string()
                             };
-                            StampStatus::Stale { stamp, reason }
+                            StampStatus::Stale { reason }
                         }
                     } else {
                         // No inputs to check, assume current

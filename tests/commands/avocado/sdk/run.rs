@@ -20,23 +20,40 @@ fn test_sdk_run_echo() {
         .join("fixtures")
         .join("configs")
         .join("minimal.yaml");
-    // The fixture points at a placeholder SDK image, so the container cannot run
-    // in CI. Before ENG-2352, `sdk run` swallowed a failed container command and
-    // exited 0, so asserting success passed falsely. `sdk run` now exits non-zero
-    // on a failed command, so assert only that the CLI runs to completion.
     let result = common::cli_with_config(
         &["sdk", "run", "--", "echo", "test"],
         None,
         Some(&config_path),
     );
-    common::assert_command_completes(&result);
+    assert_eq!(
+        result.exit_code, 0,
+        "stdout: {}\nstderr: {}",
+        result.stdout, result.stderr
+    );
+    assert!(
+        result
+            .stdout
+            .contains("SDK command completed successfully."),
+        "stdout: {}",
+        result.stdout
+    );
 }
 
 #[test]
-fn test_sdk_run_simple_command() {
+fn test_sdk_run_without_config_fails() {
     let result = common::run_cli_in_temp(&["sdk", "run", "-c", "true"]);
-    // May fail due to container access, but should complete
-    common::assert_command_completes(&result);
+    assert_eq!(
+        result.exit_code, 1,
+        "stdout: {}\nstderr: {}",
+        result.stdout, result.stderr
+    );
+    assert!(
+        result
+            .stderr
+            .contains("Failed to load config from avocado.yaml"),
+        "stderr: {}",
+        result.stderr
+    );
 }
 
 /// A typo'd `-r` must be rejected through the CLI entry path, before any
@@ -78,8 +95,18 @@ fn test_sdk_run_accepts_aliased_runtime() {
         None,
         Some(&config_path),
     );
-    // It may still fail for container reasons, but it must not be rejected as an
-    // unknown runtime.
+    assert_eq!(
+        result.exit_code, 0,
+        "stdout: {}\nstderr: {}",
+        result.stdout, result.stderr
+    );
+    assert!(
+        result
+            .stdout
+            .contains("SDK command completed successfully."),
+        "stdout: {}",
+        result.stdout
+    );
     assert!(
         !result.stderr.contains("not found in configuration"),
         "aliased runtime was wrongly rejected. stderr: {}",

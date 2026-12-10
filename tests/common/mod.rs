@@ -1,8 +1,10 @@
 #![allow(dead_code)] // Test utilities - some functions may not be used in all tests
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub mod fake_engine;
+use fake_engine::FakeEngine;
 
 #[derive(Debug)]
 pub struct TestResult {
@@ -12,74 +14,59 @@ pub struct TestResult {
     pub exit_code: i32,
 }
 
-/// Get the appropriate command for the CLI (Rust only)
-fn get_cli_command() -> (String, Vec<String>) {
-    // Always use Rust CLI via cargo
-    (
-        "cargo".to_string(),
-        vec!["run".to_string(), "--".to_string()],
-    )
-}
-
-/// Execute the CLI with the given arguments and configuration
+/// Execute the CLI binary with the given arguments.
+///
+/// The child runs with a real working directory (`working_dir`, or a fresh
+/// tempdir seeded with the repo's avocado.yaml), so state it writes there,
+/// such as `.avocado-state`, never lands in the crate root. Its container
+/// engine is the recording fake from tests/support, and HOME, XDG_* and TMPDIR
+/// sit inside a throwaway directory.
 fn execute_cli(args: &[&str], working_dir: Option<&Path>) -> TestResult {
-    let (base_cmd, base_args) = get_cli_command();
+    let engine = FakeEngine::new();
+    let own_dir;
+    let cwd: &Path = match working_dir {
+        Some(dir) => dir,
+        None => {
+            own_dir = tempfile::tempdir().expect("create test working directory");
+            std::fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("avocado.yaml"),
+                own_dir.path().join("avocado.yaml"),
+            )
+            .expect("seed avocado.yaml into the test working directory");
+            own_dir.path()
+        }
+    };
 
-    // Create a shell script that sets up a clean environment and runs the CLI
-    let env_script = format!(
-        r#"#!/bin/bash
-# Clear AVOCADO_TARGET to ensure clean state
-unset AVOCADO_TARGET
-# Set AVOCADO_TARGET only if it was explicitly set in the test
-if [ -n "$TEST_AVOCADO_TARGET" ]; then
-    export AVOCADO_TARGET="$TEST_AVOCADO_TARGET"
-fi
-# Run the CLI command
-{} {} {}
-"#,
-        base_cmd,
-        base_args.join(" "),
-        args.join(" ")
-    );
+    let mut cmd = engine.command(env!("CARGO_BIN_EXE_avocado"), args);
+    cmd.current_dir(cwd);
 
-    let mut cmd = Command::new("bash");
-    cmd.arg("-c");
-    cmd.arg(env_script);
-
-    if let Some(dir) = working_dir {
-        cmd.current_dir(dir);
-    }
-
-    // Start with a clean environment and only add what we need
-    cmd.env_clear();
-
-    // Add essential environment variables
-    for (key, value) in std::env::vars() {
-        match key.as_str() {
-            "PATH" | "HOME" | "USER" | "SHELL" | "TERM" | "CARGO_TARGET_DIR"
-            | "CARGO_MANIFEST_DIR" | "CARGO_PKG_NAME" | "CARGO_PKG_VERSION" | "RUST_BACKTRACE"
-            | "RUSTC" | "RUSTUP_HOME" | "CARGO_HOME" => {
-                cmd.env(key, value);
-            }
-            "AVOCADO_TARGET" => {
-                // Pass through as TEST_AVOCADO_TARGET so the script can decide whether to use it
-                cmd.env("TEST_AVOCADO_TARGET", value);
-            }
-            _ if key.starts_with("CARGO_") || key.starts_with("RUST_") => {
-                cmd.env(key, value);
-            }
-            _ => {} // Skip other environment variables to prevent pollution
+    // Keep what FakeEngine set, drop the rest of the parent environment, and
+    // pass through only what the binary needs to run.
+    let mut keep: Vec<(std::ffi::OsString, std::ffi::OsString)> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| v.map(|v| (k.to_os_string(), v.to_os_string())))
+        .collect();
+    for key in ["USER", "SHELL", "TERM", "RUST_BACKTRACE", "AVOCADO_TARGET"] {
+        if let Some(value) = std::env::var_os(key) {
+            keep.push((key.into(), value));
         }
     }
+    cmd.env_clear();
+    cmd.envs(keep);
 
-    let output = cmd.output().expect("Failed to execute command");
-
-    TestResult {
+    let output = cmd.output().expect("Failed to execute the avocado binary");
+    let result = TestResult {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
         exit_code: output.status.code().unwrap_or(-1),
-    }
+    };
+    assert_ne!(
+        result.exit_code, -1,
+        "avocado {args:?} died without an exit code (signal)\nStdout: {}\nStderr: {}",
+        result.stdout, result.stderr
+    );
+    result
 }
 
 /// Insert config flag after the subcommand(s)
@@ -112,8 +99,7 @@ fn insert_config_flag(args: &[&str], config_path: &str) -> Vec<String> {
 
 /// Get the path to the minimal.yaml config file
 fn get_minimal_config_path() -> PathBuf {
-    std::env::current_dir()
-        .expect("Failed to get current directory")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
         .join("configs")
@@ -168,9 +154,6 @@ fn run_cli_core(
     if let Some(ref temp_dir) = temp_dir_path {
         std::fs::remove_dir_all(temp_dir).ok();
     }
-
-    // Clean up docker volumes
-    cleanup_docker_volumes();
 
     result
 }
@@ -241,32 +224,32 @@ pub fn cli_with_config(
 // Assertion helpers
 
 fn assert_command_succeeds(result: &TestResult) {
-    if !result.success {
-        eprintln!("Command failed with exit code {}", result.exit_code);
-        eprintln!("Stdout: {}", result.stdout);
-        eprintln!("Stderr: {}", result.stderr);
-    }
-    assert!(result.success);
+    assert!(
+        result.success,
+        "Command failed with exit code {}\nStdout: {}\nStderr: {}",
+        result.exit_code, result.stdout, result.stderr
+    );
 }
 
 fn assert_command_fails(result: &TestResult) {
-    if result.success {
-        eprintln!("Command unexpectedly succeeded");
-        eprintln!("Stdout: {}", result.stdout);
-        eprintln!("Stderr: {}", result.stderr);
-    }
-    assert!(!result.success);
+    assert!(
+        !result.success,
+        "Command unexpectedly succeeded\nStdout: {}\nStderr: {}",
+        result.stdout, result.stderr
+    );
+    assert_ne!(
+        result.exit_code, -1,
+        "Command died without an exit code\nStdout: {}\nStderr: {}",
+        result.stdout, result.stderr
+    );
 }
 
 fn assert_non_empty_output(result: &TestResult) {
     assert!(
         !result.stdout.is_empty() || !result.stderr.is_empty(),
-        "Expected non-empty response text, but both stdout and stderr were empty"
+        "Expected non-empty response text, but both stdout and stderr were empty (exit code {})",
+        result.exit_code
     );
-}
-
-pub fn assert_command_completes(result: &TestResult) {
-    assert!(result.exit_code >= 0);
 }
 
 pub fn assert_cmd(args: &[&str], temp_dir: Option<&Path>, config: Option<&Path>) {
@@ -306,21 +289,4 @@ pub fn create_temp_dir() -> PathBuf {
 #[allow(dead_code)]
 pub fn cleanup_temp_dir(temp_dir: &Path) {
     std::fs::remove_dir_all(temp_dir).ok();
-}
-
-/// Clean up docker volumes created during tests
-fn cleanup_docker_volumes() {
-    let output = Command::new("docker")
-        .arg("volume")
-        .arg("prune")
-        .arg("--force")
-        .output()
-        .expect("Failed to execute docker volume prune");
-
-    if !output.status.success() {
-        eprintln!(
-            "Failed to clean up docker volumes: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 }
