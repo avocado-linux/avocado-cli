@@ -283,6 +283,39 @@ impl SdkPackageCommand {
     fn generate_description(name: &str) -> String {
         format!("Compiled SDK package for {name}")
     }
+    /// Build the RunConfig for the packaging step. `SOURCE_DATE_EPOCH` is
+    /// exported to the container only when the project sets one, so projects
+    /// without an epoch keep the same RunConfig (no env_vars) as before.
+    fn build_package_run_config(
+        &self,
+        config: &Config,
+        container_image: &str,
+        target: &str,
+        command: String,
+    ) -> RunConfig {
+        let mut env_vars = HashMap::new();
+        crate::utils::container::inject_source_date_epoch(&mut env_vars, config.source_date_epoch);
+
+        RunConfig {
+            container_image: container_image.to_string(),
+            target: target.to_string(),
+            command,
+            verbose: self.verbose,
+            source_environment: true,
+            interactive: false,
+            repo_url: config.get_sdk_repo_url(),
+            repo_release: config.get_sdk_repo_release(),
+            container_args: config.merge_sdk_container_args(self.container_args.as_ref()),
+            dnf_args: self.dnf_args.clone(),
+            sdk_arch: self.sdk_arch.clone(),
+            env_vars: if env_vars.is_empty() {
+                None
+            } else {
+                Some(env_vars)
+            },
+            ..Default::default()
+        }
+    }
 
     /// Create all RPM packages in the SDK container.
     async fn create_rpm_packages_in_container(
@@ -295,8 +328,6 @@ impl SdkPackageCommand {
         let container_image = config
             .get_sdk_image()
             .ok_or_else(|| anyhow::anyhow!("No SDK container image specified in configuration."))?;
-
-        let merged_container_args = config.merge_sdk_container_args(self.container_args.as_ref());
 
         let cwd = std::env::current_dir().context("Failed to get current directory")?;
         let volume_manager =
@@ -315,20 +346,8 @@ impl SdkPackageCommand {
         }
 
         let container_helper = SdkContainer::new();
-        let run_config = RunConfig {
-            container_image: container_image.to_string(),
-            target: target.to_string(),
-            command: rpm_build_script,
-            verbose: self.verbose,
-            source_environment: true,
-            interactive: false,
-            repo_url: config.get_sdk_repo_url(),
-            repo_release: config.get_sdk_repo_release(),
-            container_args: merged_container_args,
-            dnf_args: self.dnf_args.clone(),
-            sdk_arch: self.sdk_arch.clone(),
-            ..Default::default()
-        };
+        let run_config =
+            self.build_package_run_config(config, container_image, target, rpm_build_script);
 
         let success = container_helper.run_in_container(run_config).await?;
         if !success {
@@ -789,6 +808,32 @@ fn escape_spec_percent(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_config_for(yaml: &str) -> RunConfig {
+        let config = crate::utils::config::Config::load_from_yaml_str(yaml).unwrap();
+        make_cmd().build_package_run_config(&config, "sdk:image", "qemux86-64", "true".to_string())
+    }
+
+    #[test]
+    fn epoch_env_some_sets_source_date_epoch() {
+        let rc = run_config_for("source_date_epoch: 1700000000\nextensions: {}\n");
+        let env = rc.env_vars.expect("env_vars set when epoch is configured");
+        assert_eq!(
+            env.get("SOURCE_DATE_EPOCH").map(String::as_str),
+            Some("1700000000")
+        );
+    }
+
+    #[test]
+    fn epoch_env_none_has_no_source_date_epoch() {
+        let rc = run_config_for("extensions: {}\n");
+        let has_key = rc
+            .env_vars
+            .as_ref()
+            .is_some_and(|e| e.contains_key("SOURCE_DATE_EPOCH"));
+        assert!(!has_key);
+        assert!(rc.env_vars.is_none());
+    }
 
     fn make_cmd() -> SdkPackageCommand {
         SdkPackageCommand::new(
