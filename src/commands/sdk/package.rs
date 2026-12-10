@@ -522,7 +522,7 @@ impl SdkPackageCommand {
         let install_script_escaped = install_script.replace('\'', "'\\''");
 
         // With a pinned epoch, rpmbuild clamps the build time and file mtimes to
-        // SOURCE_DATE_EPOCH, and the script verifies the build time it recorded.
+        // SOURCE_DATE_EPOCH, and the script verifies the build time and file times it recorded.
         let buildtime_check = match epoch {
             Some(e) => format!(
                 r#"
@@ -534,6 +534,12 @@ for rpm_path in "$TMPDIR"/RPMS/*/*.rpm; do
         echo "ERROR: $(basename "$rpm_path"): expected build time $EXPECTED_BUILDTIME, found $FOUND_BUILDTIME" >&2
         exit 1
     fi
+    for FILE_MTIME in $(rpm -qp --qf '[%{{FILEMTIMES}}\n]' "$rpm_path"); do
+        if [ "$FILE_MTIME" -gt "$EXPECTED_BUILDTIME" ]; then
+            echo "ERROR: $(basename "$rpm_path"): file time $FILE_MTIME is later than $EXPECTED_BUILDTIME" >&2
+            exit 1
+        fi
+    done
 done
 # END buildtime check
 "#
@@ -855,11 +861,13 @@ cp -a %{{staging_dir}}/. %{{buildroot}}/
     )
 }
 
-/// The two rpmbuild defines that pin the build time and clamp file times to
-/// SOURCE_DATE_EPOCH; empty when no epoch is pinned.
+/// The rpmbuild defines that pin the build time and clamp file times to
+/// SOURCE_DATE_EPOCH; empty when no epoch is pinned. RPM 4.19 (the 2024 SDK)
+/// reads `clamp_mtime_to_source_date_epoch` and ignores `build_mtime_policy`;
+/// 4.20+ is the reverse, so both are passed.
 fn rpmbuild_epoch_defines(epoch: Option<u64>) -> &'static str {
     match epoch {
-        Some(_) => " --define \"use_source_date_epoch_as_buildtime 1\" --define \"build_mtime_policy clamp_to_source_date_epoch\"",
+        Some(_) => " --define \"use_source_date_epoch_as_buildtime 1\" --define \"build_mtime_policy clamp_to_source_date_epoch\" --define \"clamp_mtime_to_source_date_epoch 1\"",
         None => "",
     }
 }
@@ -1307,6 +1315,7 @@ sdk:
             .expect("rpmbuild line");
         assert!(line.contains("--define \"use_source_date_epoch_as_buildtime 1\""));
         assert!(line.contains("--define \"build_mtime_policy clamp_to_source_date_epoch\""));
+        assert!(line.contains("--define \"clamp_mtime_to_source_date_epoch 1\""));
     }
 
     #[test]
@@ -1314,13 +1323,14 @@ sdk:
         let script = gen_script_epoch(&bare_pkg(), None).unwrap();
         assert!(!script.contains("use_source_date_epoch_as_buildtime"));
         assert!(!script.contains("build_mtime_policy"));
+        assert!(!script.contains("clamp_mtime_to_source_date_epoch"));
         assert!(!script.contains("BUILDTIME"));
     }
 
     /// Run the generated read-back fragment against a fake `rpm` that reports
     /// `reported` as the build time of every RPM. Returns (exit code, stderr+stdout).
     #[cfg(unix)]
-    fn run_readback(epoch: u64, reported: &str) -> (i32, String) {
+    fn run_readback(epoch: u64, reported: &str, file_mtimes: &str) -> (i32, String) {
         let script = gen_script_epoch(&bare_pkg(), Some(epoch)).unwrap();
         let begin = script
             .find("# BEGIN buildtime check\n")
@@ -1335,7 +1345,13 @@ sdk:
         std::fs::create_dir_all(&rpms).unwrap();
         std::fs::write(rpms.join("my-app-1.0.0-1.aarch64.rpm"), b"").unwrap();
         let fake_rpm = bin.join("rpm");
-        std::fs::write(&fake_rpm, format!("#!/bin/sh\nprintf '%s' '{reported}'\n")).unwrap();
+        std::fs::write(
+            &fake_rpm,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *FILEMTIMES*) printf '%s' '{file_mtimes}' ;; *) printf '%s' '{reported}' ;; esac\n"
+            ),
+        )
+        .unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&fake_rpm, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1364,18 +1380,27 @@ sdk:
     #[cfg(unix)]
     #[test]
     fn readback_passes_when_build_time_matches_the_epoch() {
-        let (code, out) = run_readback(1700000000, "1700000000");
+        let (code, out) = run_readback(1700000000, "1700000000", "1700000000 1600000000");
         assert_eq!(code, 0, "output: {out}");
     }
 
     #[cfg(unix)]
     #[test]
     fn readback_exits_1_naming_file_epoch_and_found_value_on_mismatch() {
-        let (code, out) = run_readback(1700000000, "1799999999");
+        let (code, out) = run_readback(1700000000, "1799999999", "1700000000");
         assert_eq!(code, 1, "output: {out}");
         assert!(out.contains("my-app-1.0.0-1.aarch64.rpm"), "output: {out}");
         assert!(out.contains("1700000000"), "output: {out}");
         assert!(out.contains("1799999999"), "output: {out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readback_exits_1_when_a_file_time_is_later_than_the_epoch() {
+        let (code, out) = run_readback(1700000000, "1700000000", "1700000000 1700000001");
+        assert_eq!(code, 1, "output: {out}");
+        assert!(out.contains("my-app-1.0.0-1.aarch64.rpm"), "output: {out}");
+        assert!(out.contains("1700000001"), "output: {out}");
     }
 
     #[test]
@@ -1630,9 +1655,10 @@ sdk:
         String::from_utf8(out.stdout).unwrap()
     }
 
-    // Host RPM is 6.0.1 while production runs the SDK image's RPM 4.20.1; the two
-    // defines behave the same on both (checked by hand on 4.20.1), so the test
-    // proves the macros rather than one RPM release.
+    // Host RPM is 6.0.1 while production runs the SDK image's RPM (4.19.1.1 on the
+    // 2024 line, 4.20.1 later). 4.19 reads `clamp_mtime_to_source_date_epoch` and
+    // ignores `build_mtime_policy`; 4.20+ is the reverse. The script passes all
+    // three defines so one build is reproducible on either.
     // Fails, never skips, when rpmbuild is missing: an early return would read as a pass.
     #[test]
     #[ignore = "Requires rpmbuild installed"]
