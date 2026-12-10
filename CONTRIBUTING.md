@@ -14,7 +14,7 @@ This project follows the [Avocado Code of Conduct](https://docs.peridio.com/poli
 
 ## Building and testing
 
-You need the stable Rust toolchain with `rustfmt` and `clippy`, and `cmake`. CI always uses the `stable` channel and the repository has no `rust-toolchain` file (CI rejects one). The declared minimum compiler is `rust-version = "1.94"` in `Cargo.toml`; CI also runs the suite on 1.94.1 (the `floor-compiler` job). The minimum rises to 1.100 only after the SDK feeds publish Rust 1.100.1.
+You need the stable Rust toolchain with `rustfmt` and `clippy`, and `cmake`. CI always uses the `stable` channel and the repository has no `rust-toolchain` file (CI rejects one). The declared minimum compiler is `rust-version = "1.100"` in `Cargo.toml`, the Rust the SDK feeds publish (1.100.1); CI tests on `stable`.
 
 ```bash
 cargo build

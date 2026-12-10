@@ -2,7 +2,7 @@
 name = "avocado-cli"
 version = "1.2.0"
 edition = "2021"
-rust-version = "1.94"
+rust-version = "1.100"
 publish = false
 description = "CLI for Avocado OS"
 authors = ["Avocado"]
