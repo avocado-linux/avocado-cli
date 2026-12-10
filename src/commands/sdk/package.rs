@@ -1138,6 +1138,15 @@ sdk:
     }
 
     #[test]
+    fn no_epoch_key_leaves_the_spec_unchanged() {
+        let script = gen_script(&bare_pkg()).unwrap();
+        assert_eq!(
+            script,
+            include_str!("../../../tests/fixtures/sdk_package_script_no_epoch.golden")
+        );
+    }
+
+    #[test]
     fn spec_emits_provides_and_epoch() {
         let mut pkg = bare_pkg();
         pkg.requires = Some(vec!["glibc".to_string()]);
