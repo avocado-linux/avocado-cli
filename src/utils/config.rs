@@ -2936,6 +2936,8 @@ impl Config {
         crate::utils::interpolation::interpolate_config(&mut main_config, target, cli_target_board)
             .with_context(|| "Failed to interpolate composed configuration")?;
 
+        Self::validate_source_date_epoch(&main_config)?;
+
         let unsupported = set_aside_unknown_rubicon(&mut main_config);
         // Deserialize the merged config into the Config struct
         let mut config: Config = serde_yaml::from_value(main_config.clone())
@@ -4853,6 +4855,19 @@ impl Config {
         Self::load_from_yaml_str_for_target(content, None)
     }
 
+    /// serde's own message for a bad epoch omits the key name, so both load
+    /// paths check it here after interpolation.
+    fn validate_source_date_epoch(parsed: &serde_yaml::Value) -> Result<()> {
+        if let Some(epoch) = parsed.get("source_date_epoch") {
+            if !epoch.is_null() && !epoch.is_u64() {
+                anyhow::bail!(
+                    "Invalid source_date_epoch: expected a non-negative integer (Unix seconds), got {epoch:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn load_from_yaml_str_for_target(content: &str, target: Option<&str>) -> Result<Self> {
         // Parse YAML into a Value first
         let mut parsed: serde_yaml::Value =
@@ -4862,14 +4877,7 @@ impl Config {
         crate::utils::interpolation::interpolate_config(&mut parsed, target, None)
             .with_context(|| "Failed to interpolate configuration values")?;
 
-        // serde's own message for a bad epoch omits the key name, so check it here.
-        if let Some(epoch) = parsed.get("source_date_epoch") {
-            if !epoch.is_null() && !epoch.is_u64() {
-                anyhow::bail!(
-                    "Invalid source_date_epoch: expected a non-negative integer (Unix seconds), got {epoch:?}"
-                );
-            }
-        }
+        Self::validate_source_date_epoch(&parsed)?;
 
         // Deserialize to Config struct
         let mut config: Config = serde_yaml::from_value(parsed)
@@ -14558,6 +14566,15 @@ sdk:
             assert!(
                 msg.contains("source_date_epoch"),
                 "error for {bad:?} must name source_date_epoch, got: {msg}"
+            );
+
+            let err = Config::load_composed(temp_file.path(), None).expect_err(&format!(
+                "composed source_date_epoch: {bad} must be rejected"
+            ));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("Invalid source_date_epoch"),
+                "composed error for {bad:?} must name source_date_epoch, got: {msg}"
             );
         }
     }
