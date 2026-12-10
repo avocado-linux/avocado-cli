@@ -4862,6 +4862,15 @@ impl Config {
         crate::utils::interpolation::interpolate_config(&mut parsed, target, None)
             .with_context(|| "Failed to interpolate configuration values")?;
 
+        // serde's own message for a bad epoch omits the key name, so check it here.
+        if let Some(epoch) = parsed.get("source_date_epoch") {
+            if !epoch.is_null() && !epoch.is_u64() {
+                anyhow::bail!(
+                    "Invalid source_date_epoch: expected a non-negative integer (Unix seconds), got {epoch:?}"
+                );
+            }
+        }
+
         // Deserialize to Config struct
         let mut config: Config = serde_yaml::from_value(parsed)
             .with_context(|| "Failed to deserialize configuration after interpolation")?;
@@ -14531,6 +14540,26 @@ sdk:
         assert_eq!(config.source_date_epoch, None);
         // When consumed, unwrap_or(0) should yield 0
         assert_eq!(config.source_date_epoch.unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn invalid_source_date_epoch_is_rejected_naming_the_key() {
+        for bad in ["soon", "-1"] {
+            let config_content = format!(
+                "source_date_epoch: {bad}\n\nsdk:\n  image: \"docker.io/avocadolinux/sdk:apollo-edge\"\n"
+            );
+
+            let mut temp_file = NamedTempFile::new().unwrap();
+            write!(temp_file, "{config_content}").unwrap();
+
+            let err = Config::load(temp_file.path())
+                .expect_err(&format!("source_date_epoch: {bad} must be rejected"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("source_date_epoch"),
+                "error for {bad:?} must name source_date_epoch, got: {msg}"
+            );
+        }
     }
 
     #[test]
