@@ -1,0 +1,79 @@
+
+set -e
+
+STAGING="$AVOCADO_SDK_PREFIX/staging/my-app"
+BUILD_DIR="$AVOCADO_SDK_PREFIX/build/my-app"
+OUTPUT_DIR="$AVOCADO_PREFIX/output/packages"
+
+mkdir -p "$STAGING" "$BUILD_DIR" "$OUTPUT_DIR"
+
+# Run install script with DESTDIR and AVOCADO_BUILD_DIR
+export DESTDIR="$STAGING"
+export AVOCADO_BUILD_DIR="$BUILD_DIR"
+
+if [ ! -f 'install.sh' ]; then
+    echo "ERROR: Install script not found: install.sh"
+    exit 1
+fi
+
+echo "Running install script: install.sh"
+bash 'install.sh'
+
+# Verify files were staged
+FILE_COUNT=$(find "$STAGING" -type f | wc -l)
+if [ "$FILE_COUNT" -eq 0 ]; then
+    echo "ERROR: No files staged by install script"
+    exit 1
+fi
+echo "Staged $FILE_COUNT file(s)"
+
+
+
+# Create RPM build tree
+TMPDIR=$(mktemp -d)
+mkdir -p "$TMPDIR/BUILD" "$TMPDIR/RPMS" "$TMPDIR/SOURCES" "$TMPDIR/SPECS" "$TMPDIR/SRPMS"
+
+# Generate spec file
+# Note: heredoc is single-quoted so no shell expansion inside.
+# The staging path is passed via rpmbuild --define so it becomes an RPM macro.
+cat > "$TMPDIR/SPECS/package.spec" << 'SPEC_EOF'
+%define _buildhost reproducible
+AutoReqProv: no
+
+Name: my-app
+Version: 1.0.0
+Release: 1
+Summary: sum
+License: Unspecified
+Vendor: Unspecified
+
+
+
+%description
+desc
+
+
+
+%install
+mkdir -p %{buildroot}
+cp -a %{staging_dir}/. %{buildroot}/
+
+%files
+%defattr(-,root,root,-)
+/*
+
+%clean
+%changelog
+SPEC_EOF
+
+# Run rpmbuild; pass staging_dir so %install can reference it as an RPM macro
+rpmbuild --define "_topdir $TMPDIR" --define "staging_dir $STAGING" --define "_arch aarch64" --target aarch64 -bb "$TMPDIR/SPECS/package.spec"
+
+# Move RPMs to output
+find "$TMPDIR/RPMS" -name '*.rpm' | while read rpm_path; do
+    rpm_file=$(basename "$rpm_path")
+    mv "$rpm_path" "$OUTPUT_DIR/$rpm_file"
+    echo "RPM created: $OUTPUT_DIR/$rpm_file"
+done
+
+rm -rf "$TMPDIR"
