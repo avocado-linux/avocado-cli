@@ -1278,7 +1278,7 @@ sdk:
         let script = gen_script(&bare_pkg()).unwrap();
         assert_eq!(
             script,
-            include_str!("../../../tests/fixtures/sdk_package_script_no_epoch.golden")
+            include_str!("testdata/package_script_no_epoch.golden")
         );
     }
 
@@ -1294,7 +1294,7 @@ sdk:
         let script = gen_script_epoch(&bare_pkg(), None).unwrap();
         assert_eq!(
             script,
-            include_str!("../../../tests/fixtures/sdk_package_script_no_epoch.golden")
+            include_str!("testdata/package_script_no_epoch.golden")
         );
     }
 
