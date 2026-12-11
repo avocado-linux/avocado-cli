@@ -134,8 +134,24 @@ where
     let mut last_err: Option<String> = None;
     loop {
         let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            let seen = last.as_deref().unwrap_or("none");
+            match last_err {
+                Some(e) => anyhow::bail!(
+                    "timed out after {}s waiting for {}; last status: {seen}; last poll error: {e}",
+                    timeout.as_secs(),
+                    target.as_str()
+                ),
+                None => anyhow::bail!(
+                    "timed out after {}s waiting for {}; last status: {seen}",
+                    timeout.as_secs(),
+                    target.as_str()
+                ),
+            }
+        }
         match tokio::time::timeout(remaining, fetch()).await {
             Ok(Ok((status, error))) => {
+                last_err = None;
                 if last.as_deref() != Some(status.as_str()) {
                     on_change(&status);
                     last = Some(status.clone());
@@ -161,21 +177,6 @@ where
             }
             Err(_) => {
                 last_err = Some("status request did not complete in time".to_string());
-            }
-        }
-        if start.elapsed() >= timeout {
-            let seen = last.as_deref().unwrap_or("none");
-            match last_err {
-                Some(e) => anyhow::bail!(
-                    "timed out after {}s waiting for {}; last status: {seen}; last poll error: {e}",
-                    timeout.as_secs(),
-                    target.as_str()
-                ),
-                None => anyhow::bail!(
-                    "timed out after {}s waiting for {}; last status: {seen}",
-                    timeout.as_secs(),
-                    target.as_str()
-                ),
             }
         }
         tokio::time::sleep(interval.min(timeout.saturating_sub(start.elapsed()))).await;
@@ -751,6 +752,67 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Like `scripted_results` but every poll takes a moment to complete, as a
+    /// real request does, and the last result repeats once the script runs out.
+    fn slow_polls(seq: Vec<Result<&'static str, &'static str>>) -> impl FnMut() -> Slow {
+        let seq = RefCell::new(seq.into_iter());
+        let mut last: Result<&'static str, &'static str> = Ok("");
+        move || {
+            if let Some(n) = seq.borrow_mut().next() {
+                last = n;
+            }
+            let r = last;
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                match r {
+                    Ok(s) => Ok((s.to_string(), None)),
+                    Err(m) => Err(PollErr::Transient(anyhow::anyhow!(m))),
+                }
+            })
+        }
+    }
+
+    type Slow = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(String, Option<String>), PollErr>>>,
+    >;
+
+    #[tokio::test]
+    async fn ext_wait_timeout_after_healthy_polls_reports_no_poll_error() {
+        let f = slow_polls(vec![Ok("uploaded")]);
+        let err = wait_for_status(
+            f,
+            WaitTarget::Published,
+            Duration::from_millis(10),
+            Duration::from_millis(60),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        let m = err.to_string();
+        assert!(
+            m.contains("timed out") && m.contains("last status: uploaded"),
+            "{m}"
+        );
+        assert!(!m.contains("poll error"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_successful_poll_clears_an_earlier_transient_error() {
+        let f = slow_polls(vec![Err("HTTP 503: down"), Ok("uploaded")]);
+        let err = wait_for_status(
+            f,
+            WaitTarget::Published,
+            Duration::from_millis(10),
+            Duration::from_millis(60),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        let m = err.to_string();
+        assert!(m.contains("timed out"), "{m}");
+        assert!(!m.contains("503") && !m.contains("poll error"), "{m}");
     }
 
     #[tokio::test]
