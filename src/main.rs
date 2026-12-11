@@ -1054,6 +1054,15 @@ enum ConnectExtCommands {
         /// Profile name (defaults to the active default profile)
         #[arg(long)]
         profile: Option<String>,
+        /// After confirm, poll the version status until it reaches --wait-for
+        #[arg(long)]
+        wait: bool,
+        /// Status to wait for (ingested also accepts published)
+        #[arg(long, value_enum, default_value_t = commands::connect::ext::WaitTarget::Published, requires = "wait")]
+        wait_for: commands::connect::ext::WaitTarget,
+        /// Give up waiting after this many seconds
+        #[arg(long, default_value_t = 5400, requires = "wait", value_parser = clap::value_parser!(u64).range(1..))]
+        wait_timeout: u64,
     },
     /// Show the status of a published extension version
     Status {
@@ -4229,6 +4238,9 @@ async fn main() -> Result<()> {
                     targets,
                     config,
                     profile,
+                    wait,
+                    wait_for,
+                    wait_timeout,
                 } => {
                     let cmd = commands::connect::ext::ExtPublishCommand {
                         config,
@@ -4240,6 +4252,9 @@ async fn main() -> Result<()> {
                         release,
                         arch,
                         targets,
+                        wait,
+                        wait_for,
+                        wait_timeout,
                     };
                     cmd.execute().await?;
                     Ok(())
@@ -6520,5 +6535,26 @@ mod tests {
             needs_vm_routing(&cmd(&["avocado", "load", "--input", "state.tar.gz"])),
             "`load` writes the state volume and must route to the VM"
         );
+    }
+
+    #[test]
+    fn ext_publish_rejects_zero_wait_timeout() {
+        let args = |t: &'static str| {
+            on_big_stack(move || {
+                Cli::try_parse_from([
+                    "avocado",
+                    "connect",
+                    "ext",
+                    "publish",
+                    "x.rpm",
+                    "--wait",
+                    "--wait-timeout",
+                    t,
+                ])
+                .is_ok()
+            })
+        };
+        assert!(!args("0"));
+        assert!(args("1"));
     }
 }
