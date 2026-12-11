@@ -116,6 +116,21 @@ enum PollErr {
     Fatal(anyhow::Error),
 }
 
+/// Extra text for a timeout message. A version becomes `published` only after
+/// every target machine's feed has re-rendered since ingest, and a failed
+/// render does not fail the version, so a wait for `published` that ends on
+/// `ingested` has no other explanation in the status alone.
+fn timeout_hint(last_status: &str, target: WaitTarget) -> &'static str {
+    match (last_status, target) {
+        ("ingested", WaitTarget::Published) => {
+            "; the package is ingested but its feed render has not finished \
+             (a failing board render keeps it from `published`); \
+             use `--wait-for ingested` on servers that do not report `published`"
+        }
+        _ => "",
+    }
+}
+
 /// Poll `fetch` (status plus the stored error, if any) until the target
 /// status, a failure, or the timeout. `on_change` sees each new status.
 async fn wait_for_status<F, Fut>(
@@ -136,14 +151,15 @@ where
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             let seen = last.as_deref().unwrap_or("none");
+            let hint = timeout_hint(seen, target);
             match last_err {
                 Some(e) => anyhow::bail!(
-                    "timed out after {}s waiting for {}; last status: {seen}; last poll error: {e}",
+                    "timed out after {}s waiting for {}; last status: {seen}; last poll error: {e}{hint}",
                     timeout.as_secs(),
                     target.as_str()
                 ),
                 None => anyhow::bail!(
-                    "timed out after {}s waiting for {}; last status: {seen}",
+                    "timed out after {}s waiting for {}; last status: {seen}{hint}",
                     timeout.as_secs(),
                     target.as_str()
                 ),
@@ -650,6 +666,41 @@ mod tests {
         .unwrap_err();
         let m = err.to_string();
         assert!(m.contains("timed out") && m.contains("ingested"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_published_timeout_at_ingested_explains_render_and_names_escape() {
+        let f = scripted(vec![("ingested", None)]);
+        let err = wait_for_status(
+            f,
+            WaitTarget::Published,
+            TICK,
+            Duration::from_millis(30),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        let m = err.to_string();
+        assert!(m.contains("last status: ingested"), "{m}");
+        assert!(m.contains("feed render has not finished"), "{m}");
+        assert!(m.contains("--wait-for ingested"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_timeout_other_cases_carry_no_render_hint() {
+        for (target, status) in [
+            (WaitTarget::Published, "uploaded"),
+            (WaitTarget::Published, "ingesting"),
+            (WaitTarget::Ingested, "uploaded"),
+        ] {
+            let f = scripted(vec![(status, None)]);
+            let err = wait_for_status(f, target, TICK, Duration::from_millis(30), |_| {})
+                .await
+                .unwrap_err();
+            let m = err.to_string();
+            assert!(!m.contains("render"), "{m}");
+            assert!(!m.contains("--wait-for"), "{m}");
+        }
     }
 
     #[test]
