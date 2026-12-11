@@ -30,6 +30,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   public feed, which is unchanged.
 
 ### Changed
+- **The runtime version is no longer stamped into the rootfs image's
+  `os-release`.** `avocado build` wrote `AVOCADO_RUNTIME_VERSION` into the
+  image, and the version changes on every build. A freshly built rootfs image
+  (a clean checkout or CI cache, `avocado clean`, or a changed rootfs input)
+  therefore differed from the last one even when the OS was the same, and so
+  did its OS bundle. avocadoctl compares the bundle hash, so a device took such
+  a runtime as a new OS, wrote the other slot and rebooted for an update that
+  only changed an extension. `AVOCADO_OS_BUILD_ID` and `AVOCADO_RUNTIME_NAME`
+  are still stamped, and `avocadoctl runtime list` still reports the active
+  runtime's version. The first update from an image built before this change
+  to one built after it still applies an OS bundle once, because the two
+  differ by that line.
 - **TUF signing treats the keytype as data.** Root, targets, snapshot,
   timestamp and delegation metadata can now carry key lists and thresholds
   above 1, and each key is written with its own `keytype` and `scheme`. The

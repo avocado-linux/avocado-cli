@@ -377,7 +377,7 @@ pub fn rootfs_verity_sidecars(verity: bool) -> Vec<String> {
 /// - `$OUTPUT_DIR` — directory for output image
 /// - `$TARGET_ARCH` — target architecture string
 /// - `$RUNTIME_NAME` — runtime name (for os-release injection)
-/// - `$RUNTIME_VERSION` — runtime version (for os-release injection)
+/// - `$RUNTIME_VERSION` — runtime version (for the kab wrap; not stamped into os-release)
 ///
 /// Exports on success:
 /// - `$AVOCADO_ROOTFS_IMAGE` — path to built image
@@ -538,9 +538,12 @@ if [ -d "$ROOTFS_SYSROOT/usr" ]; then
     # so these appends land in a clean file. The shared sysroot is not written:
     # every runtime images it, so an id there belongs to whichever runtime built
     # last. Consumers read the sidecar copied out below.
+    #
+    # The runtime version is not stamped. It changes on every build, so a
+    # stamped version makes each freshly built image differ from the last, and
+    # an update that only changed an extension would ship a new OS bundle.
     echo "AVOCADO_OS_BUILD_ID=$OS_BUILD_ID" >> "$ROOTFS_WORK/usr/lib/os-release"
     echo "AVOCADO_RUNTIME_NAME=$RUNTIME_NAME" >> "$ROOTFS_WORK/usr/lib/os-release"
-    echo "AVOCADO_RUNTIME_VERSION=$RUNTIME_VERSION" >> "$ROOTFS_WORK/usr/lib/os-release"
 
     # Build rootfs image using configured filesystem format
     ROOTFS_FS="{rootfs_filesystem}"
@@ -1586,7 +1589,7 @@ mod tests {
     fn test_rootfs_os_release_sidecar_is_written_and_exported() {
         let s = rootfs_script();
         let append = s
-            .find(r#"echo "AVOCADO_RUNTIME_VERSION=$RUNTIME_VERSION" >>"#)
+            .find(r#"echo "AVOCADO_RUNTIME_NAME=$RUNTIME_NAME" >>"#)
             .expect("identity append present");
         let sidecar = format!(r#"ROOTFS_OS_RELEASE="$ROOTFS_OUTPUT{ROOTFS_OS_RELEASE_SUFFIX}""#);
         let set = s.find(&sidecar).expect("sidecar path set");
@@ -1711,6 +1714,29 @@ mod tests {
         assert!(
             strip < tree && tree < derive && derive < append,
             "order must be: strip identity -> tree hash -> derive id -> append identity"
+        );
+    }
+
+    /// The shipped os-release carries the OS build id and the runtime name, not
+    /// the runtime version. The version changes on every build, so stamping it
+    /// makes every freshly built rootfs image, and with it the OS bundle, differ
+    /// from the last one although the OS is the same. avocadoctl compares the
+    /// bundle hash, so it then writes the other slot and reboots the device for
+    /// an update that only changed an extension.
+    #[test]
+    fn test_rootfs_os_release_identity_has_no_runtime_version() {
+        let s = rootfs_script();
+        assert!(
+            s.contains(r#"echo "AVOCADO_OS_BUILD_ID=$OS_BUILD_ID" >>"#),
+            "the OS build id is still stamped"
+        );
+        assert!(
+            s.contains(r#"echo "AVOCADO_RUNTIME_NAME=$RUNTIME_NAME" >>"#),
+            "the runtime name is still stamped"
+        );
+        assert!(
+            !s.contains(r#"echo "AVOCADO_RUNTIME_VERSION="#),
+            "the per-build runtime version must not be written into the rootfs image"
         );
     }
 
