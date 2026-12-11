@@ -196,19 +196,29 @@ async fn fetch_version_status(
         .send()
         .await
         .map_err(|e| {
+            // Request-kind errors cover a connection reset or closed
+            // mid-request; builder, redirect and decode errors stay fatal.
+            let transient = e.is_timeout() || e.is_connect() || e.is_request() || e.is_body();
             let err = anyhow::Error::new(e).context("status request failed");
-            if err
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(|r| r.is_timeout() || r.is_connect())
-            {
+            if transient {
                 PollErr::Transient(err)
             } else {
                 PollErr::Fatal(err)
             }
         })?;
     let code = res.status().as_u16();
-    let body = res.text().await.unwrap_or_default();
-    if !(200..300).contains(&code) {
+    let in_2xx = (200..300).contains(&code);
+    let body = match res.text().await {
+        Ok(b) => b,
+        // A cut-off success body is a network fault, not a bad response.
+        Err(e) if in_2xx => {
+            return Err(PollErr::Transient(
+                anyhow::Error::new(e).context("failed to read status response"),
+            ));
+        }
+        Err(_) => String::new(),
+    };
+    if !in_2xx {
         return Err(classify_http_error(code, &body, id));
     }
     let data: serde_json::Value = serde_json::from_str(&body)
@@ -813,6 +823,61 @@ mod tests {
         let m = err.to_string();
         assert!(m.contains("timed out"), "{m}");
         assert!(!m.contains("503") && !m.contains("poll error"), "{m}");
+    }
+
+    /// Serve one connection on localhost with `respond`, returning the URL.
+    fn one_shot_server(respond: fn(std::net::TcpStream)) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/status", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((s, _)) = listener.accept() {
+                respond(s);
+            }
+        });
+        url
+    }
+
+    fn read_request(s: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf);
+    }
+
+    async fn poll_once(url: &str) -> Result<(String, Option<String>), PollErr> {
+        let client = http_client().unwrap();
+        fetch_version_status(&client, url, "tok", "id-1").await
+    }
+
+    #[tokio::test]
+    async fn ext_wait_connection_closed_mid_request_is_transient() {
+        let url = one_shot_server(|mut s| {
+            read_request(&mut s);
+            // Drop without sending a response.
+        });
+        let r = poll_once(&url).await;
+        assert!(matches!(r, Err(PollErr::Transient(_))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_body_cut_short_on_2xx_is_transient() {
+        let url = one_shot_server(|mut s| {
+            use std::io::Write;
+            read_request(&mut s);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"data\":");
+        });
+        let r = poll_once(&url).await;
+        assert!(matches!(r, Err(PollErr::Transient(_))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_complete_unparsable_2xx_body_stays_fatal() {
+        let url = one_shot_server(|mut s| {
+            use std::io::Write;
+            read_request(&mut s);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnope");
+        });
+        let r = poll_once(&url).await;
+        assert!(matches!(r, Err(PollErr::Fatal(_))), "{r:?}");
     }
 
     #[tokio::test]
