@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   public feed, which is unchanged.
 
 ### Changed
+- **`--connect-sign` help and the local-deploy warning name a claimed device.**
+  They said the flag is for a device that has received a Connect OTA update. A
+  device claimed in Connect holds the Connect server key as its trust anchor
+  before any OTA, so a deploy signed with the local key is rejected by it too.
+  Both texts now say so.
 - **TUF signing treats the keytype as data.** Root, targets, snapshot,
   timestamp and delegation metadata can now carry key lists and thresholds
   above 1, and each key is written with its own `keytype` and `scheme`. The
