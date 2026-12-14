@@ -22,6 +22,13 @@ use crate::utils::{
 /// Namespace UUID for deterministic OS build ID generation (shared with runtime build).
 pub const NAMESPACE_UUID: &str = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
 
+/// Revision of what the rootfs build script writes into the image, hashed into
+/// the rootfs image stamp. Bump it when a change to the script alters the image
+/// bytes without touching any config input, so a cached image built by the old
+/// script is rebuilt instead of reused. 1: `AVOCADO_RUNTIME_VERSION` is no
+/// longer stamped into os-release.
+pub const ROOTFS_IMAGE_FORMAT_REVISION: u32 = 1;
+
 /// Removes every non-directory under `$ROOTFS_WORK/boot`, keeping the
 /// directory tree (mountpoints). See `DEFAULT_ROOTFS_POST_INSTALL`.
 ///
