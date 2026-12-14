@@ -93,13 +93,35 @@ fn part_lock_sections(part: Part) -> &'static [&'static str] {
     }
 }
 
+/// Lock sections a part shares with another part, narrowed to the packages it installs: Base
+/// installs only the platform's `avocado-sdk-*` SDK packages, while the project's own SDK
+/// packages (whose pins land in the same `sdk` section) belong to the Project part. Without
+/// this, two projects on one platform with different `sdk.packages` would key different Base
+/// layers once their locks fill in.
+fn part_lock_narrow(part: Part) -> &'static [(&'static str, &'static str)] {
+    match part {
+        Part::Base => &[("sdk", "avocado-sdk-")],
+        Part::Project | Part::All => &[],
+    }
+}
+
+/// `sections` of a target's lock section as `part` keys and records them (see
+/// [`part_lock_narrow`]).
+fn part_lock(lock: &serde_json::Value, part: Part) -> serde_json::Value {
+    let mut v = lock_sections(lock, part_lock_sections(part));
+    for (section, prefix) in part_lock_narrow(part) {
+        v[*section] = crate::utils::stacks::narrow_section(&v[*section], prefix);
+    }
+    v
+}
+
 /// What a part's layer records for the projects that reuse it: its lock sections, plus the
 /// `providers` entries of the sysroots those sections hold (`rootfs`, `kernels/<v>`, ...), so a
 /// project that reuses the layer gets the same lock as one that built it. Not part of the key:
 /// providers follow from what was installed, which the key's own sections already pin.
 fn layer_lock(saved: &serde_json::Value, part: Part) -> serde_json::Value {
     let sections = part_lock_sections(part);
-    let mut v = lock_sections(saved, sections);
+    let mut v = part_lock(saved, part);
     let providers: serde_json::Map<String, serde_json::Value> = saved["providers"]
         .as_object()
         .into_iter()
@@ -182,7 +204,16 @@ fn part_layer_inputs(p: &PartKeyInputs) -> serde_json::Value {
     v["dnf_args"] = p.dnf_args.into();
     v["no_weak_deps"] = p.no_weak_deps.into();
     v["container_args"] = p.container_args.into();
-    v["lock"] = lock_sections(p.lock, part_lock_sections(p.part));
+    v["lock"] = part_lock(p.lock, p.part);
+    let narrow = part_lock_narrow(p.part);
+    if !narrow.is_empty() {
+        // `next_keys` refreshes the lock sections from the saved lock: it narrows them the
+        // same way.
+        v["lock_narrow"] = narrow
+            .iter()
+            .map(|(s, p)| (s.to_string(), serde_json::Value::from(*p)))
+            .collect();
+    }
     match p.part {
         Part::Base => {
             v["step"] = "L1 target base".into();
@@ -4014,6 +4045,42 @@ runtimes:
             "target-sysroot": {"libfoo": "1.0"},
             "extensions": {"app": {"version": "0.1.0-r0.only-in-project-a"}},
         })
+    }
+
+    /// Two projects on one platform, one with an extra SDK package: once their locks hold
+    /// that package's pin (in the same `sdk` section as the platform's), their Base layers
+    /// must still be one. A platform package's pin does move the key; and the re-run key and
+    /// the recorded lock narrow the same way.
+    #[test]
+    fn project_sdk_pins_do_not_move_the_base_key() {
+        let (sdk, ext, feeds) = (None, HashMap::new(), serde_yaml::Value::Null);
+        let base = |lock: &serde_json::Value| {
+            part_layer_inputs(&key_inputs(Part::Base, lock, &sdk, &ext, &feeds))
+        };
+        let b = a_lock();
+        let mut a = a_lock();
+        a["sdk"]["x86_64"]["nativesdk-cmake"] = "3.28-r0".into();
+        assert_eq!(base(&a), base(&b));
+        let mut moved = a_lock();
+        moved["sdk"]["x86_64"]["avocado-sdk-toolchain"] = "2".into();
+        assert_ne!(base(&moved), base(&b));
+        // The Project part still keys on every SDK pin.
+        let proj = |lock: &serde_json::Value| {
+            part_layer_inputs(&key_inputs(Part::Project, lock, &sdk, &ext, &feeds))
+        };
+        assert_ne!(proj(&a), proj(&b));
+        // The re-run key, computed from A's saved lock, matches B's.
+        let empty = serde_json::json!({});
+        let first = base(&empty);
+        let k = crate::utils::stacks::key_of(&serde_json::json!({"parent": "l0", "inputs": first}));
+        let next = |saved: &serde_json::Value| {
+            crate::utils::stacks::next_keys(&[("l0".to_string(), first.clone(), k.clone())], saved)
+        };
+        assert_eq!(next(&a), next(&b));
+        assert_eq!(
+            layer_lock(&a, Part::Base)["sdk"],
+            serde_json::json!({"x86_64": {"avocado-sdk-toolchain": "1"}})
+        );
     }
 
     /// A project without a target-sysroot: the resolver pins its kernel before the key, the

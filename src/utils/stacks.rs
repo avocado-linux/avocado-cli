@@ -1128,6 +1128,29 @@ pub fn built_in_view(check: &Value, key: &str) -> bool {
             .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(key)))
 }
 
+/// A lock section narrowed to the packages whose names start with `prefix`: per host arch
+/// (`sdk: {x86_64: {pkg: ver}}`) or flat. A layer that installs only some of a shared
+/// section's packages keys (and records) only their pins.
+pub fn narrow_section(section: &Value, prefix: &str) -> Value {
+    let keep = |m: &serde_json::Map<String, Value>| -> Value {
+        Value::Object(
+            m.iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
+    };
+    match section.as_object() {
+        Some(m) if m.values().all(Value::is_object) => Value::Object(
+            m.iter()
+                .map(|(arch, pkgs)| (arch.clone(), keep(pkgs.as_object().unwrap())))
+                .collect(),
+        ),
+        Some(m) => keep(m),
+        None => section.clone(),
+    }
+}
+
 /// The keys the next run will compute for this run's steps, once the lock pins what this run
 /// resolved: `(next, key)` for each step whose key changes. Each step keys on its own sections
 /// of the lock only, so exactly those are refreshed; a step's parent is the previous step's
@@ -1142,7 +1165,10 @@ pub fn next_keys(steps: &[(String, Value, String)], lock: &Value) -> Vec<(String
         }
         if let Some(sections) = v["lock"].as_object().cloned() {
             for k in sections.keys() {
-                v["lock"][k] = lock[k].clone();
+                v["lock"][k] = match v["lock_narrow"][k].as_str() {
+                    Some(prefix) => narrow_section(&lock[k], prefix),
+                    None => lock[k].clone(),
+                };
             }
         }
         if let (Some(names), Some(arch)) = (
