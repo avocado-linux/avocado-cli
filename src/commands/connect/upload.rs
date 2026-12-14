@@ -188,6 +188,7 @@ impl ConnectUploadCommand {
             &self.deploy_name,
             &self.deploy_tags,
             self.deploy_activate,
+            self.deploy_max_failures,
         )?;
 
         // 1. Load config and resolve profile

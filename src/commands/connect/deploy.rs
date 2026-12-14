@@ -392,12 +392,16 @@ pub fn validate_deploy_flags(
     deploy_name: &Option<String>,
     deploy_tags: &[String],
     deploy_activate: bool,
+    deploy_max_failures: Option<u32>,
 ) -> Result<()> {
     if deploy_cohort.is_none()
-        && (deploy_name.is_some() || !deploy_tags.is_empty() || deploy_activate)
+        && (deploy_name.is_some()
+            || !deploy_tags.is_empty()
+            || deploy_activate
+            || deploy_max_failures.is_some())
     {
         anyhow::bail!(
-            "--deploy-cohort is required when using --deploy-name, --deploy-tag, or --deploy-activate"
+            "--deploy-cohort is required when using --deploy-name, --deploy-tag, --deploy-activate, or --deploy-max-failures"
         );
     }
     Ok(())
@@ -527,12 +531,12 @@ mod tests {
 
     #[test]
     fn validate_deploy_flags_no_flags_is_ok() {
-        assert!(validate_deploy_flags(&None, &None, &[], false).is_ok());
+        assert!(validate_deploy_flags(&None, &None, &[], false, None).is_ok());
     }
 
     #[test]
     fn validate_deploy_flags_cohort_only_is_ok() {
-        assert!(validate_deploy_flags(&Some("id".into()), &None, &[], false).is_ok());
+        assert!(validate_deploy_flags(&Some("id".into()), &None, &[], false, None).is_ok());
     }
 
     #[test]
@@ -541,14 +545,15 @@ mod tests {
             &Some("id".into()),
             &Some("name".into()),
             &["tag1".into()],
-            true
+            true,
+            Some(2)
         )
         .is_ok());
     }
 
     #[test]
     fn validate_deploy_flags_name_without_cohort_errors() {
-        let result = validate_deploy_flags(&None, &Some("name".into()), &[], false);
+        let result = validate_deploy_flags(&None, &Some("name".into()), &[], false, None);
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
@@ -558,13 +563,26 @@ mod tests {
 
     #[test]
     fn validate_deploy_flags_tags_without_cohort_errors() {
-        let result = validate_deploy_flags(&None, &None, &["tag".into()], false);
+        let result = validate_deploy_flags(&None, &None, &["tag".into()], false, None);
         assert!(result.is_err());
     }
 
     #[test]
     fn validate_deploy_flags_activate_without_cohort_errors() {
-        let result = validate_deploy_flags(&None, &None, &[], true);
+        let result = validate_deploy_flags(&None, &None, &[], true, None);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn validate_deploy_flags_max_failures_without_cohort_errors_naming_the_flag() {
+        let err = validate_deploy_flags(&None, &None, &[], false, Some(3)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--deploy-cohort is required"), "{msg}");
+        assert!(msg.contains("--deploy-max-failures"), "{msg}");
+    }
+
+    #[test]
+    fn validate_deploy_flags_max_failures_with_cohort_is_ok() {
+        assert!(validate_deploy_flags(&Some("id".into()), &None, &[], false, Some(3)).is_ok());
     }
 }

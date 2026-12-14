@@ -62,17 +62,21 @@ pub(crate) const MANIFEST_HEALTH_PY: &str = r#"def apply_runtime_health(manifest
 /// The runtime's `health` as the manifest carries it, every default filled, or
 /// `None` when the runtime declares none.
 fn runtime_health_json(
-    config: &crate::utils::config::Config,
+    merged_runtime: &serde_yaml::Value,
     runtime_name: &str,
-) -> Option<String> {
-    use crate::utils::config::{HEALTH_DEFAULT_DEADLINE_SECONDS, HEALTH_DEFAULT_SETTLE_SECONDS};
-    let health = config
-        .runtimes
-        .as_ref()?
-        .get(runtime_name)?
-        .health
-        .as_ref()?;
-    Some(
+) -> Result<Option<String>> {
+    use crate::utils::config::{
+        HealthConfig, HEALTH_DEFAULT_DEADLINE_SECONDS, HEALTH_DEFAULT_SETTLE_SECONDS,
+    };
+    // Read from the target-merged runtime so a `target-<t>:` declaration or
+    // override counts, like every other per-runtime setting.
+    let Some(value) = merged_runtime.get("health").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let health: HealthConfig = serde_yaml::from_value(value.clone())
+        .with_context(|| format!("runtimes.{runtime_name}.health: invalid health block"))?;
+    health.validate(runtime_name)?;
+    Ok(Some(
         serde_json::json!({
             "units": health.units.clone().unwrap_or_default(),
             "commands": health.commands.clone().unwrap_or_default(),
@@ -81,7 +85,7 @@ fn runtime_health_json(
             "deadline_seconds": health.deadline_seconds.unwrap_or(HEALTH_DEFAULT_DEADLINE_SECONDS),
         })
         .to_string(),
-    )
+    ))
 }
 
 /// Which sysroot image sections a runtime build may replace with a reuse stub:
@@ -1931,7 +1935,7 @@ fi"#
 
         // Single-quoted so the JSON reaches python untouched; empty when the
         // runtime declares no health, so the manifest gets no key.
-        let health_export = runtime_health_json(config, &self.runtime_name)
+        let health_export = runtime_health_json(&merged_runtime, &self.runtime_name)?
             .map(|json| {
                 format!(
                     "export AVOCADO_RUNTIME_HEALTH={}",
@@ -6212,6 +6216,67 @@ runtimes:
         assert_eq!(health_export_for(""), None, "no export without health");
         let manifest = run_manifest_health(None);
         assert!(manifest.get("health").is_none());
+    }
+
+    #[test]
+    fn runtime_manifest_health_declared_only_under_target_is_honoured() {
+        let export = health_export_for(
+            "    target-qemux86-64:\n      health:\n        units: [t.service]\n",
+        )
+        .expect("a per-target health reaches the manifest export");
+        let manifest = run_manifest_health(Some(&export));
+        assert_eq!(
+            manifest["health"]["units"],
+            serde_json::json!(["t.service"])
+        );
+        assert_eq!(manifest["health"]["deadline_seconds"], 300);
+    }
+
+    #[test]
+    fn runtime_manifest_health_target_override_wins_over_base() {
+        let export = health_export_for(
+            "    health:\n      units: [a.service]\n      deadline_seconds: 100\n    target-qemux86-64:\n      health:\n        deadline_seconds: 900\n",
+        )
+        .unwrap();
+        let manifest = run_manifest_health(Some(&export));
+        assert_eq!(
+            manifest["health"]["units"],
+            serde_json::json!(["a.service"])
+        );
+        assert_eq!(manifest["health"]["deadline_seconds"], 900);
+    }
+
+    #[test]
+    fn runtime_manifest_health_malformed_per_target_block_fails_naming_runtime_and_key() {
+        let tmp = TempDir::new().unwrap();
+        let yaml = format!(
+            "{DEV_RUNTIME_HEAD}    target-qemux86-64:\n      health:\n        units: [a.service]\n        deadline_seconds: 10\n"
+        );
+        let path = create_test_config_file(&tmp, &yaml);
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        let cmd = RuntimeBuildCommand::new(
+            "dev".to_string(),
+            path,
+            false,
+            Some("qemux86-64".to_string()),
+            None,
+            None,
+        );
+        let config = Config::load(&cmd.config_path).unwrap();
+        let err = cmd
+            .create_build_script(
+                &config,
+                &parsed,
+                "qemux86-64",
+                &[],
+                SysrootImageReuse::default(),
+            )
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("runtimes.dev.health.deadline_seconds"),
+            "{msg}"
+        );
     }
 
     /// The build script stages images by link and clones its work trees, so

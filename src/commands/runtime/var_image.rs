@@ -493,8 +493,12 @@ def merge_health_file(src, dst, runtime, default_settle, default_deadline):
     raw = os.environ.get("AVOCADO_RUNTIME_HEALTH", "")
     if not raw:
         return
-    with open(src, "r") as f:
-        stone = json.load(f)
+    try:
+        with open(src, "r") as f:
+            stone = json.load(f)
+    except ValueError as e:
+        sys.stderr.write("ERROR: runtime '" + runtime + "': the stone manifest " + src + " is not valid JSON: " + str(e) + "\n")
+        raise SystemExit(1)
     merged = merge_health(stone, json.loads(raw), runtime, default_settle, default_deadline)
     with open(dst, "w") as f:
         json.dump(merged, f, indent=2)
@@ -1995,6 +1999,17 @@ extensions:
             "deadline_seconds": deadline,
         })
         .to_string()
+    }
+
+    #[test]
+    fn health_merge_non_json_stone_manifest_fails_naming_runtime_and_path_without_traceback() {
+        let h = runtime_health(&["app.service"], &[], 600);
+        let r = run_health_merge("update: {slots: [a, b]}\n", Some(&h), "prod");
+        assert_eq!(r.code, Some(1), "{}", r.stderr);
+        assert!(r.stderr.contains("runtime 'prod'"), "{}", r.stderr);
+        assert!(r.stderr.contains("stone.json"), "{}", r.stderr);
+        assert!(!r.stderr.contains("Traceback"), "{}", r.stderr);
+        assert!(r.merged.is_none(), "nothing written for a bad manifest");
     }
 
     #[test]
