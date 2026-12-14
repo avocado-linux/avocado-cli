@@ -1357,6 +1357,9 @@ pub struct Stacks {
     built_here: std::sync::atomic::AtomicBool,
     /// The content-addressed feeds the layer keys hashed, re-checked before a shareable commit.
     content_pins: Vec<crate::utils::feeds::ContentPin>,
+    /// Test record of each release of parked sessions, after which helper call it came.
+    #[cfg(test)]
+    released: Mutex<Vec<usize>>,
 }
 
 /// Holds a build lock (a helper container blocked on our stdin); dropping it releases.
@@ -1381,6 +1384,8 @@ impl Stacks {
             uncommitted: false.into(),
             built_here: false.into(),
             content_pins: Vec::new(),
+            #[cfg(test)]
+            released: Mutex::new(Vec::new()),
             volume: volume.to_string(),
             target: target.to_string(),
             project: project.to_path_buf(),
@@ -1444,6 +1449,19 @@ impl Stacks {
     /// Serialize installs into this view (two `sdk install`s in one project).
     pub async fn lock_install(&self) -> Result<BuildLock> {
         self.helper.lock(&format!("install.{}", self.view)).await
+    }
+
+    /// Remove this process's parked session containers after the view moved to another
+    /// layer: they hold their own copy of the old overlay.
+    fn release_parked(&self) {
+        crate::utils::container::SessionContainers::release_sessions(&self.helper.tool);
+        #[cfg(test)]
+        {
+            let n = std::fs::read_to_string(Path::new(&self.helper.root).join("calls"))
+                .map(|c| c.lines().count())
+                .unwrap_or(0);
+            self.released.lock().unwrap().push(n);
+        }
     }
 
     /// Refuse to switch the view while another container has the project's volume: a running
@@ -1650,6 +1668,10 @@ impl Stacks {
                     .to_string(),
             ])
             .await?;
+        // The step's own container runs may have parked session containers, each with its
+        // own copy of the pre-commit overlay: a later run in this install reusing one would
+        // write where the view no longer looks.
+        self.release_parked();
         crate::utils::output::print_info_stderr(&format!(
             "Stacks: {label} committed {} ({} files, {} new objects, {} new; commit {:.1}s, step total {:.1}s).",
             &key[..12],
@@ -1877,6 +1899,7 @@ esac
             uncommitted: false.into(),
             built_here: false.into(),
             content_pins: pins,
+            released: Mutex::new(Vec::new()),
         }
     }
 
@@ -2185,6 +2208,28 @@ esac
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("do not hold"), "{err:#}");
+    }
+
+    /// A step's own container runs can park session containers, each holding the overlay as
+    /// it was before the commit. They must go once the view moves to the new layer, or a
+    /// later run in the same install writes where the view no longer looks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parked_sessions_are_released_after_a_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fake_stacks(dir.path(), false, Vec::new());
+        s.step("L0 sdk bootstrap", "empty", &json!({"a": 1}), || async {
+            Ok(json!({}))
+        })
+        .await
+        .unwrap();
+        let calls = helper_calls(dir.path());
+        let commit = calls.iter().position(|c| c == "commit").unwrap() + 1;
+        let released = s.released.lock().unwrap().clone();
+        assert!(
+            released.iter().any(|&n| n >= commit),
+            "no release after the commit (line {commit}): {released:?} {calls:?}"
+        );
     }
 
     /// Switching the view's layer resets its upper under any container using the volume. A
