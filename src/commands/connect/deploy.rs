@@ -283,6 +283,27 @@ pub struct DeployAfterUploadParams<'a> {
     pub description: Option<&'a str>,
     pub tags: &'a [String],
     pub activate: bool,
+    pub max_failures: Option<u32>,
+}
+
+fn after_upload_request(
+    name: String,
+    cohort_id: &str,
+    runtime_id: &str,
+    description: Option<&str>,
+    tags: &[String],
+    max_failures: Option<u32>,
+) -> CreateDeploymentRequest {
+    CreateDeploymentRequest {
+        deployment: CreateDeploymentParams {
+            name,
+            cohort_id: cohort_id.to_string(),
+            runtime_id: runtime_id.to_string(),
+            description: description.map(|s| s.to_string()),
+            filter_tags: tags.to_vec(),
+            max_failures,
+        },
+    }
 }
 
 /// Deploy after a successful upload. Called from upload.rs when --deploy-* flags are present.
@@ -298,6 +319,7 @@ pub async fn deploy_after_upload(params: &DeployAfterUploadParams<'_>) -> Result
         description,
         tags,
         activate,
+        max_failures,
     } = params;
     let deploy_name = name.map(|s| s.to_string()).unwrap_or_else(|| {
         let timestamp = Utc::now().format("%Y%m%d-%H%M%S");
@@ -309,16 +331,14 @@ pub async fn deploy_after_upload(params: &DeployAfterUploadParams<'_>) -> Result
         OutputLevel::Normal,
     );
 
-    let req = CreateDeploymentRequest {
-        deployment: CreateDeploymentParams {
-            name: deploy_name.clone(),
-            cohort_id: cohort_id.to_string(),
-            runtime_id: runtime_id.to_string(),
-            description: description.map(|s| s.to_string()),
-            filter_tags: tags.to_vec(),
-            max_failures: None,
-        },
-    };
+    let req = after_upload_request(
+        deploy_name.clone(),
+        cohort_id,
+        runtime_id,
+        *description,
+        tags,
+        *max_failures,
+    );
 
     let deployment = client.create_deployment(org, project, &req).await?;
 
@@ -477,6 +497,32 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("--max-failures"), "{msg}");
         assert!(!msg.contains("Not logged in"), "{msg}");
+    }
+
+    fn after_upload_body(max_failures: Option<u32>) -> serde_json::Value {
+        serde_json::to_value(after_upload_request(
+            "n".into(),
+            "c",
+            "r",
+            None,
+            &[],
+            max_failures,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn upload_max_failures_one_is_sent_in_the_body() {
+        assert_eq!(
+            after_upload_body(Some(1))["deployment"]["max_failures"],
+            serde_json::json!(1)
+        );
+    }
+
+    #[test]
+    fn upload_max_failures_omitted_sends_no_key() {
+        let v = after_upload_body(None);
+        assert!(v["deployment"].get("max_failures").is_none(), "{v}");
     }
 
     #[test]

@@ -835,6 +835,11 @@ enum ConnectCommands {
         /// Deploy after upload: activate immediately (skip draft)
         #[arg(long)]
         deploy_activate: bool,
+        /// Deploy after upload: halt the deployment after N device failures
+        /// (at least 1). Activation reaches every device in the cohort at once,
+        /// so a halt cannot recall devices already nudged.
+        #[arg(long)]
+        deploy_max_failures: Option<u32>,
         /// Output format (human prose or NDJSON event stream)
         #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
         output: crate::utils::output_format::OutputFormat,
@@ -4668,6 +4673,7 @@ async fn main() -> Result<()> {
                 deploy_name,
                 deploy_tag,
                 deploy_activate,
+                deploy_max_failures,
                 output,
             } => {
                 let profile_org = commands::connect::profile_organization_id(profile.as_deref())?;
@@ -4695,6 +4701,7 @@ async fn main() -> Result<()> {
                     deploy_name,
                     deploy_tags: deploy_tag,
                     deploy_activate,
+                    deploy_max_failures,
                     output,
                 };
                 cmd.execute().await?;
