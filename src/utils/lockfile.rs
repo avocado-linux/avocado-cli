@@ -521,6 +521,23 @@ pub struct RepoSnapshot {
     /// Provenance: snapshot mint time (from `snapshots-latest.json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<String>,
+    /// The organization whose private feed the snapshot belongs to
+    /// (`distro.org`), absent for Avocado's public feed. Part of the pin's
+    /// identity: the same release, channel and snapshot id under another org
+    /// is a different feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+}
+
+impl RepoSnapshot {
+    /// The channel as it appears in feed paths: `orgs/<org>/<channel>` for an
+    /// org's feed. See `Config::get_distro_feed_channel`.
+    pub fn feed_channel(&self) -> String {
+        match &self.org {
+            Some(org) => format!("orgs/{org}/{}", self.channel),
+            None => self.channel.clone(),
+        }
+    }
 }
 
 /// Source metadata for a fetched extension in the lock file
@@ -5020,6 +5037,7 @@ avocado-sdk-toolchain 0.1.0-r0.x86_64_avocadosdk
                 snapshot: "20260531T120000Z-qemux86-64".to_string(),
                 repo_url: Some("https://repo.example.com".to_string()),
                 created: Some("2026-05-31T12:00:00Z".to_string()),
+                org: None,
             },
         );
         lock.save(temp_dir.path()).unwrap();
@@ -5046,6 +5064,7 @@ avocado-sdk-toolchain 0.1.0-r0.x86_64_avocadosdk
                 snapshot: "SNAP".to_string(),
                 repo_url: None,
                 created: None,
+                org: None,
             },
         );
         assert!(lock.get_repo_snapshot("qemux86-64").is_some());
@@ -5070,6 +5089,7 @@ avocado-sdk-toolchain 0.1.0-r0.x86_64_avocadosdk
                 snapshot: "DISK".to_string(),
                 repo_url: None,
                 created: None,
+                org: None,
             },
         );
         on_disk.save(temp_dir.path()).unwrap();
@@ -5415,6 +5435,7 @@ avocado-sdk-toolchain 0.1.0-r0.x86_64_avocadosdk
             snapshot: id.to_string(),
             repo_url: None,
             created: None,
+            org: None,
         }
     }
 

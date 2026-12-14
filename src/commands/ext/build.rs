@@ -102,6 +102,287 @@ pub struct ExtBuildCommand {
     pub tui_context: Option<TuiContext>,
 }
 
+/// Shell helpers the per-service blocks of the confext script call. They are
+/// emitted once because the whole script is passed to the container as one
+/// argument, which Linux caps at 131,072 bytes.
+const SERVICE_HELPERS: &str = r#"# Helpers shared by every enable_services block below.
+#
+# Symlinks are followed inside the given root, for each part of the path: an
+# absolute link target such as /usr/lib/systemd/system/foo.service points into
+# that root, not into this build container. Prints the resolved path. Prints
+# nothing when more than 32 links are followed (the systemd limit), so the
+# path is not found.
+_avocado_resolve_in() {
+    resolved=""
+    rest="$2"
+    hops=0
+    while [ -n "$rest" ]; do
+        rest="${rest#/}"
+        part="${rest%%/*}"
+        case "$rest" in
+            */*) rest="/${rest#*/}" ;;
+            *) rest="" ;;
+        esac
+        case "$part" in
+            ""|.) continue ;;
+            ..) resolved="${resolved%/*}"; continue ;;
+        esac
+        if [ -L "$1$resolved/$part" ]; then
+            hops=$((hops + 1))
+            [ "$hops" -le 32 ] || return 0
+            link=$(readlink "$1$resolved/$part")
+            case "$link" in
+                /*) resolved="" ;;
+            esac
+            rest="/$link$rest"
+        else
+            resolved="$resolved/$part"
+        fi
+    done
+    printf '%s\n' "$1$resolved"
+}
+# Prints the drop-ins of the units given after the root, one per line, in the
+# order systemd applies them. Of drop-ins with the same basename only one
+# counts: systemd takes the one in /etc before /usr/lib and, within one
+# directory, the instance's before the template's. It then applies them
+# sorted by basename. The .d directory is resolved inside the root, as the
+# unit is, so an absolute link to it does not point into this container.
+_avocado_dropins() {
+    root="$1"
+    shift
+    seen_dropins="/"
+    for dropin_dir in /etc/systemd/system /usr/lib/systemd/system; do
+        for name in "$@"; do
+            dropin_path=$(_avocado_resolve_in "$root" "$dropin_dir/$name.d")
+            [ -n "$dropin_path" ] && [ -d "$dropin_path" ] || continue
+            for dropin in "$dropin_path/"*.conf; do
+                [ -f "$dropin" ] || continue
+                case "$seen_dropins" in
+                    */"${dropin##*/}"/*) continue ;;
+                esac
+                seen_dropins="$seen_dropins${dropin##*/}/"
+                printf '%s/%s\n' "${dropin##*/}" "$dropin"
+            done
+        done
+    done | LC_ALL=C sort -t/ -k1,1 | sed 's|^[^/]*/||'
+}
+# Prints the targets that the [Install] key $1 holds after the file $2 is
+# read, starting from the targets in $3. An empty assignment (WantedBy=)
+# drops the targets set before it, as in systemd. As systemd does, it accepts
+# whitespace before the key and around the "=".
+_avocado_install_key() {
+    AVOCADO_TARGETS="$3" awk -v key="$1" '
+        BEGIN { out = ENVIRON["AVOCADO_TARGETS"] }
+        /^[ \t]*\[/ { install = ($0 ~ /^[ \t]*\[Install\]/) }
+        install && match($0, "^[ \t]*" key "[ \t]*=") {
+            value = substr($0, RSTART + RLENGTH)
+            if (value ~ /^[ \t]*$/) out = ""
+            else { gsub(",", " ", value); out = out " " value }
+        }
+        END { print out }' "$2"
+}
+# [Install] can come from a drop-in as well as the unit body, and
+# `systemctl enable` honours a WantedBy= declared there. Reading only
+# the unit made the standard way to enable a vendor unit that ships
+# without an [Install] (a drop-in supplying one) invisible here, so
+# the build failed with the fix already sitting in the overlay.
+#
+# Each file is parsed as it is encountered, through a quoted "$1", so a
+# path with a space in it is never split. Call it for the unit first and
+# then for each drop-in in the order _avocado_dropins prints them.
+_avocado_collect_install() {
+    wanted_by=$(_avocado_install_key WantedBy "$1" "$wanted_by")
+    required_by=$(_avocado_install_key RequiredBy "$1" "$required_by")
+}
+_avocado_expand() {
+    printf '%s\n' "$1" | AVOCADO_INSTANCE="$instance" awk '{
+        i = ENVIRON["AVOCADO_INSTANCE"]; s = $0; out = ""
+        while ((p = index(s, "%")) > 0) {
+            c = substr(s, p + 1, 1); out = out substr(s, 1, p - 1)
+            if (c == "%") out = out "%"
+            else if (c == "i") out = out i
+            else if (c == "I" && index(i, "\\") == 0) { u = i; gsub("-", "/", u); out = out u }
+            else exit 1
+            s = substr(s, p + 2)
+        }
+        print out s
+    }' && return
+    echo "Error: enable_services lists $service, whose [Install] names $1, with a specifier this build cannot expand. Only %i, %I and %% are supported."
+    return 1
+}
+# systemd expands specifiers in WantedBy= and RequiredBy=, but not in
+# the path of a .wants or .requires directory, so the link must use the
+# expanded target. For a unit that is not an instance, such as
+# foo.service, %n expands to foo.service, and %N and %p expand to foo.
+_avocado_rootfs_links() {
+    for target in $2; do
+        case "$target" in
+            *%*)
+                expanded=$(printf '%s\n' "$target" | AVOCADO_UNIT="$service" awk '{
+                    n = ENVIRON["AVOCADO_UNIT"]; p = n; sub(/\.[^.]*$/, "", p); s = $0; out = ""
+                    while ((i = index(s, "%")) > 0) {
+                        c = substr(s, i + 1, 1); out = out substr(s, 1, i - 1)
+                        if (c == "%") out = out "%"
+                        else if (c == "n") out = out n
+                        else if (c == "N" || c == "p") out = out p
+                        else exit 1
+                        s = substr(s, i + 2)
+                    }
+                    print out s
+                }') || {
+                    echo "  overlay/etc/systemd/system/<target>.$1/$service -> $rootfs_unit"
+                    echo "  The unit has $3=$target, with a specifier this build cannot expand. Expand it by hand to get <target>."
+                    continue
+                }
+                target="$expanded"
+                ;;
+        esac
+        echo "  overlay/etc/systemd/system/$target.$1/$service -> $rootfs_unit"
+    done
+}
+# Enables the unit named by $service into $sysroot, as the block for each service
+# below sets them. Defined once because the whole script is passed to the
+# container as one argument, which Linux caps in size.
+_avocado_enable_service() {
+# Search the same unit directories systemd does, in its precedence order, rather
+# than /usr/lib alone. A unit shipped under /etc is a legitimate placement that
+# systemd resolves and prefers, but looking only in /usr/lib skipped it: the
+# extension merged, presented the unit, and left it disabled with nothing at
+# runtime to say why.
+#
+# An instance (foo@bar.service) is never a file: systemd loads it from its
+# template (foo@.service), and `systemctl enable` links the instance name to the
+# template. An exact instance file still wins, as it does in systemd. The
+# instance must be nonempty: foo@.service is the template itself, not an
+# instance, and gets no fallback.
+template=""
+case "$service" in
+    *@?*.*) template="${service%%@*}@.${service##*.}" ;;
+esac
+unit_file=""
+unit_target=""
+for name in "$service" $template; do
+    for unit_dir in /etc/systemd/system /usr/lib/systemd/system; do
+        resolved=$(_avocado_resolve_in "$sysroot" "$unit_dir/$name")
+        if [ ! -L "$resolved" ] && [ -f "$resolved" ]; then
+            unit_file="$resolved"
+            unit_target="$unit_dir/$name"
+            break 2
+        fi
+    done
+done
+
+if [ -n "$unit_file" ]; then
+    echo "Enabling service: $service (found at $unit_target) in sysroot $sysroot"
+
+    # Targets can name the instance through specifiers, as templates do
+    # (WantedBy=sys-subsystem-net-devices-%i.device); `systemctl enable`
+    # expands them, so link under the expanded name or systemd never reads
+    # the .wants directory. %i is the instance as written, %I unescaped
+    # ("-" is "/"), %% a literal %. Any other specifier fails the build
+    # rather than linking a name systemd will not read.
+    instance=""
+    if [ -n "$template" ]; then instance="${service#*@}"; instance="${instance%.*}"; fi
+    wanted_by=""
+    required_by=""
+    _avocado_collect_install "$unit_file"
+    # An instance also reads its template's drop-ins, as systemd does, so an
+    # instance override can drop the template's WantedBy=.
+    while IFS= read -r dropin; do
+        [ -n "$dropin" ] || continue
+        _avocado_collect_install "$dropin"
+    done <<AVOCADO_DROPINS
+$(_avocado_dropins "$sysroot" "$service" $template)
+AVOCADO_DROPINS
+    # Unquoted: collapses the separators left by accumulation so the
+    # emptiness checks below see "" rather than a run of spaces.
+    wanted_by=$(echo $wanted_by)
+    required_by=$(echo $required_by)
+
+    for target in $wanted_by; do
+        target=$(_avocado_expand "$target") || { echo "$target"; exit 1; }
+        target_dir="$sysroot/etc/systemd/system/$target.wants"
+        mkdir -p "$target_dir"
+        ln -sf "$unit_target" "$target_dir/$service"
+        printf '%s\0' "etc/systemd/system/$target.wants/$service" >> "$overlay_list"
+        echo "Created symlink: $target_dir/$service -> $unit_target"
+    done
+
+    for target in $required_by; do
+        target=$(_avocado_expand "$target") || { echo "$target"; exit 1; }
+        target_dir="$sysroot/etc/systemd/system/$target.requires"
+        mkdir -p "$target_dir"
+        ln -sf "$unit_target" "$target_dir/$service"
+        printf '%s\0' "etc/systemd/system/$target.requires/$service" >> "$overlay_list"
+        echo "Created symlink: $target_dir/$service -> $unit_target"
+    done
+
+    # No WantedBy= or RequiredBy= in the unit or its drop-ins enables nothing,
+    # so the declaration is unmet just as surely as a missing unit - fail
+    # rather than warn.
+    if [ -z "$wanted_by" ] && [ -z "$required_by" ]; then
+        echo "Error: enable_services lists $service, but the unit and its drop-ins have no WantedBy= or RequiredBy=, so there is no target to enable it into. Add an [Install] section with WantedBy= to the unit, or add a drop-in such as overlay/usr/lib/systemd/system/$service.d/install.conf that holds '[Install]' and 'WantedBy=multi-user.target'. Or drop it from enable_services."
+        exit 1
+    fi
+    echo "Successfully enabled $service"
+elif [ -n "$template" ]; then
+    # A template from the rootfs (serial-getty@.service ships with systemd) is
+    # out of this build's sight, and nothing on the device enables the
+    # instance at merge time, so it fails like any missing unit.
+    echo "Error: enable_services lists $service, but its template $template is not in the extension sysroot ($sysroot). If the template comes from the rootfs, drop $service from enable_services and ship the link in the overlay instead: overlay/etc/systemd/system/<target>.wants/$service -> /usr/lib/systemd/system/$template."
+    exit 1
+else
+    # A unit from the rootfs (systemd-networkd.service ships with systemd) is
+    # out of this build's sight, and nothing on the device enables it at merge
+    # time. Look it up in the rootfs sysroot only to give the exact overlay
+    # link. A bare template (foo@.service) cannot be linked into a .wants
+    # directory, so it gets the plain missing-unit error.
+    rootfs_unit=""
+    rootfs_file=""
+    case "$service" in
+        *@.*) ;;
+        *)
+            for unit_dir in /etc/systemd/system /usr/lib/systemd/system; do
+                path=$(_avocado_resolve_in "$AVOCADO_PREFIX/rootfs" "$unit_dir/$service")
+                if [ ! -L "$path" ] && [ -f "$path" ]; then
+                    rootfs_unit="$unit_dir/$service"
+                    rootfs_file="$path"
+                    break
+                fi
+            done
+            ;;
+    esac
+    if [ -n "$rootfs_unit" ]; then
+        # The advice uses the same [Install] rules as an extension unit: the
+        # unit, then its drop-ins in the rootfs.
+        wanted_by=""
+        required_by=""
+        _avocado_collect_install "$rootfs_file"
+        while IFS= read -r dropin; do
+            [ -n "$dropin" ] || continue
+            _avocado_collect_install "$dropin"
+        done <<AVOCADO_DROPINS
+$(_avocado_dropins "$AVOCADO_PREFIX/rootfs" "$service")
+AVOCADO_DROPINS
+        rootfs_wanted_by=$(echo $wanted_by)
+        rootfs_required_by=$(echo $required_by)
+        rootfs_error="Error: enable_services lists $service, but $service is a rootfs unit ($rootfs_unit), not part of the extension sysroot ($sysroot). enable_services does not support rootfs units yet."
+        rootfs_risk="The extension then depends on the rootfs providing this unit, and nothing checks that"
+        if [ -n "$rootfs_wanted_by$rootfs_required_by" ]; then
+            echo "$rootfs_error As a workaround, drop $service from enable_services and ship these links in the overlay. $rootfs_risk:"
+        else
+            rootfs_wanted_by="multi-user.target"
+            echo "$rootfs_error As a workaround, drop $service from enable_services and ship a link in the overlay. $rootfs_risk. The unit and its drop-ins have no WantedBy= or RequiredBy=, so you must pick the target. This link uses multi-user.target as an example:"
+        fi
+        _avocado_rootfs_links wants "$rootfs_wanted_by" WantedBy
+        _avocado_rootfs_links requires "$rootfs_required_by" RequiredBy
+    else
+        echo "Error: enable_services lists $service, but no such unit exists in the extension sysroot ($sysroot) or the rootfs under /etc/systemd/system or /usr/lib/systemd/system. Install the package that provides it in the extension, or ship the unit in overlay/usr/lib/systemd/system/."
+    fi
+    exit 1
+fi
+}
+"#;
 impl ExtBuildCommand {
     pub fn new(
         extension: String,
@@ -1503,281 +1784,11 @@ sysroot="$AVOCADO_EXT_SYSROOTS/{}"
 overlay_list="$AVOCADO_PREFIX/.stamps/ext/{}/overlay${{AVOCADO_RUNTIME:+.$AVOCADO_RUNTIME}}.files"
 service="{}"
 
-# Search the same unit directories systemd does, in its precedence order, rather
-# than /usr/lib alone. A unit shipped under /etc is a legitimate placement that
-# systemd resolves and prefers, but looking only in /usr/lib skipped it: the
-# extension merged, presented the unit, and left it disabled with nothing at
-# runtime to say why.
-#
-# An instance (foo@bar.service) is never a file: systemd loads it from its
-# template (foo@.service), and `systemctl enable` links the instance name to the
-# template. An exact instance file still wins, as it does in systemd. The
-# instance must be nonempty: foo@.service is the template itself, not an
-# instance, and gets no fallback.
-template=""
-case "$service" in
-    *@?*.*) template="${{service%%@*}}@.${{service##*.}}" ;;
-esac
-#
-# Symlinks are followed inside the given root, for each part of the path: an
-# absolute link target such as /usr/lib/systemd/system/foo.service points into
-# that root, not into this build container. Prints the resolved path. Prints
-# nothing when more than 32 links are followed (the systemd limit), so the
-# path is not found.
-_avocado_resolve_in() {{
-    resolved=""
-    rest="$2"
-    hops=0
-    while [ -n "$rest" ]; do
-        rest="${{rest#/}}"
-        part="${{rest%%/*}}"
-        case "$rest" in
-            */*) rest="/${{rest#*/}}" ;;
-            *) rest="" ;;
-        esac
-        case "$part" in
-            ""|.) continue ;;
-            ..) resolved="${{resolved%/*}}"; continue ;;
-        esac
-        if [ -L "$1$resolved/$part" ]; then
-            hops=$((hops + 1))
-            [ "$hops" -le 32 ] || return 0
-            link=$(readlink "$1$resolved/$part")
-            case "$link" in
-                /*) resolved="" ;;
-            esac
-            rest="/$link$rest"
-        else
-            resolved="$resolved/$part"
-        fi
-    done
-    printf '%s\n' "$1$resolved"
-}}
-# Prints the drop-ins of the units given after the root, one per line, in the
-# order systemd applies them. Of drop-ins with the same basename only one
-# counts: systemd takes the one in /etc before /usr/lib and, within one
-# directory, the instance's before the template's. It then applies them
-# sorted by basename. The .d directory is resolved inside the root, as the
-# unit is, so an absolute link to it does not point into this container.
-_avocado_dropins() {{
-    root="$1"
-    shift
-    seen_dropins="/"
-    for dropin_dir in /etc/systemd/system /usr/lib/systemd/system; do
-        for name in "$@"; do
-            dropin_path=$(_avocado_resolve_in "$root" "$dropin_dir/$name.d")
-            [ -n "$dropin_path" ] && [ -d "$dropin_path" ] || continue
-            for dropin in "$dropin_path/"*.conf; do
-                [ -f "$dropin" ] || continue
-                case "$seen_dropins" in
-                    */"${{dropin##*/}}"/*) continue ;;
-                esac
-                seen_dropins="$seen_dropins${{dropin##*/}}/"
-                printf '%s/%s\n' "${{dropin##*/}}" "$dropin"
-            done
-        done
-    done | LC_ALL=C sort -t/ -k1,1 | sed 's|^[^/]*/||'
-}}
-# Prints the targets that the [Install] key $1 holds after the file $2 is
-# read, starting from the targets in $3. An empty assignment (WantedBy=)
-# drops the targets set before it, as in systemd. As systemd does, it accepts
-# whitespace before the key and around the "=".
-_avocado_install_key() {{
-    AVOCADO_TARGETS="$3" awk -v key="$1" '
-        BEGIN {{ out = ENVIRON["AVOCADO_TARGETS"] }}
-        /^[ \t]*\[/ {{ install = ($0 ~ /^[ \t]*\[Install\]/) }}
-        install && match($0, "^[ \t]*" key "[ \t]*=") {{
-            value = substr($0, RSTART + RLENGTH)
-            if (value ~ /^[ \t]*$/) out = ""
-            else {{ gsub(",", " ", value); out = out " " value }}
-        }}
-        END {{ print out }}' "$2"
-}}
-# [Install] can come from a drop-in as well as the unit body, and
-# `systemctl enable` honours a WantedBy= declared there. Reading only
-# the unit made the standard way to enable a vendor unit that ships
-# without an [Install] (a drop-in supplying one) invisible here, so
-# the build failed with the fix already sitting in the overlay.
-#
-# Each file is parsed as it is encountered, through a quoted "$1", so a
-# path with a space in it is never split. Call it for the unit first and
-# then for each drop-in in the order _avocado_dropins prints them.
-_avocado_collect_install() {{
-    wanted_by=$(_avocado_install_key WantedBy "$1" "$wanted_by")
-    required_by=$(_avocado_install_key RequiredBy "$1" "$required_by")
-}}
-unit_file=""
-unit_target=""
-for name in "$service" $template; do
-    for unit_dir in /etc/systemd/system /usr/lib/systemd/system; do
-        resolved=$(_avocado_resolve_in "$sysroot" "$unit_dir/$name")
-        if [ ! -L "$resolved" ] && [ -f "$resolved" ]; then
-            unit_file="$resolved"
-            unit_target="$unit_dir/$name"
-            break 2
-        fi
-    done
-done
-
-if [ -n "$unit_file" ]; then
-    echo "Enabling service: $service (found at $unit_target) in sysroot $sysroot"
-
-    # Targets can name the instance through specifiers, as templates do
-    # (WantedBy=sys-subsystem-net-devices-%i.device); `systemctl enable`
-    # expands them, so link under the expanded name or systemd never reads
-    # the .wants directory. %i is the instance as written, %I unescaped
-    # ("-" is "/"), %% a literal %. Any other specifier fails the build
-    # rather than linking a name systemd will not read.
-    instance=""
-    if [ -n "$template" ]; then instance="${{service#*@}}"; instance="${{instance%.*}}"; fi
-    _avocado_expand() {{
-        printf '%s\n' "$1" | AVOCADO_INSTANCE="$instance" awk '{{
-            i = ENVIRON["AVOCADO_INSTANCE"]; s = $0; out = ""
-            while ((p = index(s, "%")) > 0) {{
-                c = substr(s, p + 1, 1); out = out substr(s, 1, p - 1)
-                if (c == "%") out = out "%"
-                else if (c == "i") out = out i
-                else if (c == "I" && index(i, "\\") == 0) {{ u = i; gsub("-", "/", u); out = out u }}
-                else exit 1
-                s = substr(s, p + 2)
-            }}
-            print out s
-        }}' && return
-        echo "Error: enable_services lists $service, whose [Install] names $1, with a specifier this build cannot expand. Only %i, %I and %% are supported."
-        return 1
-    }}
-    wanted_by=""
-    required_by=""
-    _avocado_collect_install "$unit_file"
-    # An instance also reads its template's drop-ins, as systemd does, so an
-    # instance override can drop the template's WantedBy=.
-    while IFS= read -r dropin; do
-        [ -n "$dropin" ] || continue
-        _avocado_collect_install "$dropin"
-    done <<AVOCADO_DROPINS
-$(_avocado_dropins "$sysroot" "$service" $template)
-AVOCADO_DROPINS
-    # Unquoted: collapses the separators left by accumulation so the
-    # emptiness checks below see "" rather than a run of spaces.
-    wanted_by=$(echo $wanted_by)
-    required_by=$(echo $required_by)
-
-    for target in $wanted_by; do
-        target=$(_avocado_expand "$target") || {{ echo "$target"; exit 1; }}
-        target_dir="$sysroot/etc/systemd/system/$target.wants"
-        mkdir -p "$target_dir"
-        ln -sf "$unit_target" "$target_dir/$service"
-        printf '%s\0' "etc/systemd/system/$target.wants/$service" >> "$overlay_list"
-        echo "Created symlink: $target_dir/$service -> $unit_target"
-    done
-
-    for target in $required_by; do
-        target=$(_avocado_expand "$target") || {{ echo "$target"; exit 1; }}
-        target_dir="$sysroot/etc/systemd/system/$target.requires"
-        mkdir -p "$target_dir"
-        ln -sf "$unit_target" "$target_dir/$service"
-        printf '%s\0' "etc/systemd/system/$target.requires/$service" >> "$overlay_list"
-        echo "Created symlink: $target_dir/$service -> $unit_target"
-    done
-
-    # No WantedBy= or RequiredBy= in the unit or its drop-ins enables nothing,
-    # so the declaration is unmet just as surely as a missing unit - fail
-    # rather than warn.
-    if [ -z "$wanted_by" ] && [ -z "$required_by" ]; then
-        echo "Error: enable_services lists $service, but the unit and its drop-ins have no WantedBy= or RequiredBy=, so there is no target to enable it into. Add an [Install] section with WantedBy= to the unit, or add a drop-in such as overlay/usr/lib/systemd/system/$service.d/install.conf that holds '[Install]' and 'WantedBy=multi-user.target'. Or drop it from enable_services."
-        exit 1
-    fi
-    echo "Successfully enabled $service"
-elif [ -n "$template" ]; then
-    # A template from the rootfs (serial-getty@.service ships with systemd) is
-    # out of this build's sight, and nothing on the device enables the
-    # instance at merge time, so it fails like any missing unit.
-    echo "Error: enable_services lists $service, but its template $template is not in the extension sysroot ($sysroot). If the template comes from the rootfs, drop $service from enable_services and ship the link in the overlay instead: overlay/etc/systemd/system/<target>.wants/$service -> /usr/lib/systemd/system/$template."
-    exit 1
-else
-    # A unit from the rootfs (systemd-networkd.service ships with systemd) is
-    # out of this build's sight, and nothing on the device enables it at merge
-    # time. Look it up in the rootfs sysroot only to give the exact overlay
-    # link. A bare template (foo@.service) cannot be linked into a .wants
-    # directory, so it gets the plain missing-unit error.
-    rootfs_unit=""
-    rootfs_file=""
-    case "$service" in
-        *@.*) ;;
-        *)
-            for unit_dir in /etc/systemd/system /usr/lib/systemd/system; do
-                path=$(_avocado_resolve_in "$AVOCADO_PREFIX/rootfs" "$unit_dir/$service")
-                if [ ! -L "$path" ] && [ -f "$path" ]; then
-                    rootfs_unit="$unit_dir/$service"
-                    rootfs_file="$path"
-                    break
-                fi
-            done
-            ;;
-    esac
-    if [ -n "$rootfs_unit" ]; then
-        # The advice uses the same [Install] rules as an extension unit: the
-        # unit, then its drop-ins in the rootfs.
-        wanted_by=""
-        required_by=""
-        _avocado_collect_install "$rootfs_file"
-        while IFS= read -r dropin; do
-            [ -n "$dropin" ] || continue
-            _avocado_collect_install "$dropin"
-        done <<AVOCADO_DROPINS
-$(_avocado_dropins "$AVOCADO_PREFIX/rootfs" "$service")
-AVOCADO_DROPINS
-        rootfs_wanted_by=$(echo $wanted_by)
-        rootfs_required_by=$(echo $required_by)
-        rootfs_error="Error: enable_services lists $service, but $service is a rootfs unit ($rootfs_unit), not part of the extension sysroot ($sysroot). enable_services does not support rootfs units yet."
-        rootfs_risk="The extension then depends on the rootfs providing this unit, and nothing checks that"
-        if [ -n "$rootfs_wanted_by$rootfs_required_by" ]; then
-            echo "$rootfs_error As a workaround, drop $service from enable_services and ship these links in the overlay. $rootfs_risk:"
-        else
-            rootfs_wanted_by="multi-user.target"
-            echo "$rootfs_error As a workaround, drop $service from enable_services and ship a link in the overlay. $rootfs_risk. The unit and its drop-ins have no WantedBy= or RequiredBy=, so you must pick the target. This link uses multi-user.target as an example:"
-        fi
-        # systemd expands specifiers in WantedBy= and RequiredBy=, but not in
-        # the path of a .wants or .requires directory, so the link must use the
-        # expanded target. For a unit that is not an instance, such as
-        # foo.service, %n expands to foo.service, and %N and %p expand to foo.
-        _avocado_rootfs_links() {{
-            for target in $2; do
-                case "$target" in
-                    *%*)
-                        expanded=$(printf '%s\n' "$target" | AVOCADO_UNIT="$service" awk '{{
-                            n = ENVIRON["AVOCADO_UNIT"]; p = n; sub(/\.[^.]*$/, "", p); s = $0; out = ""
-                            while ((i = index(s, "%")) > 0) {{
-                                c = substr(s, i + 1, 1); out = out substr(s, 1, i - 1)
-                                if (c == "%") out = out "%"
-                                else if (c == "n") out = out n
-                                else if (c == "N" || c == "p") out = out p
-                                else exit 1
-                                s = substr(s, i + 2)
-                            }}
-                            print out s
-                        }}') || {{
-                            echo "  overlay/etc/systemd/system/<target>.$1/$service -> $rootfs_unit"
-                            echo "  The unit has $3=$target, with a specifier this build cannot expand. Expand it by hand to get <target>."
-                            continue
-                        }}
-                        target="$expanded"
-                        ;;
-                esac
-                echo "  overlay/etc/systemd/system/$target.$1/$service -> $rootfs_unit"
-            done
-        }}
-        _avocado_rootfs_links wants "$rootfs_wanted_by" WantedBy
-        _avocado_rootfs_links requires "$rootfs_required_by" RequiredBy
-    else
-        echo "Error: enable_services lists $service, but no such unit exists in the extension sysroot ($sysroot) or the rootfs under /etc/systemd/system or /usr/lib/systemd/system. Install the package that provides it in the extension, or ship the unit in overlay/usr/lib/systemd/system/."
-    fi
-    exit 1
-fi"#,
+_avocado_enable_service"#,
                     service, self.extension, self.extension, service
                 ));
             }
-            service_commands.join("\n")
+            format!("\n{SERVICE_HELPERS}{}", service_commands.join("\n"))
         } else {
             String::new()
         };
@@ -2827,10 +2838,100 @@ extensions:
             "/opt/src",
         );
         let start = script
-            .find("# Enable service file for")
+            .find("# Helpers shared by every enable_services block below.")
             .expect("no enable block");
-        let end = script[start..].find("\nfi").expect("no block end") + start + 3;
+        let call = "\n_avocado_enable_service\n";
+        let end = script[start..].find(call).expect("no block end") + start + call.len();
         script[start..end].to_string()
+    }
+
+    fn confext_script_with_services(services: &[String]) -> String {
+        let cmd = ExtBuildCommand {
+            extension: "sysroot".to_string(),
+            config_path: "avocado.yaml".to_string(),
+            ..Default::default()
+        };
+        cmd.create_confext_build_script(
+            "1.0",
+            &["system".to_string()],
+            None,
+            services,
+            &[],
+            &[],
+            None,
+            None,
+            false,
+            "/opt/src",
+        )
+    }
+
+    /// The script is passed to the container as one `bash -c` argument, which
+    /// Linux caps at 131,072 bytes, so what each service adds has to stay small.
+    #[test]
+    fn each_enabled_service_adds_only_a_few_hundred_bytes_to_the_script() {
+        let names =
+            |n: usize| -> Vec<String> { (0..n).map(|i| format!("svc{i}.service")).collect() };
+        let one = confext_script_with_services(&names(1)).len();
+        let fifteen = confext_script_with_services(&names(15)).len();
+        let per_service = (fifteen - one) / 14;
+        assert!(per_service < 500, "each service adds {per_service} bytes");
+    }
+
+    /// Services enabled one after another in one script all get their links,
+    /// and no state carries from one to the next.
+    #[test]
+    fn several_services_in_one_script_are_each_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysroot = tmp.path().join("sysroot");
+        let unit_dir = sysroot.join("usr/lib/systemd/system");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::write(
+            unit_dir.join("a.service"),
+            "[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unit_dir.join("b.service"),
+            "[Service]\nExecStart=/bin/true\n[Install]\nRequiredBy=network.target\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unit_dir.join("t@.service"),
+            "[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=x-%i.target\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join(".stamps/ext/sysroot")).unwrap();
+
+        let script = confext_script_with_services(&[
+            "a.service".to_string(),
+            "b.service".to_string(),
+            "t@one.service".to_string(),
+        ]);
+        let start = script
+            .find("# Helpers shared by every enable_services block below.")
+            .expect("no enable block");
+        let call = "\n_avocado_enable_service\n";
+        let end = script.rfind(call).expect("no block end") + call.len();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script[start..end])
+            .env("AVOCADO_EXT_SYSROOTS", tmp.path())
+            .env("AVOCADO_PREFIX", tmp.path())
+            .output()
+            .expect("run fragment");
+        assert!(
+            out.status.success(),
+            "fragment failed: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+
+        let etc = sysroot.join("etc/systemd/system");
+        assert!(etc.join("multi-user.target.wants/a.service").is_symlink());
+        assert!(etc.join("network.target.requires/b.service").is_symlink());
+        assert!(etc.join("x-one.target.wants/t@one.service").is_symlink());
+        // a.service's WantedBy did not leak into the services after it.
+        assert!(!etc.join("multi-user.target.wants/b.service").exists());
+        assert!(!etc.join("multi-user.target.wants/t@one.service").exists());
     }
 
     #[test]

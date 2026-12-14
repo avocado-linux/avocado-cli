@@ -1784,6 +1784,7 @@ mod tests {
             snapshot: "20261027-1".into(),
             repo_url: None,
             created: None,
+            org: None,
         }
     }
 

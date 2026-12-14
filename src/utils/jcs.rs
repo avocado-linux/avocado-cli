@@ -1,9 +1,8 @@
-//! JCS (JSON Canonicalization Scheme, RFC 8785) encoder and TUF key ID computation.
+//! JCS (JSON Canonicalization Scheme, RFC 8785) encoder.
 //!
 //! Produces identical canonical JSON as the server's `Signer.jcs_encode/1`,
 //! which is critical for signature verification.
 
-use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
 /// Encode bytes as lowercase hex string.
@@ -44,25 +43,17 @@ pub fn jcs_encode(value: &serde_json::Value) -> String {
     }
 }
 
-/// Compute the TUF key ID for an ed25519 public key.
-///
-/// Must match the server's `Signer.compute_key_id/1`:
-/// `sha256_hex({"keytype":"ed25519","keyval":{"public":"<hex>"},"scheme":"ed25519"})`
-///
-/// NOTE: This is different from `signing_keys::generate_keyid` which hashes
-/// the raw public key bytes. The TUF key ID hashes the canonical key descriptor.
-pub fn compute_tuf_key_id(public_hex: &str) -> String {
-    let canonical = format!(
-        r#"{{"keytype":"ed25519","keyval":{{"public":"{}"}},"scheme":"ed25519"}}"#,
-        public_hex
-    );
-    let hash = Sha256::digest(canonical.as_bytes());
-    hex_encode(&hash)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The TUF key ID of an Ed25519 key. It must match the server's
+    /// `Signer.compute_key_id/1`:
+    /// `sha256_hex({"keytype":"ed25519","keyval":{"public":"<hex>"},"scheme":"ed25519"})`.
+    /// Not `signing_keys::generate_keyid`, which hashes the raw key bytes.
+    fn compute_tuf_key_id(public_hex: &str) -> String {
+        crate::utils::update_signing::TufPublicKey::ed25519(public_hex).key_id()
+    }
 
     #[test]
     fn test_jcs_sorts_object_keys() {

@@ -158,3 +158,14 @@ fn rubicon_servo_width_is_zero_or_400_to_2600() {
         );
     }
 }
+
+#[test]
+fn distro_org_is_accepted_as_one_url_safe_segment() {
+    assert!(accepts(
+        "distro:\n  release: 2026\n  channel: next\n  org: 0190a0b1-0000-7000-8000-00000000c0de\n"
+    ));
+    assert!(!accepts(
+        "distro:\n  release: 2026\n  channel: next\n  org: a/b\n"
+    ));
+    assert!(!accepts("distro:\n  org: 5\n"));
+}

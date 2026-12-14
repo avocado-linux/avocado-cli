@@ -577,6 +577,7 @@ mod tests {
                 snapshot: "320".to_string(),
                 repo_url: None,
                 created: None,
+                org: None,
             },
         );
         lock.save(dir.path()).unwrap();
@@ -633,6 +634,7 @@ mod tests {
                 snapshot: "320".to_string(),
                 repo_url: None,
                 created: None,
+                org: None,
             },
         );
         lock.save(dir.path()).unwrap();

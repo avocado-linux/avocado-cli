@@ -126,16 +126,29 @@ pub fn compute_file_hash(file_path: &Path, algorithm: &ChecksumAlgorithm) -> Res
 
 /// Load a signing key from disk
 fn load_signing_key(keyid: &str) -> Result<SecretKey> {
+    let key_file_path = super::signing_keys::get_key_file_path(keyid)?.with_extension("key");
+    load_signing_key_from(&key_file_path, keyid)
+}
+
+/// Load the Ed25519 key in `key_file_path` (a base64 32-byte seed).
+fn load_signing_key_from(key_file_path: &std::path::Path, keyid: &str) -> Result<SecretKey> {
     use ed25519_compact::{KeyPair, Seed};
 
-    let key_file_path = super::signing_keys::get_key_file_path(keyid)?.with_extension("key");
-
-    let private_key_b64 = fs::read_to_string(&key_file_path).with_context(|| {
+    let private_key_b64 = fs::read_to_string(key_file_path).with_context(|| {
         format!(
             "Failed to read private key file: {}",
             key_file_path.display()
         )
     })?;
+
+    if private_key_b64
+        .trim_start()
+        .starts_with(super::signing_keys::MLDSA65_KEY_PREFIX)
+    {
+        anyhow::bail!(
+            "Signing key {keyid} is an ML-DSA-65 key; image signatures need an ed25519 key"
+        );
+    }
 
     let private_key_bytes = BASE64_STANDARD
         .decode(private_key_b64.trim())
@@ -460,6 +473,25 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn image_signing_refuses_an_mldsa65_key_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keyid = "pqkey";
+        std::fs::write(
+            tmp.path().join(format!("{keyid}.key")),
+            format!(
+                "{}{}",
+                crate::utils::signing_keys::MLDSA65_KEY_PREFIX,
+                BASE64_STANDARD.encode([9u8; 32])
+            ),
+        )
+        .unwrap();
+        let err = load_signing_key_from(&tmp.path().join(keyid).with_extension("key"), keyid)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("ML-DSA-65"), "{err}");
+    }
     use super::*;
     use ed25519_compact::{KeyPair, Seed};
 

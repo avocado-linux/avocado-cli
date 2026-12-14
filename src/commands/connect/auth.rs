@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 use crate::commands::connect::client::{
     self, ConnectClient, ConnectConfig, OrgInfo, Profile, ProfileUser,
 };
-use crate::utils::output::{print_error, print_info, print_success, OutputLevel};
+use crate::utils::output::{print_error, print_info, print_success, print_warning, OutputLevel};
 use crate::utils::output_format::{emit_json_event, emit_json_object};
 
 /// Re-export so existing main.rs `use commands::connect::auth::OutputFormat` keeps working.
@@ -267,11 +267,13 @@ impl ConnectAuthLoginCommand {
         };
 
         let mut config = client::load_stored_config()?;
-        let is_new_config = config.is_none();
         let existed = config
             .as_ref()
             .map(|c| c.profiles.contains_key(profile_name))
             .unwrap_or(false);
+        let was_default = config
+            .as_ref()
+            .is_some_and(|c| c.default_profile == profile_name);
 
         let cfg = match config.as_mut() {
             Some(cfg) => {
@@ -283,13 +285,14 @@ impl ConnectAuthLoginCommand {
 
         client::save_config(&cfg)?;
 
-        let action = if is_new_config {
-            format!("Created new profile '{profile_name}' (set as default)")
-        } else if existed {
+        let mut action = if existed {
             format!("Updated profile '{profile_name}'")
         } else {
             format!("Created new profile '{profile_name}'")
         };
+        if cfg.default_profile == profile_name && !was_default {
+            action.push_str(" (set as default)");
+        }
 
         if self.output.is_json() {
             emit_json_event(&serde_json::json!({
@@ -686,6 +689,7 @@ impl ConnectAuthLogoutCommand {
                 let profile_name = self.profile.as_deref().unwrap_or(&cfg.default_profile);
                 let profile_name = profile_name.to_string(); // avoid borrow issue
 
+                let default_before = cfg.default_profile.clone();
                 if !cfg.remove_profile(&profile_name) {
                     let available: Vec<&str> = cfg.profiles.keys().map(|s| s.as_str()).collect();
                     if self.output.is_json() {
@@ -719,16 +723,24 @@ impl ConnectAuthLogoutCommand {
                     client::save_config(&cfg)?;
                 }
 
+                let new_default = new_default_after_logout(&cfg, &default_before);
                 if self.output.is_json() {
                     emit_json_object(&serde_json::json!({
                         "logged_out": true,
                         "profile_name": profile_name,
+                        "default_profile": cfg
+                            .profiles
+                            .contains_key(&cfg.default_profile)
+                            .then_some(cfg.default_profile.as_str()),
                     }));
                 } else {
                     print_success(
                         &format!("Logged out of profile '{profile_name}'. Credentials removed."),
                         OutputLevel::Normal,
                     );
+                    if let Some(notice) = new_default {
+                        print_warning(&notice, OutputLevel::Normal);
+                    }
                 }
             }
             None => {
@@ -744,6 +756,19 @@ impl ConnectAuthLogoutCommand {
         }
         Ok(())
     }
+}
+
+/// When logging out moved the default to another profile, the notice that
+/// names it and its server, so the next command's target is not a surprise.
+fn new_default_after_logout(cfg: &client::ConnectConfig, default_before: &str) -> Option<String> {
+    if cfg.default_profile == default_before {
+        return None;
+    }
+    let profile = cfg.profiles.get(&cfg.default_profile)?;
+    Some(format!(
+        "'{}' ({}) is now the default profile. Use --profile to pick another.",
+        cfg.default_profile, profile.api_url
+    ))
 }
 
 pub struct ConnectAuthStatusCommand {
@@ -888,6 +913,40 @@ impl ConnectAuthStatusCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Logging out of the default names the profile that took over and its
+    /// server; logging out of another profile says nothing about the default.
+    #[test]
+    fn logout_of_the_default_names_the_new_default_and_its_server() {
+        let profile = |url: &str| Profile {
+            api_url: url.to_string(),
+            token: String::new(),
+            user: ProfileUser {
+                email: String::new(),
+                name: String::new(),
+            },
+            created_at: String::new(),
+            organization_id: None,
+        };
+        let mut cfg = ConnectConfig::new_with_profile("dev", profile("https://staging.example"));
+        cfg.upsert_profile("prod", profile("https://connect.example"));
+        cfg.upsert_profile("test", profile("https://test.example"));
+
+        assert!(cfg.remove_profile("test"));
+        assert_eq!(new_default_after_logout(&cfg, "dev"), None);
+
+        assert!(cfg.remove_profile("dev"));
+        let notice = new_default_after_logout(&cfg, "dev").expect("the default moved");
+        assert!(notice.contains("'prod'"), "{notice}");
+        assert!(notice.contains("https://connect.example"), "{notice}");
+
+        assert!(cfg.remove_profile("prod"));
+        assert_eq!(
+            new_default_after_logout(&cfg, "prod"),
+            None,
+            "no profile left"
+        );
+    }
 
     /// A pasted callback URL (ssh, headless host) gives the same code and state
     /// as the redirect the local listener would have read.

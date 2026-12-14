@@ -20,6 +20,16 @@ impl ConnectKeysRegisterCommand {
             .get_key(&self.key_name)
             .with_context(|| format!("Signing key '{}' not found. Run 'avocado signing-keys list' to see available keys.", self.key_name))?;
 
+        // Connect's delegate keys are Ed25519 and the request carries no
+        // keytype, so any other key would be registered under the wrong one.
+        if entry.algorithm != "ed25519" {
+            anyhow::bail!(
+                "Signing key '{}' is {}; Connect accepts only ed25519 delegate keys today",
+                self.key_name,
+                entry.algorithm
+            );
+        }
+
         // 2. Read the public key file and hex-encode it
         let public_key_hex = read_public_key_hex(&entry.keyid)?;
 
