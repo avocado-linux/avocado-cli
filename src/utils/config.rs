@@ -990,8 +990,8 @@ pub struct HealthConfig {
     pub unknown: BTreeMap<String, serde_yaml::Value>,
 }
 
-const HEALTH_DEFAULT_SETTLE_SECONDS: u32 = 10;
-const HEALTH_DEFAULT_DEADLINE_SECONDS: u32 = 300;
+pub(crate) const HEALTH_DEFAULT_SETTLE_SECONDS: u32 = 10;
+pub(crate) const HEALTH_DEFAULT_DEADLINE_SECONDS: u32 = 300;
 const HEALTH_MIN_WINDOW_SECONDS: u32 = 30;
 const HEALTH_MAX_ITEMS: usize = 16;
 const HEALTH_MAX_UNIT_NAME_BYTES: usize = 255;
