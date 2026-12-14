@@ -548,7 +548,9 @@ enum Commands {
         #[arg(long = "dnf-arg", num_args = 1, allow_hyphen_values = true, action = clap::ArgAction::Append)]
         dnf_args: Option<Vec<String>>,
         /// Sign TUF metadata via the Connect platform instead of locally.
-        /// Use this when deploying to a device that has received a Connect OTA update.
+        /// Use this when deploying to a device that is claimed by Connect or has
+        /// received a Connect OTA update: its trust anchor names the Connect server
+        /// key, so a deploy signed with your local key is rejected.
         /// Requires a local signing key configured for the runtime (signing.key, plus
         /// connect.server_key in a Connect project); without one no root.json is baked
         /// and the deploy fails during Phase 1 hash collection.
@@ -2037,7 +2039,9 @@ enum RuntimeCommands {
         #[arg(long = "dnf-arg", num_args = 1, allow_hyphen_values = true, action = clap::ArgAction::Append)]
         dnf_args: Option<Vec<String>>,
         /// Sign TUF metadata via the Connect platform instead of locally.
-        /// Use this when deploying to a device that has received a Connect OTA update.
+        /// Use this when deploying to a device that is claimed by Connect or has
+        /// received a Connect OTA update: its trust anchor names the Connect server
+        /// key, so a deploy signed with your local key is rejected.
         /// Requires a local signing key configured for the runtime (signing.key, plus
         /// connect.server_key in a Connect project); without one no root.json is baked
         /// and the deploy fails during Phase 1 hash collection.
@@ -5921,6 +5925,26 @@ mod tests {
             assert!(help.contains("--connect-sign"), "{help}");
             assert!(help.contains("connect.server_key"), "{help}");
             assert!(!help.contains("promote-root"), "{help}");
+        }
+    }
+
+    #[test]
+    fn connect_sign_help_names_a_claimed_device() {
+        // A device claimed in Connect holds the Connect server key as its trust anchor, so a
+        // locally signed deploy is rejected before any OTA update.
+        let helps = on_big_stack(|| {
+            let cli = Cli::command();
+            let top = cli.find_subcommand("deploy").unwrap().clone();
+            let nested = cli
+                .find_subcommand("runtime")
+                .unwrap()
+                .find_subcommand("deploy")
+                .unwrap()
+                .clone();
+            [top, nested].map(|mut c| c.render_long_help().to_string())
+        });
+        for help in helps {
+            assert!(help.contains("claimed"), "{help}");
         }
     }
 
