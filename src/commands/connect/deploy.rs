@@ -43,12 +43,16 @@ pub struct ConnectDeployCommand {
     pub description: Option<String>,
     pub tags: Vec<String>,
     pub activate: bool,
+    pub max_failures: Option<u32>,
     pub profile: Option<String>,
     pub output: OutputFormat,
 }
 
 impl ConnectDeployCommand {
     pub async fn execute(&self) -> Result<()> {
+        if self.max_failures == Some(0) {
+            anyhow::bail!("--max-failures must be at least 1");
+        }
         if self.output.is_json() {
             if self.runtime.is_none() {
                 anyhow::bail!("--runtime is required when using --output json");
@@ -66,6 +70,24 @@ impl ConnectDeployCommand {
             }
         }
         result
+    }
+
+    fn build_request(
+        &self,
+        name: String,
+        cohort_id: String,
+        runtime_id: String,
+    ) -> CreateDeploymentRequest {
+        CreateDeploymentRequest {
+            deployment: CreateDeploymentParams {
+                name,
+                cohort_id,
+                runtime_id,
+                description: self.description.clone(),
+                filter_tags: self.tags.clone(),
+                max_failures: self.max_failures,
+            },
+        }
     }
 
     async fn execute_inner(&self) -> Result<()> {
@@ -100,15 +122,11 @@ impl ConnectDeployCommand {
             OutputLevel::Normal,
         );
 
-        let req = CreateDeploymentRequest {
-            deployment: CreateDeploymentParams {
-                name: deploy_name.clone(),
-                cohort_id: selected_cohort.id.clone(),
-                runtime_id: selected_runtime.id.clone(),
-                description: self.description.clone(),
-                filter_tags: self.tags.clone(),
-            },
-        };
+        let req = self.build_request(
+            deploy_name.clone(),
+            selected_cohort.id.clone(),
+            selected_runtime.id.clone(),
+        );
 
         let deployment = run_phase(
             PHASE_CREATE,
@@ -298,6 +316,7 @@ pub async fn deploy_after_upload(params: &DeployAfterUploadParams<'_>) -> Result
             runtime_id: runtime_id.to_string(),
             description: description.map(|s| s.to_string()),
             filter_tags: tags.to_vec(),
+            max_failures: None,
         },
     };
 
@@ -416,6 +435,49 @@ fn prompt_select_cohort(cohorts: &[CohortInfo]) -> Result<CohortInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn deploy_cmd(max_failures: Option<u32>) -> ConnectDeployCommand {
+        ConnectDeployCommand {
+            org: "o".into(),
+            project: "p".into(),
+            runtime: Some("r".into()),
+            cohort: Some("c".into()),
+            name: None,
+            description: None,
+            tags: vec![],
+            activate: false,
+            max_failures,
+            profile: None,
+            output: OutputFormat::Human,
+        }
+    }
+
+    fn body(cmd: &ConnectDeployCommand) -> serde_json::Value {
+        serde_json::to_value(cmd.build_request("n".into(), "c".into(), "r".into())).unwrap()
+    }
+
+    #[test]
+    fn deploy_max_failures_one_is_sent_in_the_body() {
+        assert_eq!(
+            body(&deploy_cmd(Some(1)))["deployment"]["max_failures"],
+            serde_json::json!(1)
+        );
+    }
+
+    #[test]
+    fn deploy_max_failures_omitted_sends_no_key() {
+        let v = body(&deploy_cmd(None));
+        assert!(v["deployment"].get("max_failures").is_none(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn deploy_max_failures_zero_fails_locally_naming_the_flag() {
+        // Fails before the login lookup, so no request can have been built.
+        let err = deploy_cmd(Some(0)).execute().await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--max-failures"), "{msg}");
+        assert!(!msg.contains("Not logged in"), "{msg}");
+    }
 
     #[test]
     fn validate_deploy_flags_no_flags_is_ok() {

@@ -865,6 +865,11 @@ enum ConnectCommands {
         /// Activate immediately (skip draft status)
         #[arg(long)]
         activate: bool,
+        /// Halt the deployment after N device failures (at least 1). Activation
+        /// reaches every device in the cohort at once, so a halt cannot recall
+        /// devices already nudged.
+        #[arg(long)]
+        max_failures: Option<u32>,
         /// Path to avocado.yaml configuration file
         #[arg(short = 'C', long, default_value = "avocado.yaml")]
         config: String,
@@ -4704,6 +4709,7 @@ async fn main() -> Result<()> {
                 description,
                 tag,
                 activate,
+                max_failures,
                 config,
                 profile,
                 output,
@@ -4720,6 +4726,7 @@ async fn main() -> Result<()> {
                     description,
                     tags: tag,
                     activate,
+                    max_failures,
                     profile,
                     output,
                 };
@@ -5903,6 +5910,25 @@ fn should_check_for_updates(offline: bool, cmd_is_upgrade_or_completion: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deploy_max_failures_help_states_the_recall_limit() {
+        let help = on_big_stack(|| {
+            let cli = Cli::command();
+            let mut c = cli
+                .find_subcommand("connect")
+                .unwrap()
+                .find_subcommand("deploy")
+                .unwrap()
+                .clone();
+            c.render_long_help().to_string()
+        });
+        assert!(help.contains("--max-failures"), "{help}");
+        assert!(
+            help.contains("cannot recall devices already nudged"),
+            "{help}"
+        );
+    }
 
     #[test]
     fn connect_sign_help_does_not_send_users_to_promote_root() {
