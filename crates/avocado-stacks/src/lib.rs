@@ -713,15 +713,19 @@ pub fn is_mounted(p: &Path) -> bool {
 
 /// A view name (or name prefix) as the helper takes it: it is joined under views/ and goes
 /// into overlay `-o` options, so only `[A-Za-z0-9._-]` and never `..`.
+/// A name that becomes one path component under the stacks root (a view, a layer key or
+/// alias, a pin, a build lock): a leading letter or digit, then letters, digits, '.', '_' or
+/// '-', never '..'. So never empty, `.`, `..`, or anything with a '/'.
 pub fn check_view_name(name: &str) -> std::result::Result<String, String> {
-    if name.is_empty()
+    if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
         || name.contains("..")
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         return Err(format!(
-            "view name '{name}' must be letters, digits, '.', '_' or '-', without '..'"
+            "name '{name}' must start with a letter or digit, then be letters, digits, '.', '_' \
+             or '-', without '..'"
         ));
     }
     Ok(name.to_string())
@@ -881,6 +885,7 @@ impl Stacks {
     }
 
     pub fn key_lock(&self, key: &str) -> Result<Flock> {
+        check_view_name(key).map_err(anyhow::Error::msg)?;
         Flock::take(&self.root.join("locks").join(format!("{key}.lock")), true)
     }
 
@@ -901,10 +906,11 @@ impl Stacks {
     }
 
     pub fn has_layer(&self, key: &str) -> bool {
-        self.layer_file(key, "json").exists()
+        check_view_name(key).is_ok() && self.layer_file(key, "json").exists()
     }
 
     pub fn record(&self, key: &str) -> Result<LayerRecord> {
+        check_view_name(key).map_err(anyhow::Error::msg)?;
         let p = self.layer_file(key, "json");
         Ok(serde_json::from_slice(
             &fs::read(&p).with_context(|| format!("no layer {key}"))?,
@@ -912,6 +918,7 @@ impl Stacks {
     }
 
     pub fn dump_bytes(&self, key: &str) -> Result<Vec<u8>> {
+        check_view_name(key).map_err(anyhow::Error::msg)?;
         fs::read(self.layer_file(key, "dump")).with_context(|| format!("no dump for layer {key}"))
     }
 
@@ -1783,6 +1790,8 @@ impl Stacks {
     /// Make `alias` another name for layer `key` (symlinked files; evicting `key` breaks it,
     /// which reads as a plain miss).
     pub fn alias(&self, alias: &str, key: &str) -> Result<()> {
+        check_view_name(alias).map_err(anyhow::Error::msg)?;
+        check_view_name(key).map_err(anyhow::Error::msg)?;
         if !self.has_layer(key) || self.has_layer(alias) {
             return Ok(());
         }
@@ -1812,6 +1821,10 @@ impl Stacks {
     }
 
     pub fn pin(&self, name: &str, keys: &[String]) -> Result<()> {
+        check_view_name(name).map_err(anyhow::Error::msg)?;
+        for k in keys {
+            check_view_name(k).map_err(anyhow::Error::msg)?;
+        }
         atomic_write(
             &self.root.join("pins").join(name),
             keys.join("\n").as_bytes(),
@@ -1819,6 +1832,7 @@ impl Stacks {
     }
 
     pub fn unpin(&self, name: &str) -> Result<()> {
+        check_view_name(name).map_err(anyhow::Error::msg)?;
         rm_rf(&self.root.join("pins").join(name))
     }
 
@@ -2299,6 +2313,33 @@ mod tests {
         assert!(built(&st).is_empty());
         taint(built_one("k3"));
         assert_eq!(built(&st), ["k3"]);
+        let _ = fs::remove_dir_all(&st.root);
+    }
+
+    /// Pin, alias, layer and lock names become paths under the stacks root, and the helper runs
+    /// as root: `unpin ..` would otherwise delete the whole root, and `pin ../views/x` write
+    /// outside pins/.
+    #[test]
+    fn names_that_escape_their_directory_are_refused() {
+        let st = bare_store();
+        for d in ["pins", "layers", "locks", "views"] {
+            fs::create_dir_all(st.root.join(d)).unwrap();
+        }
+        fs::write(st.root.join("views/keep.json"), "{}").unwrap();
+        for bad in ["..", ".", "", "../views", "a/b", ".hidden", "-x"] {
+            assert!(st.unpin(bad).is_err(), "unpin {bad:?}");
+            assert!(st.pin(bad, &["k".into()]).is_err(), "pin {bad:?}");
+            assert!(st.pin("ok", &[bad.into()]).is_err(), "pin key {bad:?}");
+            assert!(st.alias(bad, EMPTY_KEY).is_err(), "alias {bad:?}");
+            assert!(st.alias("ok", bad).is_err(), "alias key {bad:?}");
+            assert!(st.key_lock(bad).is_err(), "lock {bad:?}");
+            assert!(st.record(bad).is_err(), "record {bad:?}");
+            assert!(!st.has_layer(bad), "has {bad:?}");
+        }
+        assert!(st.root.join("objects").exists() && st.root.join("views/keep.json").exists());
+        st.pin("ok", &["k1".into()]).unwrap();
+        st.unpin("ok").unwrap();
+        st.key_lock("install.avo-1-qemux86-64").unwrap();
         let _ = fs::remove_dir_all(&st.root);
     }
 

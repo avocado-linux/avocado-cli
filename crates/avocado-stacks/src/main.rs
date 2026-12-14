@@ -21,6 +21,7 @@ enum Cmd {
     /// Import a directory tree as layer KEY.
     Import {
         src: PathBuf,
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         key: String,
         #[arg(long, default_value = "{}")]
         inputs: String,
@@ -37,10 +38,12 @@ enum Cmd {
     },
     /// Exit 0 when layer KEY exists.
     Has {
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         key: String,
     },
     /// Print a layer record.
     Record {
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         key: String,
     },
     /// Mount a view (new views start on LAYER, default the empty layer).
@@ -69,13 +72,13 @@ enum Cmd {
         #[arg(value_parser = avocado_stacks::check_view_name)]
         view: String,
         /// A step that just ran here without committing: its key (repeatable).
-        #[arg(long)]
+        #[arg(long, value_parser = avocado_stacks::check_view_name)]
         built: Vec<String>,
         /// The upper's content was deleted (a clean): it holds no step's tree any more.
         #[arg(long)]
         forget: bool,
         /// A step is about to build on the tree of this key: forget every later step's.
-        #[arg(long)]
+        #[arg(long, value_parser = avocado_stacks::check_view_name)]
         rebuild_on: Option<String>,
         /// OTHER=KEY: OTHER names the same tree as KEY's step (repeatable).
         #[arg(long, value_parser = parse_alias)]
@@ -88,7 +91,9 @@ enum Cmd {
     },
     /// Make ALIAS another name for layer KEY.
     Alias {
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         alias: String,
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         key: String,
     },
     Umount {
@@ -121,6 +126,7 @@ enum Cmd {
     },
     /// Re-hash a layer through a mounted view and compare its tree digest.
     Verify {
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         key: String,
     },
     /// Where the space goes: totals, per layer (unique bytes, what holds it), per view.
@@ -142,14 +148,18 @@ enum Cmd {
         dry_run: bool,
     },
     Pin {
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         name: String,
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         keys: Vec<String>,
     },
     Unpin {
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         name: String,
     },
     /// Hold the build lock for KEY until stdin closes. Prints "held" once taken.
     Hold {
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         key: String,
     },
     /// Unmount every view and delete all stacks.
@@ -402,10 +412,13 @@ fn main() -> Result<()> {
 }
 
 fn parse_alias(s: &str) -> std::result::Result<(String, String), String> {
-    s.split_once('=')
-        .filter(|(a, k)| !a.is_empty() && !k.is_empty())
-        .map(|(a, k)| (a.to_string(), k.to_string()))
-        .ok_or_else(|| format!("'{s}' is not OTHER=KEY"))
+    let (a, k) = s
+        .split_once('=')
+        .ok_or_else(|| format!("'{s}' is not OTHER=KEY"))?;
+    Ok((
+        avocado_stacks::check_view_name(a)?,
+        avocado_stacks::check_view_name(k)?,
+    ))
 }
 
 #[cfg(test)]

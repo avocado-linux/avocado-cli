@@ -762,7 +762,7 @@ pub async fn mount_views_for_read(
     let root = active_root(tool).await.unwrap_or_default();
     let view = view_name(&state.volume_name, target)?;
     let c = Helper::new(tool, &root, &settings().unwrap_or_default())
-        .json(&["check", &view, "-"])
+        .json(&["check", &view, "empty"])
         .await
         .with_context(|| format!("check that stack view {view} is mounted"))?;
     if c["mounted"].as_bool() != Some(true) {
@@ -2128,7 +2128,7 @@ esac
             .position(|c| *c == format!("remount {}-", state.volume_name));
         let check = calls
             .iter()
-            .position(|c| *c == format!("check {}-qemux86-64 -", state.volume_name));
+            .position(|c| *c == format!("check {}-qemux86-64 empty", state.volume_name));
         assert!(remount.is_some() && remount < check, "{calls:?}");
     }
 
