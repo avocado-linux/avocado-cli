@@ -32,7 +32,11 @@ python3 -c 'import cryptography' 2>/dev/null \
   || { echo "skipped: python3 `cryptography` is not installed (needed for ES256)"; exit 0; }
 [[ -x $AVOCADO ]] || die "no avocado binary at $AVOCADO (cargo build first)"
 
-cleanup() { [[ -n ${EDGE_PID:-} ]] && kill "$EDGE_PID" 2>/dev/null; }
+cleanup() {
+  [[ -n ${EDGE_PID:-} ]] && kill "$EDGE_PID" 2>/dev/null
+  [[ -n ${EDGE2_PID:-} ]] && kill "$EDGE2_PID" 2>/dev/null
+  return 0
+}
 trap cleanup EXIT
 
 rm -rf "$WORK"; mkdir -p "$WORK"
@@ -65,6 +69,10 @@ rpmbuild --quiet -bb --define "_topdir $WORK/rpmbuild" "$WORK/hello-private.spec
 cp "$WORK"/rpmbuild/RPMS/noarch/*.rpm "$REPODIR/"
 command -v createrepo_c >/dev/null || die "createrepo_c is required"
 createrepo_c --quiet "$REPODIR" || die "createrepo_c failed"
+# The server always publishes `<name>-ext` next to the target repository and the
+# extension half is strict, so an empty one must exist or dnf fails on the 404.
+mkdir -p "$FEEDROOT/target/$TARGET-ext"
+createrepo_c --quiet "$FEEDROOT/target/$TARGET-ext" || die "createrepo_c failed (ext repo)"
 ok "built hello-private 1.0 into a private feed with repodata"
 
 # --- the stand-in Connect + edge ---------------------------------------------
@@ -142,6 +150,11 @@ else
   bad "the dnf passthrough failed (see $WORK/dnf.log)"
 fi
 
+# The extension half is strict, so dnf must have read the (empty) `-ext` repo.
+grep -qF "GET /private/$REL/orgs/$ORG/$BRANCH/target/$TARGET-ext/repodata/repomd.xml status=200" "$WORK/edge.log" \
+  && ok "dnf read the extension repository (target/$TARGET-ext)" \
+  || bad "no 200 for target/$TARGET-ext/repodata/repomd.xml in the edge log"
+
 # --- the canonical document must record the org, never the token --------------
 DOC="$PROJ/.avocado/feeds/$TARGET.json"
 if [[ -f $DOC ]]; then
@@ -182,6 +195,46 @@ if grep -qE "GET /private/.* tier=3" "$WORK/edge.log"; then
 else
   bad "feed requests did not carry the minted tier 3 (saw: $TIERS)"
 fi
+
+# --- an extension-only feed: the target repository is absent ------------------
+# The server always publishes `<name>-ext`, but a feed may have no target
+# packages, so the CLI marks only the target half skip_if_unavailable. dnf must
+# try target/$TARGET, take the 404, and still read target/$TARGET-ext. A second
+# edge instance is needed because the edge strips the path through the branch, so
+# one instance cannot serve two roots. The SDK volume from above is reused; there
+# is no second `sdk install`.
+FEEDROOT2=$WORK/feed-ext
+mkdir -p "$FEEDROOT2/target/$TARGET-ext"
+cp "$WORK"/rpmbuild/RPMS/noarch/*.rpm "$FEEDROOT2/target/$TARGET-ext/"
+createrepo_c --quiet "$FEEDROOT2/target/$TARGET-ext" || die "createrepo_c failed (ext-only feed)"
+PORT2=$(python3 -c "import socket;s=socket.socket();s.bind(('',0));print(s.getsockname()[1]);s.close()")
+python3 "$HERE/edge.py" --dir "$FEEDROOT2" --port "$PORT2" --pat "$PAT" --org "$ORG" --tier 3 \
+  --window 60 --limit-anon 1000 --limit-tier 1:5000 --limit-tier 3:5000 > "$WORK/edge-ext.log" 2>&1 &
+EDGE2_PID=$!
+for _ in $(seq 1 40); do
+  curl -sf -o /dev/null "http://127.0.0.1:$PORT2/.well-known/jwks.json" && break
+  sleep 0.25
+done
+export AVOCADO_CONNECT_URL=http://127.0.0.1:$PORT2
+
+if "$AVOCADO" --no-tui sdk dnf --dnf-arg --nogpgcheck repoquery hello-private \
+     > "$WORK/dnf-ext.log" 2>&1; then
+  grep -q "hello-private" "$WORK/dnf-ext.log" \
+    && ok "dnf found hello-private on an extension-only feed" \
+    || bad "dnf ran but did not find hello-private on the extension-only feed (see $WORK/dnf-ext.log)"
+else
+  bad "the dnf passthrough failed on the extension-only feed (see $WORK/dnf-ext.log)"
+fi
+SUB="GET /private/$REL/orgs/$ORG/$BRANCH/target/$TARGET"
+grep -qF "$SUB/repodata/repomd.xml status=404" "$WORK/edge-ext.log" \
+  && ok "the missing target repository was tried and skipped (404)" \
+  || bad "no 404 for the target repository in the extension-only edge log"
+grep -qF "$SUB-ext/repodata/repomd.xml status=200" "$WORK/edge-ext.log" \
+  && ok "the extension repository was read (200)" \
+  || bad "no 200 for the extension repository in the extension-only edge log"
+MINTS2=$(grep -c "POST /api/orgs/$ORG/feed-tokens status=200" "$WORK/edge-ext.log" || true)
+[[ ${MINTS2:-0} -eq 1 ]] && ok "one feed token for the extension-only invocation" \
+                         || bad "expected 1 mint on the extension-only feed, got ${MINTS2:-0}"
 
 echo
 if [[ $FAIL -eq 0 ]]; then
