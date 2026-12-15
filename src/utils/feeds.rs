@@ -513,6 +513,12 @@ pub struct ResolvedFeed {
     /// which has no URL until the mint returns, applies the same decision.
     #[serde(skip)]
     rewrite_loopback: bool,
+    /// True only for the derived `<name>-ext` half of an `org:` feed. It is not a
+    /// `repos:` entry, so the lock leaves it out. `#[serde(skip)]`: the canonical
+    /// document and the stamp hash already carry the half as its own feed, and a
+    /// new field there would move every hash.
+    #[serde(skip)]
+    extension_half: bool,
     /// The locator as configured, for the lock: a `url:` with `$releasever` and
     /// `$target` expanded but WITHOUT the loopback rewrite, or a `path:` exactly
     /// as written. `baseurl` is the container's view — `host.docker.internal` on
@@ -1172,6 +1178,7 @@ impl ResolvedFeedSet {
                     mount: None,
                     loopback_rewritten: false,
                     rewrite_loopback: false,
+                    extension_half: false,
                     placement: Placement::Any,
                 });
                 continue;
@@ -1238,6 +1245,7 @@ impl ResolvedFeedSet {
                     mount,
                     loopback_rewritten,
                     rewrite_loopback: rewrite,
+                    extension_half: false,
                     placement: addon_placement.get(name).copied().unwrap_or_default(),
                 }
             };
@@ -1296,6 +1304,7 @@ impl ResolvedFeedSet {
                 let ext_placeholder = format!("{}-ext", target_half.baseurl);
                 let mut ext_half = target_half.clone();
                 ext_half.name = format!("{name}-ext");
+                ext_half.extension_half = true;
                 ext_half.baseurl = ext_placeholder.clone();
                 ext_half.configured_locator = ext_placeholder;
                 feeds.push(target_half);
@@ -1341,6 +1350,7 @@ impl ResolvedFeedSet {
                 ca: None,
                 mount: None,
                 loopback_rewritten: false,
+                extension_half: false,
                 rewrite_loopback: false,
                 placement: Placement::Any,
             });
@@ -1660,11 +1670,13 @@ impl ResolvedFeedSet {
     /// Built-in re-scopes are left out. They are served by the `.repo` files baked
     /// into the SDK image and have a repoid glob rather than a URL, so recording
     /// one as a source would describe something that is not one. Their effect on
-    /// resolution is already in the stamp projection.
+    /// resolution is already in the stamp projection. The derived extension half
+    /// of an `org:` feed is left out too: it is not a `repos:` entry, so the lock
+    /// keeps one record per entry and the target half's url implies it.
     pub fn locked_feeds(&self) -> Vec<crate::utils::lockfile::LockedFeed> {
         self.feeds
             .iter()
-            .filter(|f| f.kind != FeedKind::Builtin)
+            .filter(|f| f.kind != FeedKind::Builtin && !f.extension_half)
             .map(|f| crate::utils::lockfile::LockedFeed {
                 name: f.name.clone(),
                 position: f.priority,
@@ -2762,6 +2774,39 @@ distro:
         assert!(by("ondisk").position < by("local").position);
         // Built-ins are not sources and are left out.
         assert!(!locked.iter().any(|f| f.name == BUILTIN_EXT_FEED));
+    }
+
+    /// `acme-ext` is derived from the `org:` feed `acme`, not a `repos:` entry, so
+    /// the lock keeps one record per entry and the derived half takes no slot. A
+    /// url feed that merely ends in `-ext` is a real entry and stays.
+    #[test]
+    fn the_lock_keeps_one_record_per_org_feed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let c = load(&format!(
+            "{BASE}  feeds: [acme, vendor, vendor-ext]\nrepos:\n  acme:\n    org: o\n  vendor:\n    url: https://repo.example.org/a\n  vendor-ext:\n    url: https://repo.example.org/b\n"
+        ));
+        let set = ResolvedFeedSet::resolve(&c, "t", dir.path(), None)
+            .unwrap()
+            .unwrap();
+        let locked = set.locked_feeds();
+
+        let names: Vec<&str> = locked.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [DEFAULT_DISTRO_FEED_NAME, "acme", "vendor", "vendor-ext"]
+        );
+        let acme = locked.iter().find(|f| f.name == "acme").unwrap();
+        assert_eq!(acme.url, "connect://o/2026/orgs/o/main/target/t");
+        let positions: Vec<u32> = locked.iter().map(|f| f.position).collect();
+        assert_eq!(
+            positions,
+            [
+                PRIORITY_STEP,
+                2 * PRIORITY_STEP,
+                3 * PRIORITY_STEP,
+                4 * PRIORITY_STEP
+            ]
+        );
     }
 
     /// A private feed scoped away from a stage must not require a token there.
