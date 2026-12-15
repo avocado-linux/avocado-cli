@@ -611,6 +611,13 @@ impl ResolvedFeed {
         if self.kind == FeedKind::Path {
             s.push_str("metadata_expire=0\n");
         }
+        // An org that publishes only extensions has no target repository, and
+        // dnf would otherwise abort every transaction on that repository's
+        // missing metadata. The extension repository stays strict because the
+        // server always publishes one.
+        if self.kind == FeedKind::Connect && !self.extension_half {
+            s.push_str("skip_if_unavailable=1\n");
+        }
         if let Some((u, p)) = &self.credential {
             s.push_str(&format!("username={u}\npassword={p}\n"));
         }
@@ -4772,6 +4779,118 @@ distro:
             assert!(!doc.contains(MINTED_TOKEN), "{doc}");
             assert!(doc.contains(&format!("connect:{ORG}")), "{doc}");
         }
+    }
+
+    /// An org that publishes only extensions has no target repository, so only
+    /// that half may be skipped when absent. The extension half stays strict.
+    #[tokio::test]
+    #[serial_test::serial(offline)]
+    async fn an_extension_only_org_feed_skips_a_missing_target_repository_and_nothing_else() {
+        let (api, seen) = serve_counting_mint().await;
+        let c = load(&format!(
+            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n"
+        ));
+        let root = Arc::new(tempfile::tempdir().unwrap());
+        let mut set =
+            ResolvedFeedSet::resolve_with_loopback_isolated(&c, "t", Path::new("."), None, false)
+                .unwrap()
+                .unwrap();
+        let canonical_before = set.canonical_json().unwrap();
+        with_connect(&api, async {
+            set.resolve_connect_credentials(FeedStage::Ext)
+                .await
+                .unwrap();
+            set.materialize_in(FeedStage::Ext, &root).unwrap();
+        })
+        .await;
+        assert_eq!(mints(&seen), 1, "one mint serves both halves");
+
+        let dir = root.path().join("ext").join("target");
+        let target = fs::read_to_string(dir.join(format!("{GENERATED_PREFIX}acme.repo"))).unwrap();
+        let ext = fs::read_to_string(dir.join(format!("{GENERATED_PREFIX}acme-ext.repo"))).unwrap();
+        let line = |doc: &str, want: &str| doc.lines().any(|l| l == want);
+
+        assert!(
+            line(
+                &target,
+                &format!("baseurl=https://repos.example/private/2026/orgs/{ORG}/main/target/t")
+            ),
+            "{target}"
+        );
+        assert!(line(&target, "skip_if_unavailable=1"), "{target}");
+        assert!(
+            line(
+                &ext,
+                &format!("baseurl=https://repos.example/private/2026/orgs/{ORG}/main/target/t-ext")
+            ),
+            "{ext}"
+        );
+        assert!(!ext.contains("skip_if_unavailable"), "{ext}");
+        for doc in [&target, &ext] {
+            assert!(line(doc, &format!("password={MINTED_TOKEN}")), "{doc}");
+        }
+        for doc in [canonical_before, set.canonical_json().unwrap()] {
+            assert!(!doc.contains(MINTED_TOKEN), "{doc}");
+        }
+    }
+
+    /// The derived half follows its entry's `stages` and `targets`; it has no
+    /// scope of its own to drift from.
+    #[tokio::test]
+    #[serial_test::serial(offline)]
+    async fn the_extension_half_is_scoped_like_its_entry() {
+        let (api, _seen) = serve_counting_mint().await;
+        let c = load(&format!(
+            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n    stages: [ext]\n"
+        ));
+        let root = Arc::new(tempfile::tempdir().unwrap());
+        let mut set =
+            ResolvedFeedSet::resolve_with_loopback_isolated(&c, "t", Path::new("."), None, false)
+                .unwrap()
+                .unwrap();
+        set.materialize_in(FeedStage::Rootfs, &root).unwrap();
+        let rootfs = root.path().join("rootfs").join("target");
+        for name in ["acme", "acme-ext"] {
+            assert!(
+                !rootfs
+                    .join(format!("{GENERATED_PREFIX}{name}.repo"))
+                    .exists(),
+                "{name} written outside its stages"
+            );
+        }
+        with_connect(&api, async {
+            set.resolve_connect_credentials(FeedStage::Ext)
+                .await
+                .unwrap();
+            set.materialize_in(FeedStage::Ext, &root).unwrap();
+        })
+        .await;
+        let ext = root.path().join("ext").join("target");
+        for name in ["acme", "acme-ext"] {
+            assert!(
+                ext.join(format!("{GENERATED_PREFIX}{name}.repo")).exists(),
+                "{name} missing in its stage"
+            );
+        }
+
+        let other = load(&format!(
+            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n    targets: [other]\n"
+        ));
+        let set = ResolvedFeedSet::resolve_with_loopback_isolated(
+            &other,
+            "t",
+            Path::new("."),
+            None,
+            false,
+        )
+        .unwrap();
+        let names: Vec<String> = set
+            .map(|s| s.feeds.iter().map(|f| f.name.clone()).collect())
+            .unwrap_or_default();
+        assert!(
+            !names.iter().any(|n| n == "acme" || n == "acme-ext"),
+            "{names:?}"
+        );
     }
 
     #[tokio::test]
