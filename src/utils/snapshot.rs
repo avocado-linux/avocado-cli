@@ -33,6 +33,9 @@ use std::env;
 use std::path::Path;
 
 use crate::utils::config::Config;
+use crate::utils::feeds::{
+    mint_feed_token, url_has_userinfo, FeedToken, OrgFeedRef, ResolvedFeedSet,
+};
 use crate::utils::lockfile::{LockFile, RepoSnapshot};
 use crate::utils::output::{print_info, print_info_stderr, OutputLevel};
 
@@ -202,6 +205,11 @@ pub(crate) async fn feed_client(config: &Config) -> Result<reqwest::Client> {
     let Some((user, token)) = crate::utils::feeds::distro_credential(config).await? else {
         return build_client(config);
     };
+    build_client_with(config, basic_auth_headers(&user, &token)?)
+}
+
+/// The `Authorization: Basic` header of a feed credential.
+fn basic_auth_headers(user: &str, token: &str) -> Result<reqwest::header::HeaderMap> {
     use base64::Engine as _;
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"));
     let mut value = reqwest::header::HeaderValue::from_str(&format!("Basic {basic}"))
@@ -210,7 +218,7 @@ pub(crate) async fn feed_client(config: &Config) -> Result<reqwest::Client> {
     value.set_sensitive(true);
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(reqwest::header::AUTHORIZATION, value);
-    build_client_with(config, headers)
+    Ok(headers)
 }
 
 /// Outcome of resolving the channel's latest snapshot.
@@ -230,9 +238,13 @@ async fn fetch_latest(
     channel: &str,
     target: &str,
 ) -> Result<LatestResult> {
-    let url = pointer_url(repo_url, release, channel, target);
+    fetch_latest_at(client, &pointer_url(repo_url, release, channel, target)).await
+}
+
+/// [`fetch_latest`] for a pointer whose URL the caller already built.
+async fn fetch_latest_at(client: &reqwest::Client, url: &str) -> Result<LatestResult> {
     let resp = client
-        .get(&url)
+        .get(url)
         .send()
         .await
         .with_context(|| format!("Failed to fetch snapshot pointer: {url}"))?;
@@ -647,6 +659,307 @@ pub async fn resolve_and_apply_for(config: &Config, config_path: &str, target: &
             .to_path_buf()
     });
     resolve_and_apply(config, &src_dir, target).await
+}
+
+/// The line printed for each new org feed pin.
+fn pinned_notice(name: &str, release: &str, org: &str, branch: &str, id: &str) -> String {
+    format!("Pinned repos.{name} ({release}/orgs/{org}/{branch}) to snapshot '{id}'.")
+}
+
+/// The error for an org channel that serves no pointer. `status` is what a
+/// non-404 refusal answered; a 403 is what a private CDN says for a missing
+/// object, so it reads as no pointer, not as a bad token.
+fn no_pointer_message(
+    feed: &OrgFeedRef<'_>,
+    url: &str,
+    status: Option<reqwest::StatusCode>,
+) -> String {
+    let (name, org, branch) = (feed.name, feed.org, feed.branch);
+    let status = status
+        .map(|s| format!(" (HTTP {})", s.as_u16()))
+        .unwrap_or_default();
+    format!(
+        "repos.{name}: the org feed orgs/{org}/{branch} serves no snapshot pointer at {url}{status}, \
+         so it cannot be pinned in avocado.lock. Every feed a project reads is pinned and there is \
+         no unpinned fallback. Publish a snapshot to this channel, or remove repos.{name} from \
+         avocado.yaml."
+    )
+}
+
+/// The error for a recorded pin that is not for the feed `repos:` names now.
+/// Names what moved, never a URL: a hand-edited lock could carry credentials in one.
+fn pin_mismatch_message(
+    feed: &OrgFeedRef<'_>,
+    pin: &RepoSnapshot,
+    feed_url_matches: bool,
+) -> String {
+    let moved: Vec<&str> = [
+        ("release", pin.release != feed.release),
+        ("channel", pin.channel != feed.branch),
+        ("org", pin.org.as_deref() != Some(feed.org)),
+        ("feed host", !feed_url_matches),
+    ]
+    .into_iter()
+    .filter_map(|(what, moved)| moved.then_some(what))
+    .collect();
+    format!(
+        "repos.{}: avocado.lock pins snapshot '{}' of {}/{}, which is not the feed {}/orgs/{}/{} \
+         resolves to now ({} changed). Run `avocado update` to re-pin.",
+        feed.name,
+        pin.snapshot,
+        pin.release,
+        pin.feed_channel(),
+        feed.release,
+        feed.org,
+        feed.branch,
+        moved.join(", ")
+    )
+}
+
+/// The status of a request refusal in `err`'s chain, when it is one that a
+/// private feed answers for a pointer that is not there: 403 from a CDN that
+/// hides missing objects, or a 5xx from the origin.
+fn missing_pointer_status(err: &anyhow::Error) -> Option<reqwest::StatusCode> {
+    err.chain()
+        .filter_map(|e| e.downcast_ref::<reqwest::Error>())
+        .filter_map(|e| e.status())
+        .find(|s| *s == reqwest::StatusCode::FORBIDDEN || s.is_server_error())
+}
+
+/// Read the snapshot pointer of an org feed's channel and turn it into a pin.
+async fn read_org_pointer(
+    feed: &OrgFeedRef<'_>,
+    minted: &FeedToken,
+    target: &str,
+) -> Result<RepoSnapshot> {
+    let subject = format!("repos.{}", feed.name);
+    // The token goes out with this request, and dnf would send it just the same
+    // with verification off; but this is the one request the CLI makes itself, and
+    // it does not hand a credential to a peer it did not verify.
+    if !feed.tls_verify {
+        anyhow::bail!(
+            "{subject}: `tls_verify: false` is not supported on an `org:` feed. The CLI reads the \
+             feed's snapshot pointer with the feed token to pin it and does not send the token \
+             over a connection it did not verify; trust a private CA with `ca:` instead."
+        );
+    }
+    let channel = format!("orgs/{}/{}", feed.org, feed.branch);
+    let url = pointer_url(&minted.feed_url, feed.release, &channel, target);
+    let builder = reqwest::ClientBuilder::new()
+        .default_headers(basic_auth_headers(&minted.key_id, &minted.token)?)
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent(crate::utils::feeds::user_agent_for(
+            Some(&minted.key_id),
+            minted.tier,
+        ));
+    let client = crate::utils::feeds::trust_feed_ca(builder, feed.ca, &subject)?
+        .build()
+        .context("Failed to build HTTP client")?;
+    let pointer = match fetch_latest_at(&client, &url).await {
+        Ok(LatestResult::Found(pointer)) => pointer,
+        Ok(LatestResult::Unsupported) => anyhow::bail!(no_pointer_message(feed, &url, None)),
+        Err(e) => match missing_pointer_status(&e) {
+            Some(status) => anyhow::bail!(no_pointer_message(feed, &url, Some(status))),
+            // The feed did not answer, or answered something unreadable: say so
+            // rather than guess that it has no pointer.
+            None => return Err(e),
+        },
+    };
+    if !is_safe_snapshot_id(&pointer.id) {
+        anyhow::bail!(
+            "{subject}: the snapshot pointer at {url} names the id {:?}, which is not one path \
+             segment",
+            pointer.id
+        );
+    }
+    Ok(build_pin(
+        feed.release,
+        feed.branch,
+        Some(feed.org),
+        &minted.feed_url,
+        &pointer,
+    ))
+}
+
+/// Pin every `org:` feed of `set` in the lock, before anything reads one.
+///
+/// An org feed read without a pin follows the channel head, and a build that
+/// does that cannot be reproduced. So each feed is pinned the first time it is
+/// used, from the pointer of its own channel, and there is no unpinned
+/// fallback: a channel that serves no pointer is an error, and so is a pin
+/// whose release, channel, org or host no longer matches the feed (resolving
+/// it is `avocado update`). One pin covers both repositories of a feed, which
+/// are published in one snapshot.
+///
+/// Every feed in the set is pinned, whichever stage runs, so that one pass
+/// settles the target. The mint is the per-process one dnf reuses. A recorded
+/// pin that matches makes no pointer request. Offline pins nothing: it can
+/// neither mint nor read, and a feed it needs still fails at its own mint.
+// Called from `Config::materialize_feeds`, which lands in a later change of this series.
+#[allow(dead_code)]
+pub(crate) async fn pin_org_feeds(set: &ResolvedFeedSet, src_dir: &Path) -> Result<()> {
+    let feeds = set.org_feeds();
+    if feeds.is_empty() || crate::utils::offline::is_offline() {
+        return Ok(());
+    }
+    let target = set.target.as_str();
+    let mut lock = LockFile::load(src_dir)
+        .with_context(|| format!("Failed to load lock file from {}", src_dir.display()))?;
+    let mut notices = Vec::new();
+    for feed in &feeds {
+        let subject = format!("repos.{}", feed.name);
+        let minted = mint_feed_token(feed.org, &subject).await?;
+        // The URL is recorded in the lock, which people commit, and it reaches
+        // error messages.
+        if url_has_userinfo(&minted.feed_url) {
+            anyhow::bail!(
+                "{subject}: the feed URL Connect returned carries credentials in the URL, and \
+                 the lock records that URL. Fix the Connect deployment's feed_url."
+            );
+        }
+        let recorded = lock.get_feed_snapshot(target, feed.name);
+        match pin_status(
+            recorded,
+            feed.release,
+            feed.branch,
+            Some(feed.org),
+            &minted.feed_url,
+        ) {
+            PinStatus::Matches => continue,
+            PinStatus::Mismatch => {
+                let pin = recorded.expect("a mismatch has a pin");
+                let host_matches = pin.repo_url.as_deref().is_none_or(|r| {
+                    r.trim_end_matches('/') == minted.feed_url.trim_end_matches('/')
+                });
+                anyhow::bail!(pin_mismatch_message(feed, pin, host_matches));
+            }
+            PinStatus::None => {}
+        }
+        let pin = read_org_pointer(feed, &minted, target).await?;
+        notices.push(pinned_notice(
+            feed.name,
+            feed.release,
+            feed.org,
+            feed.branch,
+            &pin.snapshot,
+        ));
+        lock.set_feed_snapshot(target, feed.name, pin);
+    }
+    if notices.is_empty() {
+        return Ok(());
+    }
+    lock.save(src_dir)
+        .with_context(|| "Failed to record snapshot pin in lock file")?;
+    for notice in notices {
+        print_info(&notice, OutputLevel::Normal);
+    }
+    Ok(())
+}
+
+/// A loopback server standing in for Connect's feed-token mint and an org feed, for the
+/// tests of the pin step and of what calls it.
+#[cfg(test)]
+pub(crate) mod mock_feed {
+    use std::env;
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) const ORG: &str = "0190a0b1-0000-7000-8000-00000000c0de";
+    pub(crate) const OTHER_ORG: &str = "0190a0b1-0000-7000-8000-0000000000aa";
+    pub(crate) const MINTED_TOKEN: &str = "eyJhbGciOi.payload-x_y.sig";
+
+    pub(crate) type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// The `feed_url` the mint hands back.
+    pub(crate) enum MintUrl {
+        /// The server itself.
+        Own,
+        /// The server, with credentials in the URL.
+        WithUserinfo,
+        Fixed(String),
+    }
+
+    pub(crate) struct MockFeed {
+        pub(crate) url: String,
+        pub(crate) seen: Seen,
+    }
+
+    impl MockFeed {
+        /// Request heads that start with `prefix`.
+        pub(crate) fn requests(&self, prefix: &str) -> Vec<String> {
+            let seen = self.seen.lock().unwrap();
+            seen.iter()
+                .filter(|r| r.starts_with(prefix))
+                .cloned()
+                .collect()
+        }
+
+        pub(crate) fn count(&self, prefix: &str) -> usize {
+            self.requests(prefix).len()
+        }
+
+        pub(crate) fn total(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+    }
+
+    /// Serves the mint (`POST /api/orgs/<org>/feed-tokens`) and hands every
+    /// other request to `handler` as (method, path) -> (status, body), and
+    /// records each request head.
+    pub(crate) async fn serve_feed(
+        mint: MintUrl,
+        handler: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> MockFeed {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let mint_url = match mint {
+            MintUrl::Own => url.clone(),
+            MintUrl::WithUserinfo => format!("http://user:secret@{addr}"),
+            MintUrl::Fixed(u) => u,
+        };
+        let seen: Seen = Arc::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                log.lock().unwrap().push(head.clone());
+                let mut words = head.split_whitespace();
+                let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                let (status, body) = if method == "POST" && path.ends_with("/feed-tokens") {
+                    (
+                        200,
+                        format!(r#"{{"token":"{MINTED_TOKEN}","tier":2,"feed_url":"{mint_url}"}}"#),
+                    )
+                } else {
+                    handler(method, path)
+                };
+                let sent = if method == "HEAD" { "" } else { &body };
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sent}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        MockFeed { url, seen }
+    }
+
+    /// Run `f` with the Connect credential pointed at `api`.
+    pub(crate) async fn with_connect<T, F: std::future::Future<Output = T>>(api: &str, f: F) -> T {
+        env::set_var("AVOCADO_CONNECT_TOKEN", "account-token");
+        env::set_var("AVOCADO_CONNECT_URL", api);
+        env::remove_var("AVOCADO_DISTRO_ORG");
+        let out = f.await;
+        env::remove_var("AVOCADO_CONNECT_TOKEN");
+        env::remove_var("AVOCADO_CONNECT_URL");
+        out
+    }
 }
 
 #[cfg(test)]
@@ -1351,5 +1664,457 @@ mod tests {
             tui.count(&format!("Offline: no locked pin for 2026/edge on {url}")),
             1
         );
+    }
+
+    /// The pin step for `org:` feeds, against one loopback server that answers
+    /// the Connect mint and the feed.
+    mod org_pins {
+        use super::*;
+        use crate::utils::feeds::ResolvedFeedSet;
+        use crate::utils::snapshot::mock_feed::*;
+
+        const POINTER: &str =
+            "/2026/orgs/0190a0b1-0000-7000-8000-00000000c0de/main/target/t/snapshots-latest.json";
+
+        /// A feed whose pointer for `acme` answers `id`, and nothing else.
+        async fn feed_with_pointer(id: &'static str) -> MockFeed {
+            serve_feed(MintUrl::Own, move |m, p| {
+                if m == "GET" && p == POINTER {
+                    (
+                        200,
+                        format!(r#"{{"id":"{id}","created":"2026-12-15T12:00:00Z"}}"#),
+                    )
+                } else {
+                    (404, String::new())
+                }
+            })
+            .await
+        }
+
+        /// `repos.acme` is an org feed on `main`; `extra` adds keys under it.
+        fn org_config(extra: &str) -> Config {
+            serde_yaml::from_str(&format!(
+                "distro:\n  release: 2026\n  channel: next\n  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n    channel: main\n{extra}"
+            ))
+            .unwrap()
+        }
+
+        fn set_for(config: &Config, dir: &Path) -> ResolvedFeedSet {
+            ResolvedFeedSet::resolve(config, "t", dir, None)
+                .unwrap()
+                .unwrap()
+        }
+
+        fn org_pin(id: &str, url: &str) -> RepoSnapshot {
+            RepoSnapshot {
+                release: "2026".to_string(),
+                channel: "main".to_string(),
+                snapshot: id.to_string(),
+                repo_url: Some(url.to_string()),
+                created: None,
+                org: Some(ORG.to_string()),
+            }
+        }
+
+        fn record(dir: &Path, f: impl FnOnce(&mut LockFile)) {
+            let mut lock = LockFile::load(dir).unwrap();
+            f(&mut lock);
+            lock.save(dir).unwrap();
+        }
+
+        fn lock_path(dir: &Path) -> std::path::PathBuf {
+            LockFile::get_path(dir)
+        }
+
+        #[test]
+        fn the_pin_notice_names_the_feed_and_its_channel() {
+            assert_eq!(
+                pinned_notice("acme", "2026", ORG, "main", "42"),
+                format!("Pinned repos.acme (2026/orgs/{ORG}/main) to snapshot '42'.")
+            );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn the_first_use_pins_the_org_feed_from_its_pointer() {
+            let feed = feed_with_pointer("42").await;
+            let dir = tempfile::tempdir().unwrap();
+            record(dir.path(), |l| {
+                l.set_repo_snapshot("t", snap("2026", "next", "DISTRO", Some(URL)))
+            });
+            let set = set_for(&org_config(""), dir.path());
+
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                .await
+                .unwrap();
+
+            assert_eq!(feed.count("POST /api/orgs/"), 1, "one mint");
+            let reads = feed.requests(&format!("GET {POINTER} "));
+            assert_eq!(reads.len(), 1, "one pointer read: {:?}", feed.seen);
+            let auth = reads[0]
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .expect("the pointer read is authenticated");
+            let basic = auth.split_once("Basic ").expect("Basic scheme").1.trim();
+            use base64::Engine as _;
+            let decoded = String::from_utf8(
+                base64::engine::general_purpose::STANDARD
+                    .decode(basic)
+                    .unwrap(),
+            )
+            .unwrap();
+            let (key_id, token) = decoded.split_once(':').unwrap();
+            assert_eq!(token, MINTED_TOKEN);
+            assert_eq!(key_id.len(), 12, "the key id, not an email or the token");
+
+            let lock = LockFile::load(dir.path()).unwrap();
+            assert_eq!(
+                lock.get_feed_snapshot("t", "acme"),
+                Some(&RepoSnapshot {
+                    release: "2026".to_string(),
+                    channel: "main".to_string(),
+                    snapshot: "42".to_string(),
+                    repo_url: Some(feed.url.clone()),
+                    created: Some("2026-12-15T12:00:00Z".to_string()),
+                    org: Some(ORG.to_string()),
+                })
+            );
+            assert_eq!(
+                lock.get_repo_snapshot("t"),
+                Some(&snap("2026", "next", "DISTRO", Some(URL))),
+                "the distro pin is not touched"
+            );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_recorded_pin_is_used_without_reading_the_pointer() {
+            let feed = feed_with_pointer("99").await;
+            let dir = tempfile::tempdir().unwrap();
+            record(dir.path(), |l| {
+                l.set_feed_snapshot("t", "acme", org_pin("42", &feed.url))
+            });
+            let before = std::fs::read_to_string(lock_path(dir.path())).unwrap();
+            let set = set_for(&org_config(""), dir.path());
+
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                .await
+                .unwrap();
+
+            assert_eq!(feed.count("GET "), 0, "no pointer read: {:?}", feed.seen);
+            assert_eq!(
+                std::fs::read_to_string(lock_path(dir.path())).unwrap(),
+                before,
+                "nothing is written"
+            );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_channel_without_a_pointer_stops_the_install() {
+            for status in [404u16, 403, 500] {
+                let feed = serve_feed(MintUrl::Own, move |_, _| (status, String::new())).await;
+                let dir = tempfile::tempdir().unwrap();
+                let set = set_for(&org_config(""), dir.path());
+
+                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                    .await
+                    .expect_err(&format!("{status} must not resolve a pin"));
+                let msg = format!("{err:#}");
+                for needle in [
+                    "repos.acme",
+                    &format!("orgs/{ORG}/main"),
+                    &format!("{}{POINTER}", feed.url),
+                    "there is no unpinned fallback",
+                    "Publish a snapshot to this channel",
+                ] {
+                    assert!(msg.contains(needle), "{status}: {needle:?} not in {msg}");
+                }
+                if status != 404 {
+                    assert!(msg.contains(&format!("HTTP {status}")), "{status}: {msg}");
+                }
+                assert!(!lock_path(dir.path()).exists(), "{status}: lock written");
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn an_unreadable_pointer_is_an_error_and_never_an_unpinned_read() {
+            // A body with no id.
+            let feed = serve_feed(MintUrl::Own, |_, _| (200, "{}".to_string())).await;
+            let dir = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config(""), dir.path());
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                .await
+                .expect_err("a pointer with no id is not a pin");
+            assert!(!lock_path(dir.path()).exists());
+
+            // A server nobody listens on.
+            let closed = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                format!("http://{}", l.local_addr().unwrap())
+            };
+            let feed = serve_feed(MintUrl::Fixed(closed), |_, _| (200, String::new())).await;
+            let dir = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config(""), dir.path());
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                .await
+                .expect_err("an unreachable feed is not an unpinned read");
+            assert!(!lock_path(dir.path()).exists());
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_pin_that_no_longer_names_the_feed_is_an_error() {
+            type Change = fn(&mut RepoSnapshot);
+            let changes: [(&str, Change); 4] = [
+                ("release", |p| p.release = "2025".to_string()),
+                ("channel", |p| p.channel = "stable".to_string()),
+                ("org", |p| p.org = Some(OTHER_ORG.to_string())),
+                ("host", |p| {
+                    p.repo_url = Some("https://elsewhere.example".to_string())
+                }),
+            ];
+            for (what, change) in changes {
+                let feed = feed_with_pointer("99").await;
+                let dir = tempfile::tempdir().unwrap();
+                let mut pin = org_pin("42", &feed.url);
+                change(&mut pin);
+                record(dir.path(), |l| l.set_feed_snapshot("t", "acme", pin));
+                let before = std::fs::read_to_string(lock_path(dir.path())).unwrap();
+                let set = set_for(&org_config(""), dir.path());
+
+                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                    .await
+                    .expect_err(&format!("a changed {what} must be refused"));
+                let msg = format!("{err:#}");
+                assert!(msg.contains("repos.acme"), "{what}: {msg}");
+                assert!(msg.contains("avocado update"), "{what}: {msg}");
+                assert_eq!(feed.count("GET "), 0, "{what}: a pointer was read");
+                assert_eq!(
+                    std::fs::read_to_string(lock_path(dir.path())).unwrap(),
+                    before,
+                    "{what}: the lock changed"
+                );
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn distro_and_org_pins_drift_independently() {
+            let feed = feed_with_pointer("99").await;
+            let dir = tempfile::tempdir().unwrap();
+            record(dir.path(), |l| {
+                l.set_repo_snapshot("t", snap("2026", "next", "DISTRO", Some(URL)));
+                l.set_feed_snapshot("t", "acme", org_pin("42", &feed.url));
+            });
+            let lock = LockFile::load(dir.path()).unwrap();
+
+            // The distro moves channel: its pin no longer matches, the org
+            // feed's still does, so the org pin step neither fails nor asks.
+            let moved_distro = org_config("");
+            let distro_pin = lock.get_repo_snapshot("t");
+            assert_eq!(
+                pin_status(distro_pin, "2026", "stable", None, URL),
+                PinStatus::Mismatch
+            );
+            assert_eq!(
+                pin_status(distro_pin, "2026", "next", None, URL),
+                PinStatus::Matches
+            );
+            let set = set_for(&moved_distro, dir.path());
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                .await
+                .expect("the org pin still matches");
+            assert_eq!(feed.count("GET "), 0);
+
+            // The org feed moves channel: its pin is refused, the distro's
+            // still matches.
+            let moved_org = serde_yaml::from_str::<Config>(&format!(
+                "distro:\n  release: 2026\n  channel: next\n  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n    channel: stable\n"
+            ))
+            .unwrap();
+            let set = set_for(&moved_org, dir.path());
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                .await
+                .expect_err("the org pin is for another channel now");
+            assert_eq!(
+                pin_status(distro_pin, "2026", "next", None, URL),
+                PinStatus::Matches
+            );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn two_org_feeds_are_pinned_per_name() {
+            let other_pointer =
+                format!("/2027/orgs/{OTHER_ORG}/stable/target/t/snapshots-latest.json");
+            let feed = serve_feed(MintUrl::Own, move |m, p| {
+                if m != "GET" {
+                    (404, String::new())
+                } else if p == POINTER {
+                    (200, r#"{"id":"42"}"#.to_string())
+                } else if p == other_pointer {
+                    (200, r#"{"id":"7"}"#.to_string())
+                } else {
+                    (404, String::new())
+                }
+            })
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let config: Config = serde_yaml::from_str(&format!(
+                "distro:\n  release: 2026\n  channel: next\n  feeds: [acme, vendor]\nrepos:\n  acme:\n    org: {ORG}\n    channel: main\n  vendor:\n    org: {OTHER_ORG}\n    release: 2027\n    channel: stable\n"
+            ))
+            .unwrap();
+            let set = set_for(&config, dir.path());
+
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                .await
+                .unwrap();
+
+            assert_eq!(feed.count("POST /api/orgs/"), 2, "one mint per org");
+            assert_eq!(feed.count("GET "), 2, "one pointer read per feed");
+            let lock = LockFile::load(dir.path()).unwrap();
+            let acme = lock.get_feed_snapshot("t", "acme").unwrap();
+            assert_eq!(
+                (
+                    acme.release.as_str(),
+                    acme.channel.as_str(),
+                    acme.snapshot.as_str()
+                ),
+                ("2026", "main", "42")
+            );
+            assert_eq!(acme.org.as_deref(), Some(ORG));
+            let vendor = lock.get_feed_snapshot("t", "vendor").unwrap();
+            assert_eq!(
+                (
+                    vendor.release.as_str(),
+                    vendor.channel.as_str(),
+                    vendor.snapshot.as_str()
+                ),
+                ("2027", "stable", "7")
+            );
+            assert_eq!(vendor.org.as_deref(), Some(OTHER_ORG));
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_mint_url_with_credentials_is_never_recorded() {
+            let feed = serve_feed(MintUrl::WithUserinfo, |_, _| {
+                (200, r#"{"id":"42"}"#.to_string())
+            })
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config(""), dir.path());
+
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                .await
+                .expect_err("a feed URL with credentials must be refused");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("repos.acme"), "{msg}");
+            assert!(msg.contains("credentials"), "{msg}");
+            assert!(
+                !msg.contains("secret"),
+                "the error leaks the password: {msg}"
+            );
+            assert_eq!(feed.count("GET "), 0, "a pointer was read from it");
+            assert!(!lock_path(dir.path()).exists(), "the lock was written");
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn offline_does_not_pin() {
+            let feed = feed_with_pointer("42").await;
+            let dir = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config(""), dir.path());
+
+            crate::utils::offline::set_offline(true);
+            let res = with_connect(&feed.url, pin_org_feeds(&set, dir.path())).await;
+            crate::utils::offline::set_offline(false);
+
+            res.expect("offline is not an error here");
+            assert_eq!(feed.total(), 0, "offline sent requests: {:?}", feed.seen);
+            assert!(!lock_path(dir.path()).exists());
+        }
+
+        /// An extension-only snapshot has `target/<t>-ext` and no `target/<t>`,
+        /// so the distro's repomd probe would call a good pin a lost one.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn an_extension_only_snapshot_is_not_probed_for_its_target_repository() {
+            let feed = serve_feed(MintUrl::Own, |m, p| {
+                let base = format!("/2026/orgs/{ORG}/main/snapshots/42/target/t");
+                match (m, p) {
+                    ("GET", p) if p == POINTER => (200, r#"{"id":"42"}"#.to_string()),
+                    ("HEAD", p) if p == format!("{base}/repodata/repomd.xml") => {
+                        (404, String::new())
+                    }
+                    ("HEAD", p) if p == format!("{base}-ext/repodata/repomd.xml") => {
+                        (200, String::new())
+                    }
+                    _ => (404, String::new()),
+                }
+            })
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config(""), dir.path());
+
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                .await
+                .expect("the first use pins");
+            let set = set_for(&org_config(""), dir.path());
+            let again = with_connect(&feed.url, pin_org_feeds(&set, dir.path())).await;
+
+            let msg = format!("{again:?}");
+            assert!(again.is_ok(), "{msg}");
+            assert!(!msg.contains("no longer available"), "{msg}");
+            assert_eq!(feed.count("HEAD "), 0, "probed: {:?}", feed.seen);
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_pointer_id_that_is_not_one_path_segment_is_refused() {
+            for bad in ["../x", "a/b", ""] {
+                let body = format!(r#"{{"id":"{bad}"}}"#);
+                let feed = serve_feed(MintUrl::Own, move |_, _| (200, body.clone())).await;
+                let dir = tempfile::tempdir().unwrap();
+                let set = set_for(&org_config(""), dir.path());
+
+                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                    .await
+                    .expect_err(&format!("id {bad:?} must be refused"));
+                assert!(format!("{err:#}").contains("repos.acme"), "{bad:?}");
+                assert!(!lock_path(dir.path()).exists(), "{bad:?}: lock written");
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn tls_verification_cannot_be_disabled_for_the_pointer_read() {
+            let feed = feed_with_pointer("42").await;
+            let dir = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config("    tls_verify: false\n"), dir.path());
+
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                .await
+                .expect_err("the token is not sent over an unverified connection");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("repos.acme"), "{msg}");
+            assert!(msg.contains("tls_verify"), "{msg}");
+            assert_eq!(feed.count("GET "), 0, "the pointer was read");
+            assert!(!lock_path(dir.path()).exists());
+        }
     }
 }

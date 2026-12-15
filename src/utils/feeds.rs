@@ -290,11 +290,11 @@ struct MintedFeedToken {
 /// A feed token as one invocation uses it: the dnf credential (key id as the
 /// username, token as the password), plus what the mint said about it.
 #[derive(Debug, Clone)]
-struct FeedToken {
-    key_id: String,
-    token: String,
-    tier: Option<u32>,
-    feed_url: String,
+pub(crate) struct FeedToken {
+    pub(crate) key_id: String,
+    pub(crate) token: String,
+    pub(crate) tier: Option<u32>,
+    pub(crate) feed_url: String,
 }
 
 /// Tokens minted by this process, keyed by `(api url, org, account key id)`.
@@ -322,7 +322,7 @@ fn token_is_safe(token: &str) -> bool {
 /// `subject` names what asked for it in errors (`repos.acme`, `distro.org`).
 /// The account credential is `AVOCADO_CONNECT_TOKEN`/`_URL` when set (CI),
 /// else the stored profile for the org, else the default profile.
-async fn mint_feed_token(org: &str, subject: &str) -> Result<FeedToken> {
+pub(crate) async fn mint_feed_token(org: &str, subject: &str) -> Result<FeedToken> {
     // A token is short-lived and minted over HTTPS, so nothing recorded can
     // stand in for it. Fail before any socket opens, naming what needed it.
     if crate::utils::offline::is_offline() {
@@ -519,6 +519,12 @@ pub struct ResolvedFeed {
     /// new field there would move every hash.
     #[serde(skip)]
     extension_half: bool,
+    /// `(release, branch)` of an `org:` feed, set on both halves: with `org` it
+    /// names the channel `<release>/orgs/<org>/<branch>` whose snapshot the lock
+    /// pins. `#[serde(skip)]` for the same reason as `extension_half`: the
+    /// canonical document and the stamp hash already carry the path.
+    #[serde(skip)]
+    org_channel: Option<(String, String)>,
     /// The locator as configured, for the lock: a `url:` with `$releasever` and
     /// `$target` expanded but WITHOUT the loopback rewrite, or a `path:` exactly
     /// as written. `baseurl` is the container's view — `host.docker.internal` on
@@ -676,6 +682,19 @@ pub struct ResolvedFeedSet {
     /// channel's index lists today.
     #[serde(skip)]
     addon_pinned_root: Option<String>,
+}
+
+/// An `org:` feed as the pin step needs it: which channel's snapshot to pin
+/// and how to reach that channel.
+pub(crate) struct OrgFeedRef<'a> {
+    /// The feed's name under `repos:`, which is also its key in the lock.
+    pub name: &'a str,
+    pub org: &'a str,
+    pub release: &'a str,
+    /// The branch segment of `<release>/orgs/<org>/<branch>`.
+    pub branch: &'a str,
+    pub ca: Option<&'a Path>,
+    pub tls_verify: bool,
 }
 
 /// What a container run needs to see the resolved feeds. The tempdir holds
@@ -1221,6 +1240,7 @@ impl ResolvedFeedSet {
                     loopback_rewritten: false,
                     rewrite_loopback: false,
                     extension_half: false,
+                    org_channel: None,
                     placement: Placement::Any,
                 });
                 continue;
@@ -1288,6 +1308,7 @@ impl ResolvedFeedSet {
                     loopback_rewritten,
                     rewrite_loopback: rewrite,
                     extension_half: false,
+                    org_channel: None,
                     placement: addon_placement.get(name).copied().unwrap_or_default(),
                 }
             };
@@ -1353,7 +1374,7 @@ impl ResolvedFeedSet {
                     ),
                     None => placeholder.clone(),
                 };
-                let target_half = common(
+                let mut target_half = common(
                     FeedKind::Connect,
                     baseurl,
                     Locality::Shared,
@@ -1361,6 +1382,7 @@ impl ResolvedFeedSet {
                     false,
                     placeholder,
                 );
+                target_half.org_channel = Some((rel, branch));
                 // Extension packages are published beside the target tree under
                 // `<target>-ext`. The clone keeps every other field, so it takes no
                 // priority slot of its own and the per-process mint cache serves
@@ -1414,6 +1436,7 @@ impl ResolvedFeedSet {
                 mount: None,
                 loopback_rewritten: false,
                 extension_half: false,
+                org_channel: None,
                 rewrite_loopback: false,
                 placement: Placement::Any,
             });
@@ -1449,6 +1472,27 @@ impl ResolvedFeedSet {
             feeds,
             distro_priority_base,
         }))
+    }
+
+    /// The `org:` feeds of this set, one per `repos:` entry: the target half,
+    /// which stands for the extension half too, since both are published in the
+    /// same snapshot.
+    pub(crate) fn org_feeds(&self) -> Vec<OrgFeedRef<'_>> {
+        self.feeds
+            .iter()
+            .filter(|f| f.kind == FeedKind::Connect && !f.extension_half)
+            .filter_map(|f| {
+                let (release, branch) = f.org_channel.as_ref()?;
+                Some(OrgFeedRef {
+                    name: &f.name,
+                    org: f.org.as_deref()?,
+                    release,
+                    branch,
+                    ca: f.ca.as_deref(),
+                    tls_verify: f.tls_verify,
+                })
+            })
+            .collect()
     }
 
     /// The canonical document: deterministic, secret-free, what the cache hashes.

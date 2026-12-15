@@ -1521,8 +1521,6 @@ impl LockFile {
 
     /// Record (or replace) the snapshot pin of the `org:` feed `feed` of a
     /// target. Used by the pin step the first time the feed is read.
-    // Written by the org feed pin step, which lands in a later change of this series.
-    #[allow(dead_code)]
     pub fn set_feed_snapshot(&mut self, target: &str, feed: &str, snapshot: RepoSnapshot) {
         self.targets
             .entry(target.to_string())
