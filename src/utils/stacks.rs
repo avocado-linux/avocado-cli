@@ -1072,8 +1072,12 @@ pub fn snapshot_pin_holds(
     let Some(s) = snapshot else { return false };
     releasever
         == Some(
-            crate::utils::snapshot::effective_releasever(&s.release, &s.channel, &s.snapshot)
-                .as_str(),
+            crate::utils::snapshot::effective_releasever(
+                &s.release,
+                &s.feed_channel(),
+                &s.snapshot,
+            )
+            .as_str(),
         )
 }
 
@@ -1807,6 +1811,28 @@ mod tests {
                 Some(NOT_PINNED)
             );
         }
+    }
+
+    /// An org's private feed (`distro.org`) pins snapshots under `orgs/<org>/<channel>`. Its
+    /// projects share layers with each other (the releasever every key carries names the
+    /// org), never with the public feed's or another org's.
+    #[test]
+    fn an_org_snapshot_pin_holds_for_its_own_feed_only() {
+        let mut s = snap();
+        s.org = Some("acme".into());
+        let org_rv =
+            crate::utils::snapshot::effective_releasever("2026", "orgs/acme/edge", "20261027-1");
+        let public_rv = crate::utils::snapshot::effective_releasever("2026", "edge", "20261027-1");
+        assert!(snapshot_pin_holds(Some(&s), Some(&org_rv)));
+        assert!(!snapshot_pin_holds(Some(&s), Some(&public_rv)));
+        let other =
+            crate::utils::snapshot::effective_releasever("2026", "orgs/globex/edge", "20261027-1");
+        assert!(!snapshot_pin_holds(Some(&s), Some(&other)));
+        assert_ne!(
+            base_inputs(Some(&org_rv)),
+            base_inputs(Some(&public_rv)),
+            "the org reaches every key"
+        );
     }
 
     #[test]
