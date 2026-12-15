@@ -795,8 +795,6 @@ async fn read_org_pointer(
 /// settles the target. The mint is the per-process one dnf reuses. A recorded
 /// pin that matches makes no pointer request. Offline pins nothing: it can
 /// neither mint nor read, and a feed it needs still fails at its own mint.
-// Called from `Config::materialize_feeds`, which lands in a later change of this series.
-#[allow(dead_code)]
 pub(crate) async fn pin_org_feeds(set: &ResolvedFeedSet, src_dir: &Path) -> Result<()> {
     let feeds = set.org_feeds();
     if feeds.is_empty() || crate::utils::offline::is_offline() {

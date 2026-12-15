@@ -5708,6 +5708,34 @@ type FeedCell = std::sync::Arc<tokio::sync::OnceCell<std::sync::Arc<InvocationFe
 static INVOCATION_FEEDS: std::sync::OnceLock<tokio::sync::Mutex<HashMap<String, FeedCell>>> =
     std::sync::OnceLock::new();
 
+/// The org feed pin step has run (or is running) for a project and target: one
+/// cell each, so concurrent stages share one pass instead of each reading the
+/// pointer.
+type PinCell = std::sync::Arc<tokio::sync::OnceCell<()>>;
+
+static ORG_PINS: std::sync::OnceLock<tokio::sync::Mutex<HashMap<(PathBuf, String), PinCell>>> =
+    std::sync::OnceLock::new();
+
+/// Pin the org feeds of `set` in the lock, once per project and target per
+/// invocation. A failure is not recorded, so the next caller tries again, but
+/// a failed pin ends the command anyway.
+async fn pin_org_feeds_once(
+    set: &crate::utils::feeds::ResolvedFeedSet,
+    project_root: &Path,
+) -> Result<()> {
+    let map = ORG_PINS.get_or_init(Default::default);
+    let cell = {
+        let mut guard = map.lock().await;
+        guard
+            .entry((project_root.to_path_buf(), set.target.clone()))
+            .or_default()
+            .clone()
+    };
+    cell.get_or_try_init(|| crate::utils::snapshot::pin_org_feeds(set, project_root))
+        .await
+        .map(|_| ())
+}
+
 /// Feeds dirs are named `avocado-feeds-<pid>-<random>`, so a later run can tell
 /// which ones a dead process left behind.
 const FEED_DIR_PREFIX: &str = "avocado-feeds-";
@@ -5996,7 +6024,7 @@ impl Config {
         // file while the rest of its build state sits somewhere else.
         let project_root = self.project_root(config_path);
         let container_args = self.feed_container_args(target, config_path);
-        let Some(set) = crate::utils::feeds::ResolvedFeedSet::resolve_with_container_args(
+        let Some(mut set) = crate::utils::feeds::ResolvedFeedSet::resolve_with_container_args(
             self,
             target,
             &project_root,
@@ -6010,6 +6038,23 @@ impl Config {
             record_empty_feed_set_once(target, &project_root);
             return Ok(None);
         };
+        // An org feed is read from the snapshot the lock pins for it, so the pin is
+        // recorded before anything below describes or reads the set. Whichever
+        // concurrent stage got here first wrote it; resolving again picks it up in
+        // every one of them, and the first set adopted is then the pinned one.
+        if !set.org_feeds().is_empty() {
+            pin_org_feeds_once(&set, &project_root).await?;
+            set = crate::utils::feeds::ResolvedFeedSet::resolve_with_container_args(
+                self,
+                target,
+                &project_root,
+                None,
+                &container_args,
+            )?
+            .ok_or_else(|| {
+                anyhow::anyhow!("internal error: the feed set vanished after pinning its org feeds")
+            })?;
+        }
         // The canonical document and the lock record are both written inside
         // `invocation_feeds`, before the mint, so they record what the build
         // depended on (`connect:<org>`) and never the short-lived token or the
@@ -17814,6 +17859,225 @@ mod invocation_feeds_tests {
         let flag = std::sync::atomic::AtomicBool::new(false);
         assert!(Config::preflight_skip_with(&flag, "skip"));
         assert!(!Config::preflight_skip_with(&flag, "skip"));
+    }
+
+    /// `materialize_feeds` and the pin step, against one loopback server that
+    /// answers the Connect mint and the snapshot pointer. Each test names its own
+    /// target, because the invocation maps are process-wide and keyed by it.
+    mod org_pins {
+        use super::*;
+        use crate::utils::lockfile::{LockFile, RepoSnapshot};
+        use crate::utils::snapshot::mock_feed::{
+            serve_feed, with_connect, MintUrl, MockFeed, MINTED_TOKEN, ORG, OTHER_ORG,
+        };
+
+        /// `acme` is an org feed on `main`. The loopback URL the mint returns is
+        /// kept as it is, so the materialization can name it.
+        fn acme(extra: &str) -> String {
+            format!(
+                "  acme:\n    org: {ORG}\n    channel: main\n    rewrite_loopback: false\n{extra}"
+            )
+        }
+
+        /// A project in a tempdir whose `distro.feeds` is `feeds`.
+        fn project(feeds: &str, repos: &str) -> (tempfile::TempDir, Config, String) {
+            let dir = tempfile::tempdir().unwrap();
+            let yaml = format!(
+                "distro:\n  release: 2026\n  channel: next\n  feeds: [{feeds}]\nrepos:\n{repos}"
+            );
+            let path = dir.path().join("avocado.yaml");
+            std::fs::write(&path, &yaml).unwrap();
+            let config = serde_yaml::from_str(&yaml).unwrap();
+            (dir, config, path.display().to_string())
+        }
+
+        fn pointer(org: &str, target: &str) -> String {
+            format!("/2026/orgs/{org}/main/target/{target}/snapshots-latest.json")
+        }
+
+        /// A feed whose pointer for `org` at `target` names snapshot `id`.
+        async fn feed_for(org: &'static str, target: &'static str, id: &'static str) -> MockFeed {
+            serve_feed(MintUrl::Own, move |m, p| {
+                if m == "GET" && p == pointer(org, target) {
+                    (200, format!(r#"{{"id":"{id}"}}"#))
+                } else {
+                    (404, String::new())
+                }
+            })
+            .await
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_feed_scoped_to_another_target_is_neither_minted_nor_pinned() {
+            let feed = feed_for(ORG, "pin-scope", "42").await;
+            let other = format!(
+                "  other:\n    org: {OTHER_ORG}\n    channel: main\n    rewrite_loopback: false\n    targets: [elsewhere]\n"
+            );
+            let (dir, config, path) = project("acme, other", &(acme("") + &other));
+
+            let m = with_connect(
+                &feed.url,
+                config.materialize_feeds("pin-scope", FeedStage::Ext, &path),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            // The run that wrote the pin reads from it, and describes it.
+            let base = format!(
+                "{}/2026/orgs/{ORG}/main/snapshots/42/target/pin-scope",
+                feed.url
+            );
+            assert_eq!(
+                m.host_feeds.get("acme").map(|f| f.url.as_str()),
+                Some(base.as_str())
+            );
+            let doc =
+                std::fs::read_to_string(dir.path().join(".avocado/feeds/pin-scope.json")).unwrap();
+            assert!(doc.contains("/snapshots/42/target/pin-scope"), "{doc}");
+            assert_eq!(feed.count(&format!("POST /api/orgs/{ORG}/")), 1);
+            assert_eq!(
+                feed.count(&format!("POST /api/orgs/{OTHER_ORG}/")),
+                0,
+                "the scoped-out feed was minted: {:?}",
+                feed.seen
+            );
+            assert_eq!(feed.count("GET "), 1, "one pointer read: {:?}", feed.seen);
+            let lock = LockFile::load(dir.path()).unwrap();
+            assert!(lock.get_feed_snapshot("pin-scope", "acme").is_some());
+            assert!(lock.get_feed_snapshot("pin-scope", "other").is_none());
+        }
+
+        /// `sdk install` runs the rootfs and initramfs installs at once, and
+        /// each materializes its own stage.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn concurrent_materializations_pin_once() {
+            let feed = feed_for(ORG, "pin-once", "42").await;
+            let (dir, config, path) = project("acme", &acme(""));
+
+            let results = with_connect(
+                &feed.url,
+                futures_util::future::join_all(
+                    FeedStage::ALL
+                        .iter()
+                        .cycle()
+                        .take(8)
+                        .map(|&stage| config.materialize_feeds("pin-once", stage, &path)),
+                ),
+            )
+            .await;
+
+            for r in results {
+                r.unwrap();
+            }
+            assert_eq!(feed.count("POST /api/orgs/"), 1, "{:?}", feed.seen);
+            assert_eq!(feed.count("GET "), 1, "{:?}", feed.seen);
+            let lock = LockFile::load(dir.path()).unwrap();
+            assert_eq!(lock.targets["pin-once"].feed_snapshots.len(), 1);
+        }
+
+        /// The pin is per feed, not per stage: a feed that only the rootfs stage
+        /// uses is pinned by the first command that materializes anything, so one
+        /// pass settles the target.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_feed_scoped_out_of_the_stage_is_still_pinned() {
+            let feed = feed_for(ORG, "pin-stage", "42").await;
+            let (dir, config, path) = project("acme", &acme("    stages: [rootfs]\n"));
+
+            with_connect(
+                &feed.url,
+                config.materialize_feeds("pin-stage", FeedStage::Ext, &path),
+            )
+            .await
+            .unwrap();
+
+            let lock = LockFile::load(dir.path()).unwrap();
+            assert!(lock.get_feed_snapshot("pin-stage", "acme").is_some());
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_later_materialization_reads_the_recorded_snapshot() {
+            let feed = feed_for(ORG, "pin-later", "99").await;
+            let (dir, config, path) = project("acme", &acme(""));
+            let mut lock = LockFile::load(dir.path()).unwrap();
+            lock.set_feed_snapshot(
+                "pin-later",
+                "acme",
+                RepoSnapshot {
+                    release: "2026".to_string(),
+                    channel: "main".to_string(),
+                    snapshot: "42".to_string(),
+                    repo_url: Some(feed.url.clone()),
+                    created: None,
+                    org: Some(ORG.to_string()),
+                },
+            );
+            lock.save(dir.path()).unwrap();
+
+            let m = with_connect(
+                &feed.url,
+                config.materialize_feeds("pin-later", FeedStage::Ext, &path),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            assert_eq!(feed.count("GET "), 0, "a pointer was read: {:?}", feed.seen);
+            let base = format!(
+                "{}/2026/orgs/{ORG}/main/snapshots/42/target/pin-later",
+                feed.url
+            );
+            assert_eq!(
+                m.host_feeds.get("acme").map(|f| f.url.as_str()),
+                Some(base.as_str())
+            );
+            assert_eq!(
+                m.host_feeds.get("acme-ext").map(|f| f.url.clone()),
+                Some(format!("{base}-ext"))
+            );
+            let doc =
+                std::fs::read_to_string(dir.path().join(".avocado/feeds/pin-later.json")).unwrap();
+            assert!(
+                doc.contains(&format!(
+                    "connect://{ORG}/2026/orgs/{ORG}/main/snapshots/42/target/pin-later"
+                )),
+                "{doc}"
+            );
+            assert!(!doc.contains(MINTED_TOKEN), "the document carries a token");
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_channel_without_a_pointer_fails_materialization_before_any_repo_is_written() {
+            let feed = serve_feed(MintUrl::Own, |_, _| (404, String::new())).await;
+            let (dir, config, path) = project("acme", &acme(""));
+
+            let err = with_connect(
+                &feed.url,
+                config.materialize_feeds("pin-nopointer", FeedStage::Ext, &path),
+            )
+            .await
+            .expect_err("an unpinnable feed stops the run");
+
+            let msg = format!("{err:#}");
+            assert!(msg.contains("serves no snapshot pointer"), "{msg}");
+            assert!(msg.contains("repos.acme"), "{msg}");
+            assert!(
+                !dir.path()
+                    .join(".avocado/feeds/pin-nopointer.json")
+                    .exists(),
+                "the canonical document describes a set that was never used"
+            );
+        }
     }
 }
 
