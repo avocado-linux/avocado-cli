@@ -979,6 +979,15 @@ impl ResolvedFeedSet {
             // the .repo, so it has to be one URL-safe segment. Same rule as feed
             // names, for the same reason.
             if def.org.is_some() {
+                // `<name>-ext` is the derived extension half of this feed; a
+                // `repos:` entry with that name would resolve under the same
+                // repoid.
+                if repos.contains_key(&format!("{name}-ext")) {
+                    bail!(
+                        "repos.{name}-ext: the name is taken by the extension half of the \
+                         `org:` feed `{name}`; rename it"
+                    );
+                }
                 // `channel` becomes the branch segment in
                 // `.../orgs/<org>/<branch>/...`, so it needs exactly the same rule
                 // as the org: a slash or a space produces a malformed path, and the
@@ -1272,14 +1281,25 @@ impl ResolvedFeedSet {
                 // URL change out of the stamp hash — the org is the input, the host
                 // is a detail of how it was served today.
                 let placeholder = format!("connect://{org}/{path}");
-                feeds.push(common(
+                let target_half = common(
                     FeedKind::Connect,
                     placeholder.clone(),
                     Locality::Shared,
                     None,
                     false,
                     placeholder,
-                ));
+                );
+                // Extension packages are published beside the target tree under
+                // `<target>-ext`. The clone keeps every other field, so it takes no
+                // priority slot of its own and the per-process mint cache serves
+                // both halves with one token.
+                let ext_placeholder = format!("{}-ext", target_half.baseurl);
+                let mut ext_half = target_half.clone();
+                ext_half.name = format!("{name}-ext");
+                ext_half.baseurl = ext_placeholder.clone();
+                ext_half.configured_locator = ext_placeholder;
+                feeds.push(target_half);
+                feeds.push(ext_half);
             } else if let Some(p) = &def.path {
                 let host = resolve_relative(config_dir, p);
                 let in_container = format!("{CONTAINER_FEEDS_DIR}/paths/{name}");
@@ -2580,6 +2600,79 @@ distro:
             .unwrap();
         let feed = set.feeds.iter().find(|f| f.name == "a").unwrap();
         assert_eq!(feed.baseurl, "connect://o/2026/orgs/o/main/target/t");
+    }
+
+    /// An org's extension packages live in the `<target>-ext` sibling of the
+    /// target tree, so every `org:` feed also resolves that half. The two share
+    /// one org, one credential identity and one priority slot, which is what
+    /// lets a single mint serve both.
+    #[test]
+    fn an_org_feed_also_reads_the_extension_repository_of_its_channel() {
+        let c = load(&format!(
+            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: 01a071ea\n    channel: main\n    stages: [rootfs, ext]\n"
+        ));
+        let set = ResolvedFeedSet::resolve(&c, "qemux86-64", Path::new("."), None)
+            .unwrap()
+            .unwrap();
+        let names: Vec<&str> = set.feeds.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, [DEFAULT_DISTRO_FEED_NAME, "acme", "acme-ext"]);
+
+        let target = set.feeds.iter().find(|f| f.name == "acme").unwrap();
+        let ext = set.feeds.iter().find(|f| f.name == "acme-ext").unwrap();
+        assert_eq!(
+            target.baseurl,
+            "connect://01a071ea/2026/orgs/01a071ea/main/target/qemux86-64"
+        );
+        assert_eq!(
+            ext.baseurl,
+            "connect://01a071ea/2026/orgs/01a071ea/main/target/qemux86-64-ext"
+        );
+        assert_eq!(ext.configured_locator, ext.baseurl);
+        for f in [target, ext] {
+            assert_eq!(f.kind, FeedKind::Connect);
+            assert_eq!(f.credential_identity, "connect:01a071ea");
+            assert!(f.credential.is_none(), "no token before the mint runs");
+        }
+        assert_eq!(ext.priority, target.priority);
+        assert_eq!(ext.stages, target.stages);
+        assert_eq!(ext.placement, target.placement);
+
+        let doc = set.canonical_json().unwrap();
+        for leak in ["token", "Bearer", "password", "eyJ"] {
+            assert!(
+                !doc.contains(leak),
+                "canonical document leaked {leak:?}: {doc}"
+            );
+        }
+    }
+
+    /// `<name>-ext` is the derived half of an org feed, so a `repos:` entry that
+    /// takes it would be resolved twice under one repoid.
+    #[test]
+    fn a_repos_entry_cannot_take_the_name_of_an_org_feeds_extension_half() {
+        let c = load(&format!(
+            "{BASE}  feeds: [acme, acme-ext]\nrepos:\n  acme:\n    org: o\n  acme-ext:\n    url: https://repo.example.org/x\n"
+        ));
+        let res = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None);
+        assert!(res.is_err(), "acme-ext collides with the derived feed");
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("extension half") && err.contains("repos.acme-ext"),
+            "error names the refused entry and why: {err}"
+        );
+    }
+
+    /// The refusal follows from the derivation, not from the suffix: a url feed
+    /// named `vendor-ext` beside a url feed `vendor` is fine.
+    #[test]
+    fn the_extension_name_is_free_when_the_feed_is_not_an_org_feed() {
+        let c = load(&format!(
+            "{BASE}  feeds: [vendor, vendor-ext]\nrepos:\n  vendor:\n    url: https://repo.example.org/a\n  vendor-ext:\n    url: https://repo.example.org/b\n"
+        ));
+        let set = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None)
+            .unwrap()
+            .unwrap();
+        assert!(set.feeds.iter().any(|f| f.name == "vendor-ext"));
     }
 
     /// An `org:` feed with its own credential would skip minting and keep the
