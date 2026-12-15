@@ -4879,6 +4879,10 @@ runtimes:
         );
         expected_data.insert("rootfs.image_section".into(), section);
         expected_data.insert("rootfs.post_install".into(), hook.into());
+        expected_data.insert(
+            "rootfs.format_revision".into(),
+            crate::commands::rootfs::image::ROOTFS_IMAGE_FORMAT_REVISION.into(),
+        );
         expected_data.insert("runtime".into(), "prod".into());
         assert_eq!(
             command
