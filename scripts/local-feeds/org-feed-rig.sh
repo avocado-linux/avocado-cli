@@ -36,6 +36,7 @@ python3 -c 'import cryptography' 2>/dev/null \
 cleanup() {
   [[ -n ${EDGE_PID:-} ]] && kill "$EDGE_PID" 2>/dev/null
   [[ -n ${EDGE2_PID:-} ]] && kill "$EDGE2_PID" 2>/dev/null
+  [[ -n ${EDGE3_PID:-} ]] && kill "$EDGE3_PID" 2>/dev/null
   return 0
 }
 trap cleanup EXIT
@@ -219,7 +220,10 @@ fi
 # --- an extension-only feed: the target repository is absent ------------------
 # The server always publishes `<name>-ext`, but a feed may have no target
 # packages, so the CLI marks only the target half skip_if_unavailable. dnf must
-# try target/$TARGET, take the 404, and still read target/$TARGET-ext. A second
+# try target/$TARGET, take the 404, and still read target/$TARGET-ext. The SDK
+# image's dnf.conf defaults skip_if_unavailable to True, which would rescue a
+# target half the CLI forgot to mark, so the query overrides it to False: the
+# target half then survives only through its own repo file. A second
 # edge instance is needed because the edge strips the path through the branch, so
 # one instance cannot serve two roots. The SDK volume from above is reused; there
 # is no second `sdk install`.
@@ -237,7 +241,8 @@ for _ in $(seq 1 40); do
 done
 export AVOCADO_CONNECT_URL=http://127.0.0.1:$PORT2
 
-if "$AVOCADO" --no-tui sdk dnf --dnf-arg --nogpgcheck repoquery hello-private \
+if "$AVOCADO" --no-tui sdk dnf --dnf-arg --nogpgcheck \
+     --dnf-arg --setopt=skip_if_unavailable=False repoquery hello-private \
      > "$WORK/dnf-ext.log" 2>&1; then
   if grep -q "hello-private" "$WORK/dnf-ext.log"; then
     ok "dnf found hello-private on an extension-only feed"
@@ -263,6 +268,41 @@ if [[ ${MINTS2:-0} -eq 1 ]]; then
   ok "one feed token for the extension-only invocation"
 else
   bad "expected 1 mint on the extension-only feed, got ${MINTS2:-0}"
+fi
+
+# --- a feed with no extension repository: the extension half is required -------
+# The image default (skip_if_unavailable=True) must not be able to rescue the
+# extension half, so this query carries no setopt override: dnf has to fail on
+# target/$TARGET-ext, and the failure has to name that repository.
+FEEDROOT3=$WORK/feed-noext
+mkdir -p "$FEEDROOT3/target/$TARGET"
+cp "$WORK"/rpmbuild/RPMS/noarch/*.rpm "$FEEDROOT3/target/$TARGET/"
+createrepo_c --quiet "$FEEDROOT3/target/$TARGET" || die "createrepo_c failed (no-ext feed)"
+PORT3=$(python3 -c "import socket;s=socket.socket();s.bind(('',0));print(s.getsockname()[1]);s.close()")
+python3 "$HERE/edge.py" --dir "$FEEDROOT3" --port "$PORT3" --pat "$PAT" --org "$ORG" --tier 3 \
+  --window 60 --limit-anon 1000 --limit-tier 1:5000 --limit-tier 3:5000 > "$WORK/edge-noext.log" 2>&1 &
+EDGE3_PID=$!
+for _ in $(seq 1 40); do
+  curl -sf -o /dev/null "http://127.0.0.1:$PORT3/.well-known/jwks.json" && break
+  sleep 0.25
+done
+export AVOCADO_CONNECT_URL=http://127.0.0.1:$PORT3
+
+if "$AVOCADO" --no-tui sdk dnf --dnf-arg --nogpgcheck repoquery hello-private \
+     > "$WORK/dnf-noext.log" 2>&1; then
+  bad "dnf succeeded although the feed has no extension repository (see $WORK/dnf-noext.log)"
+else
+  ok "dnf failed when the extension repository is missing"
+fi
+if grep -q "Failed to download metadata for repo 'private-ext'" "$WORK/dnf-noext.log"; then
+  ok "dnf failed to download metadata for the extension repository"
+else
+  bad "dnf did not report a metadata failure for private-ext (see $WORK/dnf-noext.log)"
+fi
+if grep -qF "$SUB-ext/repodata/repomd.xml status=404" "$WORK/edge-noext.log"; then
+  ok "the missing extension repository was requested and answered 404"
+else
+  bad "no 404 for the extension repository in the no-extension edge log"
 fi
 
 echo

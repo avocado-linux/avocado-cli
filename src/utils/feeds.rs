@@ -611,12 +611,17 @@ impl ResolvedFeed {
         if self.kind == FeedKind::Path {
             s.push_str("metadata_expire=0\n");
         }
-        // An org that publishes only extensions has no target repository, and
-        // dnf would otherwise abort every transaction on that repository's
-        // missing metadata. The extension repository stays strict because the
-        // server always publishes one.
-        if self.kind == FeedKind::Connect && !self.extension_half {
-            s.push_str("skip_if_unavailable=1\n");
+        // The target half is optional because an organization may publish only
+        // extensions. The extension half is required because the server always
+        // publishes one. Both are written because the SDK image's dnf.conf sets
+        // skip_if_unavailable=True, so leaving the extension half unset would
+        // make a missing extension repository skippable too.
+        if self.kind == FeedKind::Connect {
+            s.push_str(if self.extension_half {
+                "skip_if_unavailable=0\n"
+            } else {
+                "skip_if_unavailable=1\n"
+            });
         }
         if let Some((u, p)) = &self.credential {
             s.push_str(&format!("username={u}\npassword={p}\n"));
@@ -4782,7 +4787,8 @@ distro:
     }
 
     /// An org that publishes only extensions has no target repository, so only
-    /// that half may be skipped when absent. The extension half stays strict.
+    /// that half may be skipped when absent. The extension half is written
+    /// `skip_if_unavailable=0`, so it stays strict whatever the image default is.
     #[tokio::test]
     #[serial_test::serial(offline)]
     async fn an_extension_only_org_feed_skips_a_missing_target_repository_and_nothing_else() {
@@ -4825,12 +4831,59 @@ distro:
             ),
             "{ext}"
         );
-        assert!(!ext.contains("skip_if_unavailable"), "{ext}");
+        assert!(line(&ext, "skip_if_unavailable=0"), "{ext}");
         for doc in [&target, &ext] {
             assert!(line(doc, &format!("password={MINTED_TOKEN}")), "{doc}");
         }
         for doc in [canonical_before, set.canonical_json().unwrap()] {
             assert!(!doc.contains(MINTED_TOKEN), "{doc}");
+        }
+    }
+
+    /// The SDK image's dnf.conf defaults to `skip_if_unavailable=True`, so an
+    /// org feed must write the flag on both halves or the extension half is
+    /// optional too. No other feed kind carries the flag.
+    #[test]
+    fn only_the_org_halves_carry_skip_if_unavailable() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("feed/repodata")).unwrap();
+        std::fs::write(dir.path().join("feed/repodata/repomd.xml"), b"x").unwrap();
+        let c = load(&format!(
+            "{BASE}  feeds: [acme, vendor, ondisk]\nrepos:\n  acme:\n    org: o\n  vendor:\n    url: https://repo.example.org/a\n  ondisk:\n    path: ./feed\n"
+        ));
+        let set = ResolvedFeedSet::resolve(&c, "t", dir.path(), None)
+            .unwrap()
+            .unwrap();
+        let repo = |set: &ResolvedFeedSet, n: &str| {
+            set.feeds
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("no feed {n}"))
+                .repo_file(None)
+        };
+        let line = |doc: &str, want: &str| doc.lines().any(|l| l == want);
+        let any_flag = |doc: &str| doc.lines().any(|l| l.starts_with("skip_if_unavailable"));
+
+        let target = repo(&set, "acme");
+        assert!(line(&target, "skip_if_unavailable=1"), "{target}");
+        assert!(!line(&target, "skip_if_unavailable=0"), "{target}");
+        let ext = repo(&set, "acme-ext");
+        assert!(line(&ext, "skip_if_unavailable=0"), "{ext}");
+        assert!(!line(&ext, "skip_if_unavailable=1"), "{ext}");
+
+        for name in ["vendor", "ondisk"] {
+            let doc = repo(&set, name);
+            assert!(!any_flag(&doc), "{name}: {doc}");
+        }
+
+        let addons =
+            ResolvedFeedSet::resolve(&org_config("  feeds: [ros2]\n"), "t", dir.path(), None)
+                .unwrap()
+                .unwrap();
+        for name in ["ros2", "ros2-sdk"] {
+            let doc = repo(&addons, name);
+            assert!(!any_flag(&doc), "{name}: {doc}");
         }
     }
 
