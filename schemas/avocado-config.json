@@ -589,7 +589,7 @@
         },
         "org": {
           "type": "string",
-          "description": "Peridio Connect organization whose private feed this is. The URL and credential come from the logged-in Connect profile, so 'username' and 'password' are not allowed with it."
+          "description": "Peridio Connect organization whose private feed this is. The URL and credential come from the logged-in Connect profile, so 'username' and 'password' are not allowed with it. An org feed also reads the extension repository of its channel as a second repository named '<name>-ext', so 'repos' cannot define that name."
         },
         "path": {
           "type": "string",
