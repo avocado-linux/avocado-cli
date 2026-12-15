@@ -53,7 +53,18 @@ static LOCKFILE_SAVE_GATE: Mutex<()> = Mutex::new(());
 ///            the target's packages were resolved against. Additive — v6
 ///            lockfiles read as v7 with `repo_snapshot: None` and behave
 ///            exactly as before (track the live channel head).
-const LOCKFILE_VERSION: u32 = 8;
+/// Version 9: Adds per-target `feed-snapshots`, the snapshot pin of each `org:`
+///            feed, keyed by the feed's name. Additive, but written only while some
+///            target holds an entry (see [`LockFile::version_on_disk`]); a lock
+///            without one is still written as version 8. A CLI that predates the
+///            map must keep reading such a lock, and one that meets a pin must
+///            refuse it with its own "newer than supported" error rather than
+///            read past the pin and track the feed head.
+const LOCKFILE_VERSION: u32 = 9;
+
+/// The version written while no target holds a `feed-snapshots` entry: the last
+/// one a CLI without the map understands.
+const LOCKFILE_VERSION_UNPINNED: u32 = 8;
 
 /// Lock file name. Lives at the top level of `src_dir` (like `Cargo.lock` /
 /// `flake.lock`) so `.avocado/` can be a purely-scratch, gitignored directory.
@@ -736,6 +747,18 @@ pub struct TargetLocks {
     )]
     pub repo_snapshot: Option<RepoSnapshot>,
 
+    /// The snapshot each `org:` feed of this target was resolved against
+    /// (lockfile v9+), keyed by the feed's name under `repos:`. One entry covers
+    /// both repositories of an org feed, `target/<t>` and `target/<t>-ext`,
+    /// because they are published in the same snapshot. Kept apart from
+    /// `repo-snapshot` so that each pin drifts, and is refused, on its own.
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        rename = "feed-snapshots"
+    )]
+    pub feed_snapshots: HashMap<String, RepoSnapshot>,
+
     /// The feed set this target was resolved against, in priority order.
     ///
     /// `None` means "no writer has recorded a feed set for this target"; an empty
@@ -876,13 +899,14 @@ impl LockFile {
             if lock_file.version == LOCKFILE_VERSION {
                 return Ok(lock_file);
             }
-            if matches!(lock_file.version, 3 | 4 | 6 | 7) {
-                // v3 → v4 → v5 → v6 → v7 → v8: each of these parses cleanly as
-                // the current shape — the intervening additions (kernel-versions,
-                // kernels/boot, repo-snapshot, feeds) are all `#[serde(default)]`,
-                // and v6's runtime shape is already the current one. Only the
-                // `version` field differs, bumped here. (v5's runtime map shape is
-                // incompatible, so it still falls through to migration.)
+            if matches!(lock_file.version, 3 | 4 | 6 | 7 | 8) {
+                // v3 → v4 → v5 → v6 → v7 → v8 → v9: each of these parses cleanly
+                // as the current shape — the intervening additions (kernel-versions,
+                // kernels/boot, repo-snapshot, feeds, feed-snapshots) are all
+                // `#[serde(default)]`, and v6's runtime shape is already the
+                // current one. Only the `version` field differs, bumped here.
+                // (v5's runtime map shape is incompatible, so it still falls
+                // through to migration.)
                 //
                 // Every version that parses cleanly must be listed here, not just
                 // the ones that needed it when the list was written: a version is
@@ -1226,6 +1250,16 @@ impl LockFile {
         self.as_loaded = Some(Box::new(self.clone()));
     }
 
+    /// The version a lock is written with: 9 while any target holds a feed pin,
+    /// else 8. See [`LOCKFILE_VERSION`].
+    fn version_on_disk(&self) -> u32 {
+        if self.targets.values().any(|t| !t.feed_snapshots.is_empty()) {
+            LOCKFILE_VERSION
+        } else {
+            LOCKFILE_VERSION_UNPINNED
+        }
+    }
+
     /// Internal: serialize and write `lock` to the lockfile path under
     /// `src_dir`. Caller is responsible for holding the save gate.
     ///
@@ -1239,7 +1273,11 @@ impl LockFile {
             })?;
         }
 
-        let value = serde_json::to_value(lock).with_context(|| "Failed to serialize lock file")?;
+        let mut value =
+            serde_json::to_value(lock).with_context(|| "Failed to serialize lock file")?;
+        // What a reader needs follows from what the lock holds, so the version
+        // is decided here and not read from the in-memory field.
+        value["version"] = lock.version_on_disk().into();
         let content = serde_json::to_string_pretty(&value)
             .with_context(|| "Failed to serialize lock file")?;
         let content_with_newline = format!("{content}\n");
@@ -1391,6 +1429,13 @@ impl LockFile {
                 &base_target.repo_snapshot,
                 other_target.repo_snapshot,
             );
+            // Org feed pins, per feed name: a pin that `self` set or moved wins.
+            self_target.feed_snapshots = merge_entries(
+                std::mem::take(&mut self_target.feed_snapshots),
+                &base_target.feed_snapshots,
+                other_target.feed_snapshots,
+                keep_mine,
+            );
             // Providers per sysroot key. A cleared section keeps this
             // writer's entry and drops the disk one: a lock that was never
             // loaded has an empty base, so removal-by-absence cannot fire and
@@ -1435,6 +1480,13 @@ impl LockFile {
         self.targets.get(target)?.repo_snapshot.as_ref()
     }
 
+    /// Get the snapshot pin recorded for the `org:` feed `feed` of a target.
+    // Read by the org feed pin step, which lands in a later change of this series.
+    #[allow(dead_code)]
+    pub fn get_feed_snapshot(&self, target: &str, feed: &str) -> Option<&RepoSnapshot> {
+        self.targets.get(target)?.feed_snapshots.get(feed)
+    }
+
     /// The feed set recorded for a target, in priority order.
     pub fn get_feeds(&self, target: &str) -> &[LockedFeed] {
         self.targets
@@ -1467,6 +1519,18 @@ impl LockFile {
             .entry(target.to_string())
             .or_default()
             .repo_snapshot = Some(snapshot);
+    }
+
+    /// Record (or replace) the snapshot pin of the `org:` feed `feed` of a
+    /// target. Used by the pin step the first time the feed is read.
+    // Written by the org feed pin step, which lands in a later change of this series.
+    #[allow(dead_code)]
+    pub fn set_feed_snapshot(&mut self, target: &str, feed: &str, snapshot: RepoSnapshot) {
+        self.targets
+            .entry(target.to_string())
+            .or_default()
+            .feed_snapshots
+            .insert(feed.to_string(), snapshot);
     }
 
     /// Get the locked version for a package in a specific target and sysroot.
@@ -1909,6 +1973,7 @@ impl LockFile {
                     && target_locks.kernels.is_empty()
                     && target_locks.boot.is_empty()
                     && target_locks.providers.is_empty()
+                    && target_locks.feed_snapshots.is_empty()
             })
     }
 
@@ -2405,6 +2470,7 @@ impl LockFile {
             // Drop the snapshot pin too: unlock means "re-pick latest snapshot
             // on the next fetch", mirroring the kernel-pin reset above.
             target_locks.repo_snapshot = None;
+            target_locks.feed_snapshots.clear();
         }
     }
 
@@ -2967,7 +3033,7 @@ mod tests {
     /// it equals `LOCKFILE_VERSION`.
     #[test]
     fn every_carryable_lockfile_version_loads() {
-        for v in [3u32, 4, 6, 7] {
+        for v in [3u32, 4, 6, 7, 8] {
             let dir = tempfile::TempDir::new().unwrap();
             std::fs::write(
                 dir.path().join("avocado.lock"),
@@ -5477,6 +5543,241 @@ avocado-sdk-toolchain 0.1.0-r0.x86_64_avocadosdk
         let on_disk = LockFile::load(temp_dir.path()).unwrap();
         assert!(on_disk.has_feed_record(target));
         assert!(on_disk.get_feeds(target).is_empty());
+    }
+
+    fn org_pin(id: &str) -> RepoSnapshot {
+        RepoSnapshot {
+            release: "2026".to_string(),
+            channel: "main".to_string(),
+            snapshot: id.to_string(),
+            repo_url: Some("https://repos.example/private".to_string()),
+            created: Some("2026-12-15T12:00:00Z".to_string()),
+            org: Some("0190a0b1-0000-7000-8000-00000000c0de".to_string()),
+        }
+    }
+
+    /// The `version` key as written to the file, not as held in memory.
+    fn on_disk_version(dir: &Path) -> serde_json::Value {
+        let raw = fs::read_to_string(LockFile::get_path(dir)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        value["version"].clone()
+    }
+
+    #[test]
+    fn a_feed_pin_round_trips_beside_the_distro_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = LockFile::new();
+        lock.set_repo_snapshot("t", snapshot("DISTRO"));
+        lock.set_feed_snapshot("t", "acme", org_pin("42"));
+        lock.set_feed_snapshot("t", "vendor", org_pin("7"));
+        lock.save(dir.path()).unwrap();
+
+        let raw = fs::read_to_string(LockFile::get_path(dir.path())).unwrap();
+        assert!(raw.contains("\"feed-snapshots\""), "{raw}");
+        assert!(raw.contains("\"repo-snapshot\""), "{raw}");
+
+        let loaded = LockFile::load(dir.path()).unwrap();
+        assert_eq!(loaded.get_feed_snapshot("t", "acme"), Some(&org_pin("42")));
+        assert_eq!(loaded.get_feed_snapshot("t", "vendor"), Some(&org_pin("7")));
+        assert_eq!(loaded.get_feed_snapshot("t", "other"), None);
+        assert_eq!(loaded.get_feed_snapshot("u", "acme"), None);
+        assert_eq!(loaded.get_repo_snapshot("t"), Some(&snapshot("DISTRO")));
+    }
+
+    /// A CLI that predates the map reads a lock with no pin unchanged, and one
+    /// that meets a pin refuses it with its own version error instead of
+    /// reading past the pin and tracking the feed head.
+    #[test]
+    fn a_pinned_lock_is_written_as_version_9_and_an_unpinned_one_as_8() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = LockFile::new();
+        lock.set_repo_snapshot("t", snapshot("DISTRO"));
+        lock.set_feeds("t", vec![feed("acme")]);
+        lock.set_locked_version("t", &SysrootType::Rootfs, "curl", "8.0.0-r0");
+        lock.save(dir.path()).unwrap();
+        assert_eq!(on_disk_version(dir.path()), 8);
+
+        let mut pinned = LockFile::load(dir.path()).unwrap();
+        pinned.set_feed_snapshot("t", "acme", org_pin("42"));
+        pinned.save(dir.path()).unwrap();
+        assert_eq!(on_disk_version(dir.path()), 9);
+
+        // The pin leaves, and so does the reason for the newer version.
+        let mut cleared = LockFile::load(dir.path()).unwrap();
+        cleared.clear_all("t");
+        cleared.save_replacing(dir.path()).unwrap();
+        assert_eq!(on_disk_version(dir.path()), 8);
+    }
+
+    #[test]
+    fn a_v8_lockfile_loads_as_the_current_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |v: u32| {
+            fs::write(
+                LockFile::get_path(dir.path()),
+                format!(
+                    r#"{{"version": {v}, "distro_release": "2026", "targets": {{"t": {{"rootfs": {{"pkg": "1.0-r0"}}}}}}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write(8);
+        assert_eq!(LockFile::load(dir.path()).unwrap().version, 9);
+        write(9);
+        assert_eq!(LockFile::load(dir.path()).unwrap().version, 9);
+        write(10);
+        let err = LockFile::load(dir.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("Lock file version 10 is newer than supported version 9"),
+            "{err}"
+        );
+    }
+
+    /// STAND-IN fixture: `testdata/v8-standin.lock` is written by hand to the
+    /// shape the released 1.2.0 CLI writes. It must be replaced by
+    /// `testdata/v8-real.lock`, generated by the released 1.2.0 binary from a
+    /// real install, which only a person can produce.
+    #[test]
+    fn a_v8_lock_from_the_released_cli_loads_and_takes_its_first_feed_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            LockFile::get_path(dir.path()),
+            include_str!("testdata/v8-standin.lock"),
+        )
+        .unwrap();
+        let target = "qemux86-64";
+        let mut lock = LockFile::load(dir.path()).expect("a v8 lockfile must load");
+        assert_eq!(lock.get_feed_snapshot(target, "acme"), None);
+        assert_eq!(lock.get_feeds(target).len(), 2);
+
+        lock.set_feed_snapshot(target, "acme", org_pin("42"));
+        lock.save(dir.path()).unwrap();
+        assert_eq!(on_disk_version(dir.path()), 9);
+
+        let after = LockFile::load(dir.path()).unwrap();
+        assert_eq!(
+            after.get_feed_snapshot(target, "acme"),
+            Some(&org_pin("42"))
+        );
+        assert_eq!(
+            after.get_repo_snapshot(target).map(|s| s.snapshot.as_str()),
+            Some("18"),
+            "the distro pin survives"
+        );
+        assert_eq!(
+            after.get_feeds(target).len(),
+            2,
+            "the feeds record survives"
+        );
+        assert_eq!(
+            after
+                .get_locked_version(target, &SysrootType::Rootfs, "avocado-pkg-rootfs")
+                .map(|v| v.as_str()),
+            Some("0.0.0-r0.0.avocado_qemux86_64"),
+            "packages survive"
+        );
+    }
+
+    /// What avocado-cli 1.2.0 does with a lock file, frozen: it supports
+    /// version 8, refuses a higher one before reading anything else, and ignores
+    /// keys it does not know.
+    fn released_1_2_0_reads(content: &str) -> std::result::Result<u32, String> {
+        #[derive(serde::Deserialize)]
+        struct Frozen {
+            version: u32,
+            #[allow(dead_code)]
+            targets: HashMap<String, serde_json::Value>,
+        }
+        let lock: Frozen = serde_json::from_str(content).map_err(|e| e.to_string())?;
+        if lock.version > 8 {
+            return Err(format!(
+                "Lock file version {} is newer than supported version 8. Please upgrade avocado-cli.",
+                lock.version
+            ));
+        }
+        Ok(lock.version)
+    }
+
+    #[test]
+    fn the_released_reader_refuses_a_pinned_lock_and_parses_an_unpinned_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || fs::read_to_string(LockFile::get_path(dir.path())).unwrap();
+
+        let mut unpinned = LockFile::new();
+        unpinned.set_repo_snapshot("t", snapshot("DISTRO"));
+        unpinned.set_feeds("t", vec![feed("acme")]);
+        unpinned.set_locked_version("t", &SysrootType::Rootfs, "curl", "8.0.0-r0");
+        unpinned.save(dir.path()).unwrap();
+        assert!(!read().contains("feed-snapshots"), "{}", read());
+        assert_eq!(released_1_2_0_reads(&read()), Ok(8));
+
+        let mut pinned = LockFile::load(dir.path()).unwrap();
+        pinned.set_feed_snapshot("t", "acme", org_pin("42"));
+        pinned.save(dir.path()).unwrap();
+        assert_eq!(
+            released_1_2_0_reads(&read()),
+            Err(
+                "Lock file version 9 is newer than supported version 8. Please upgrade avocado-cli."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_save_keeps_another_writers_feed_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = "t";
+        let mut initial = LockFile::new();
+        initial.set_locked_version(target, &SysrootType::Rootfs, "curl", "8.0.0-r0");
+        initial.save(dir.path()).unwrap();
+
+        let mut stale = LockFile::load(dir.path()).unwrap();
+        let mut newer = LockFile::load(dir.path()).unwrap();
+        newer.set_feed_snapshot(target, "acme", org_pin("42"));
+        newer.save(dir.path()).unwrap();
+
+        stale.set_locked_version(target, &SysrootType::Rootfs, "zlib", "1.3-r0");
+        stale.save(dir.path()).unwrap();
+
+        let on_disk = LockFile::load(dir.path()).unwrap();
+        assert_eq!(
+            on_disk.get_feed_snapshot(target, "acme"),
+            Some(&org_pin("42"))
+        );
+        assert_eq!(
+            on_disk
+                .get_locked_version(target, &SysrootType::Rootfs, "zlib")
+                .map(|v| v.as_str()),
+            Some("1.3-r0")
+        );
+
+        // A writer that moved the pin wins over the disk value.
+        let mut repin = LockFile::load(dir.path()).unwrap();
+        repin.set_feed_snapshot(target, "acme", org_pin("43"));
+        repin.save(dir.path()).unwrap();
+        let on_disk = LockFile::load(dir.path()).unwrap();
+        assert_eq!(
+            on_disk.get_feed_snapshot(target, "acme"),
+            Some(&org_pin("43"))
+        );
+    }
+
+    #[test]
+    fn clearing_a_target_drops_its_feed_pins_and_unlock_can_reach_them() {
+        let mut lock = LockFile::new();
+        lock.set_feed_snapshot("t", "acme", org_pin("42"));
+        lock.set_feed_snapshot("u", "acme", org_pin("9"));
+        assert!(
+            !lock.is_empty(),
+            "a pin is an entry, so unlock must not stop"
+        );
+
+        lock.clear_all("t");
+        assert_eq!(lock.get_feed_snapshot("t", "acme"), None);
+        assert_eq!(lock.get_feed_snapshot("u", "acme"), Some(&org_pin("9")));
+
+        lock.clear_all("u");
+        assert!(lock.is_empty());
     }
 
     /// `ext fetch` prunes a stale source with `clear_extension_source`; the

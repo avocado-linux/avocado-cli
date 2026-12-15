@@ -1,0 +1,71 @@
+{
+  "distro_release": "2026",
+  "targets": {
+    "qemux86-64": {
+      "extensions": {
+        "avocado-ext-dev": {
+          "source": {
+            "package": "avocado-ext-dev",
+            "type": "package",
+            "version": "0.1.0-r0"
+          }
+        }
+      },
+      "feeds": [
+        {
+          "name": "avocado",
+          "position": 10,
+          "url": "https://repo.avocadolinux.org/2026/edge"
+        },
+        {
+          "name": "acme",
+          "position": 20,
+          "url": "connect://0190a0b1-0000-7000-8000-00000000c0de/2026/orgs/0190a0b1-0000-7000-8000-00000000c0de/main/target/qemux86-64"
+        }
+      ],
+      "initramfs": {
+        "avocado-pkg-initramfs": "0.0.0-r0.0.avocado_qemux86_64"
+      },
+      "kernel-versions": {
+        "initramfs": "6.6.127-yocto-standard",
+        "rootfs": "6.6.127-yocto-standard"
+      },
+      "kernels": {
+        "6.6.127-yocto-standard": {
+          "kernel-image-6.6.127-yocto-standard": "6.6.127+git0+45f69741c7_70af2998be-r0.1.avocado_qemux86_64"
+        }
+      },
+      "repo-snapshot": {
+        "channel": "edge",
+        "created": "2026-12-01T02:51:06Z",
+        "release": "2026",
+        "repo_url": "https://repo.avocadolinux.org",
+        "snapshot": "18"
+      },
+      "rootfs": {
+        "avocado-pkg-rootfs": "0.0.0-r0.0.avocado_qemux86_64",
+        "kernel-image-6.6.127-yocto-standard": "6.6.127+git0+45f69741c7_70af2998be-r0.1.avocado_qemux86_64"
+      },
+      "runtimes": {
+        "dev": {
+          "extensions": {
+            "avocado-ext-dev": {
+              "packages": {
+                "rsync": "3.2.7-r0.1.core2_64"
+              }
+            }
+          },
+          "packages": {
+            "avocado-runtime": "0.0.0-r0.1.avocado_qemux86_64"
+          }
+        }
+      },
+      "sdk": {
+        "x86_64": {
+          "avocado-sdk-bootstrap": "0.0.0-r0.0.x86_64_avocadosdk"
+        }
+      }
+    }
+  },
+  "version": 8
+}
