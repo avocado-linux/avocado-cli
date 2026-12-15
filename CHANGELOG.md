@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **An `org:` feed is pinned in `avocado.lock`.** The first time a command uses
+  an `org:` feed, the CLI reads `snapshots-latest.json` from the feed's channel
+  (`<release>/orgs/<org>/<channel>/target/<target>/`) with the feed token and
+  records the snapshot under `feed-snapshots.<name>`: release, channel,
+  snapshot id, the feed URL, the snapshot's creation time and the org. Every
+  later run reads both repositories of the feed, `<name>` and `<name>-ext`, from
+  `snapshots/<id>` and not from the channel head, so a clean and a rebuild
+  install the same packages. The pin is kept apart from the distro's
+  `repo-snapshot`, so each one drifts, and is reported, on its own, and one pin
+  covers both repositories because they are published in one snapshot.
+  `avocado update` and `avocado unlock` drop it, and the next install pins the
+  latest snapshot. The lock is written as version 9 only while it holds such a
+  pin, and as version 8 otherwise.
 - **An `org:` feed also reads the organization's extension repository.** A
   `repos:` entry with `org: <org-id>` now resolves to two repositories under the
   entry's release and channel: `<name>` at `target/<target>` and `<name>-ext`
@@ -46,6 +59,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   public feed, which is unchanged.
 
 ### Changed
+- **An `org:` feed must have a snapshot to pin, and a pinned project needs this
+  CLI.** A channel that serves no snapshot pointer (404, 403 or 5xx) now stops
+  the install with an error that names the feed, the channel and the pointer
+  URL. There is no unpinned fallback: publish a snapshot to the channel, or
+  remove the feed from `avocado.yaml`. A pin whose host, release, channel or
+  org no longer matches the feed is an error that points to `avocado update`,
+  and `tls_verify: false` on an `org:` feed is refused, because the CLI sends
+  the feed token to read the pointer. A project that holds a pin cannot be read
+  by an older CLI, which stops with `Lock file version 9 is newer than
+  supported version 8`; a project with no pin is still written as version 8 and
+  is read as before. A project with an `org:` feed rebuilds its sysroots once
+  after upgrading, because the feed's paths move into its snapshot.
 - **The runtime version is no longer stamped into the rootfs image's
   `os-release`.** `avocado build` wrote `AVOCADO_RUNTIME_VERSION` into the
   image, and the version changes on every build. A freshly built rootfs image

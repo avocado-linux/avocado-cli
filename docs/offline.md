@@ -40,6 +40,15 @@ feed URL than the config now names, `--offline` behaves as an online run does:
 it warns that the pin does not match and continues on the configured release
 unpinned, rather than failing.
 
+## An org feed's pin
+
+A private `org:` feed is pinned in the lock under `feed-snapshots.<name>`,
+separately from the distro pin above. `--offline` never reads a feed's snapshot
+pointer and never writes that pin; it uses the one the lock holds. A feed with
+no recorded pin is not pinned offline, so run an install online once to record
+it. A feed that needs a token still fails under `--offline`, as the next section
+says.
+
 ## Commands that need the network
 
 - `avocado update` looks up the channel's latest snapshot, so it fails under

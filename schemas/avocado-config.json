@@ -589,7 +589,7 @@
         },
         "org": {
           "type": "string",
-          "description": "Peridio Connect organization whose private feed this is. The URL and credential come from the logged-in Connect profile, so 'username' and 'password' are not allowed with it. An org feed also reads the extension repository of its channel as a second repository named '<name>-ext', so 'repos' cannot define that name."
+          "description": "Peridio Connect organization whose private feed this is. The URL and credential come from the logged-in Connect profile, so 'username' and 'password' are not allowed with it. An org feed also reads the extension repository of its channel as a second repository named '<name>-ext', so 'repos' cannot define that name. The feed is pinned in avocado.lock to the latest snapshot of its channel the first time it is used, and a channel that serves no snapshot pointer is refused."
         },
         "path": {
           "type": "string",
