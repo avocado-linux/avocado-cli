@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::time::Duration;
 
 use crate::commands::connect::client;
 use crate::utils::output::{print_info, print_success, OutputLevel};
@@ -64,6 +65,201 @@ fn parse_nevra(path: &Path) -> Result<(String, String, String, String)> {
     ))
 }
 
+/// Status a `--wait` publish stops on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum WaitTarget {
+    Published,
+    Ingested,
+}
+
+impl WaitTarget {
+    fn as_str(self) -> &'static str {
+        match self {
+            WaitTarget::Published => "published",
+            WaitTarget::Ingested => "ingested",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaitDecision {
+    Continue,
+    Done,
+    Failed,
+}
+
+const WAIT_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Decide what a polled version status means for the chosen wait target.
+/// `ingested` is reached before `published`, so a published version also
+/// satisfies an ingested target; the reverse does not hold.
+fn wait_decision(status: &str, target: WaitTarget) -> WaitDecision {
+    match (status, target) {
+        ("failed", _) => WaitDecision::Failed,
+        ("evicting", _) => WaitDecision::Failed,
+        ("published", _) => WaitDecision::Done,
+        ("ingested", WaitTarget::Ingested) => WaitDecision::Done,
+        _ => WaitDecision::Continue,
+    }
+}
+
+/// Per-request cap on a status poll. Set on the poll GET only: the shared
+/// client also streams the upload, so a client-wide timeout would cut that off.
+const POLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A failed status poll. Transient failures (timeouts, connection errors, 5xx,
+/// 429) are retried until the wait deadline since the publish itself already
+/// succeeded; fatal ones (401, 403, 404, unparsable response) stop the wait.
+#[derive(Debug)]
+enum PollErr {
+    Transient(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+/// Extra text for a timeout message. A version becomes `published` only after
+/// every target machine's feed has re-rendered since ingest, and a failed
+/// render does not fail the version, so a wait for `published` that ends on
+/// `ingested` has no other explanation in the status alone.
+fn timeout_hint(last_status: &str, target: WaitTarget) -> &'static str {
+    match (last_status, target) {
+        ("ingested", WaitTarget::Published) => {
+            "; the package is ingested but its feed render has not finished \
+             (a failing board render keeps it from `published`); \
+             use `--wait-for ingested` on servers that do not report `published`"
+        }
+        _ => "",
+    }
+}
+
+/// Poll `fetch` (status plus the stored error, if any) until the target
+/// status, a failure, or the timeout. `on_change` sees each new status.
+async fn wait_for_status<F, Fut>(
+    mut fetch: F,
+    target: WaitTarget,
+    interval: Duration,
+    timeout: Duration,
+    mut on_change: impl FnMut(&str),
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(String, Option<String>), PollErr>>,
+{
+    let start = tokio::time::Instant::now();
+    let mut last: Option<String> = None;
+    let mut last_err: Option<String> = None;
+    loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            let seen = last.as_deref().unwrap_or("none");
+            let hint = timeout_hint(seen, target);
+            match last_err {
+                Some(e) => anyhow::bail!(
+                    "timed out after {}s waiting for {}; last status: {seen}; last poll error: {e}{hint}",
+                    timeout.as_secs(),
+                    target.as_str()
+                ),
+                None => anyhow::bail!(
+                    "timed out after {}s waiting for {}; last status: {seen}{hint}",
+                    timeout.as_secs(),
+                    target.as_str()
+                ),
+            }
+        }
+        match tokio::time::timeout(remaining, fetch()).await {
+            Ok(Ok((status, error))) => {
+                last_err = None;
+                if last.as_deref() != Some(status.as_str()) {
+                    on_change(&status);
+                    last = Some(status.clone());
+                }
+                match wait_decision(&status, target) {
+                    WaitDecision::Done => return Ok(()),
+                    WaitDecision::Failed => {
+                        if status == "evicting" {
+                            anyhow::bail!("extension version failed: version is being evicted");
+                        }
+                        anyhow::bail!(
+                            "extension version failed: {}",
+                            error.unwrap_or_else(|| "no error recorded".to_string())
+                        );
+                    }
+                    WaitDecision::Continue => {}
+                }
+            }
+            Ok(Err(PollErr::Fatal(e))) => return Err(e),
+            Ok(Err(PollErr::Transient(e))) => {
+                eprintln!("warning: status poll failed, will retry: {e:#}");
+                last_err = Some(format!("{e:#}"));
+            }
+            Err(_) => {
+                last_err = Some("status request did not complete in time".to_string());
+            }
+        }
+        tokio::time::sleep(interval.min(timeout.saturating_sub(start.elapsed()))).await;
+    }
+}
+
+async fn fetch_version_status(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    id: &str,
+) -> Result<(String, Option<String>), PollErr> {
+    let res = client
+        .get(url)
+        .bearer_auth(token)
+        .timeout(POLL_REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| {
+            // Request-kind errors cover a connection reset or closed
+            // mid-request; builder, redirect and decode errors stay fatal.
+            let transient = e.is_timeout() || e.is_connect() || e.is_request() || e.is_body();
+            let err = anyhow::Error::new(e).context("status request failed");
+            if transient {
+                PollErr::Transient(err)
+            } else {
+                PollErr::Fatal(err)
+            }
+        })?;
+    let code = res.status().as_u16();
+    let in_2xx = (200..300).contains(&code);
+    let body = match res.text().await {
+        Ok(b) => b,
+        // A cut-off success body is a network fault, not a bad response.
+        Err(e) if in_2xx => {
+            return Err(PollErr::Transient(
+                anyhow::Error::new(e).context("failed to read status response"),
+            ));
+        }
+        Err(_) => String::new(),
+    };
+    if !in_2xx {
+        return Err(classify_http_error(code, &body, id));
+    }
+    let data: serde_json::Value = serde_json::from_str(&body)
+        .context("failed to parse status response")
+        .map_err(PollErr::Fatal)?;
+    let status = data["data"]["status"]
+        .as_str()
+        .context("status response missing status")
+        .map_err(PollErr::Fatal)?
+        .to_string();
+    let error = data["data"]["error"].as_str().map(|e| e.to_string());
+    Ok((status, error))
+}
+
+/// 5xx and 429 are worth retrying; everything else (401, 403, 404, ...) is not.
+fn classify_http_error(code: u16, body: &str, id: &str) -> PollErr {
+    match code {
+        404 => PollErr::Fatal(anyhow::anyhow!(
+            "extension version {id} no longer exists (evicted?)"
+        )),
+        429 | 500..=599 => PollErr::Transient(api_error(code, body)),
+        _ => PollErr::Fatal(api_error(code, body)),
+    }
+}
+
 pub struct ExtPublishCommand {
     pub config: String,
     pub org: Option<String>,
@@ -74,6 +270,9 @@ pub struct ExtPublishCommand {
     pub release: Option<String>,
     pub arch: Option<String>,
     pub targets: Option<String>,
+    pub wait: bool,
+    pub wait_for: WaitTarget,
+    pub wait_timeout: u64,
 }
 
 impl ExtPublishCommand {
@@ -238,6 +437,24 @@ impl ExtPublishCommand {
             &format!("Track it:  avocado connect ext status {id}"),
             OutputLevel::Normal,
         );
+
+        if self.wait {
+            let url = format!("{api}/api/admin/extensions/{id}");
+            wait_for_status(
+                || fetch_version_status(&client, &url, &token, &id),
+                self.wait_for,
+                WAIT_POLL_INTERVAL,
+                Duration::from_secs(self.wait_timeout),
+                |st| {
+                    print_info(&format!("Status: {st}"), OutputLevel::Normal);
+                },
+            )
+            .await?;
+            print_success(
+                &format!("{name}-{version} reached {}.", self.wait_for.as_str()),
+                OutputLevel::Normal,
+            );
+        }
         Ok(())
     }
 }
@@ -336,4 +553,397 @@ fn api_and_token(
         client::load_config()?.context("Not logged in. Run 'avocado connect auth login' first.")?;
     let (_name, p) = cfg.resolve_profile(profile, org.as_deref())?;
     Ok((p.api_url.trim_end_matches('/').to_string(), p.token.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const TICK: Duration = Duration::from_millis(5);
+
+    type Polled = std::future::Ready<Result<(String, Option<String>), PollErr>>;
+
+    /// Yields the scripted statuses in order, then repeats the last one.
+    fn scripted(seq: Vec<(&'static str, Option<&'static str>)>) -> impl FnMut() -> Polled {
+        let seq = RefCell::new(seq.into_iter());
+        let mut last = ("", None);
+        move || {
+            if let Some(n) = seq.borrow_mut().next() {
+                last = n;
+            }
+            std::future::ready(Ok((last.0.to_string(), last.1.map(String::from))))
+        }
+    }
+
+    /// Yields the scripted results in order, then repeats the last status.
+    fn scripted_results(seq: Vec<Result<&'static str, PollErr>>) -> impl FnMut() -> Polled {
+        let seq = RefCell::new(seq.into_iter());
+        move || {
+            let r = seq.borrow_mut().next().expect("script exhausted");
+            std::future::ready(r.map(|s| (s.to_string(), None)))
+        }
+    }
+
+    #[test]
+    fn ext_wait_published_target_done_on_published_continues_on_ingested() {
+        assert_eq!(
+            wait_decision("published", WaitTarget::Published),
+            WaitDecision::Done
+        );
+        assert_eq!(
+            wait_decision("ingested", WaitTarget::Published),
+            WaitDecision::Continue
+        );
+    }
+
+    #[test]
+    fn ext_wait_ingested_target_done_on_ingested_and_on_published() {
+        assert_eq!(
+            wait_decision("ingested", WaitTarget::Ingested),
+            WaitDecision::Done
+        );
+        assert_eq!(
+            wait_decision("published", WaitTarget::Ingested),
+            WaitDecision::Done
+        );
+        assert_eq!(
+            wait_decision("uploaded", WaitTarget::Ingested),
+            WaitDecision::Continue
+        );
+    }
+
+    #[tokio::test]
+    async fn ext_wait_failed_returns_stored_error() {
+        let f = scripted(vec![
+            ("uploaded", None),
+            ("failed", Some("pulp rejected rpm")),
+        ]);
+        let err = wait_for_status(
+            f,
+            WaitTarget::Published,
+            TICK,
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("pulp rejected rpm"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_progresses_to_target_and_reports_each_change() {
+        let f = scripted(vec![
+            ("uploaded", None),
+            ("ingesting", None),
+            ("ingested", None),
+            ("published", None),
+        ]);
+        let mut seen = Vec::new();
+        wait_for_status(
+            f,
+            WaitTarget::Published,
+            TICK,
+            Duration::from_secs(5),
+            |s| seen.push(s.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen, vec!["uploaded", "ingesting", "ingested", "published"]);
+    }
+
+    #[tokio::test]
+    async fn ext_wait_times_out_naming_last_status() {
+        let f = scripted(vec![("uploaded", None), ("ingested", None)]);
+        let err = wait_for_status(
+            f,
+            WaitTarget::Published,
+            TICK,
+            Duration::from_millis(30),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        let m = err.to_string();
+        assert!(m.contains("timed out") && m.contains("ingested"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_published_timeout_at_ingested_explains_render_and_names_escape() {
+        let f = scripted(vec![("ingested", None)]);
+        let err = wait_for_status(
+            f,
+            WaitTarget::Published,
+            TICK,
+            Duration::from_millis(30),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        let m = err.to_string();
+        assert!(m.contains("last status: ingested"), "{m}");
+        assert!(m.contains("feed render has not finished"), "{m}");
+        assert!(m.contains("--wait-for ingested"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_timeout_other_cases_carry_no_render_hint() {
+        for (target, status) in [
+            (WaitTarget::Published, "uploaded"),
+            (WaitTarget::Published, "ingesting"),
+            (WaitTarget::Ingested, "uploaded"),
+        ] {
+            let f = scripted(vec![(status, None)]);
+            let err = wait_for_status(f, target, TICK, Duration::from_millis(30), |_| {})
+                .await
+                .unwrap_err();
+            let m = err.to_string();
+            assert!(!m.contains("render"), "{m}");
+            assert!(!m.contains("--wait-for"), "{m}");
+        }
+    }
+
+    #[test]
+    fn ext_wait_evicting_fails_for_every_target() {
+        assert_eq!(
+            wait_decision("evicting", WaitTarget::Published),
+            WaitDecision::Failed
+        );
+        assert_eq!(
+            wait_decision("evicting", WaitTarget::Ingested),
+            WaitDecision::Failed
+        );
+        assert_eq!(
+            wait_decision("ingesting", WaitTarget::Published),
+            WaitDecision::Continue
+        );
+    }
+
+    #[tokio::test]
+    async fn ext_wait_survives_transient_poll_error() {
+        let f = scripted_results(vec![
+            Err(PollErr::Transient(anyhow::anyhow!("connection reset"))),
+            Ok("published"),
+        ]);
+        wait_for_status(
+            f,
+            WaitTarget::Published,
+            TICK,
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ext_wait_fatal_poll_error_bails_at_once() {
+        let calls = std::cell::Cell::new(0);
+        let mut f = scripted_results(vec![
+            Err(PollErr::Fatal(anyhow::anyhow!("not authorized"))),
+            Ok("published"),
+        ]);
+        let err = wait_for_status(
+            || {
+                calls.set(calls.get() + 1);
+                f()
+            },
+            WaitTarget::Published,
+            TICK,
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(calls.get(), 1);
+        assert!(err.to_string().contains("not authorized"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_evicting_bails() {
+        let f = scripted(vec![("ingesting", None), ("evicting", None)]);
+        let err = wait_for_status(
+            f,
+            WaitTarget::Published,
+            TICK,
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("being evicted"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_timeout_reports_last_transient_error() {
+        let f = scripted_results(vec![
+            Err(PollErr::Transient(anyhow::anyhow!("HTTP 503: down"))),
+            Err(PollErr::Transient(anyhow::anyhow!("HTTP 503: down"))),
+            Err(PollErr::Transient(anyhow::anyhow!("HTTP 503: down"))),
+            Err(PollErr::Transient(anyhow::anyhow!("HTTP 503: down"))),
+            Err(PollErr::Transient(anyhow::anyhow!("HTTP 503: down"))),
+            Err(PollErr::Transient(anyhow::anyhow!("HTTP 503: down"))),
+            Err(PollErr::Transient(anyhow::anyhow!("HTTP 503: down"))),
+            Err(PollErr::Transient(anyhow::anyhow!("HTTP 503: down"))),
+        ]);
+        let err = wait_for_status(
+            f,
+            WaitTarget::Published,
+            Duration::from_millis(10),
+            Duration::from_millis(30),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        let m = err.to_string();
+        assert!(m.contains("timed out") && m.contains("503"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_hung_poll_is_cut_off_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let err = wait_for_status(
+            std::future::pending::<Result<(String, Option<String>), PollErr>>,
+            WaitTarget::Published,
+            TICK,
+            Duration::from_millis(50),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Like `scripted_results` but every poll takes a moment to complete, as a
+    /// real request does, and the last result repeats once the script runs out.
+    fn slow_polls(seq: Vec<Result<&'static str, &'static str>>) -> impl FnMut() -> Slow {
+        let seq = RefCell::new(seq.into_iter());
+        let mut last: Result<&'static str, &'static str> = Ok("");
+        move || {
+            if let Some(n) = seq.borrow_mut().next() {
+                last = n;
+            }
+            let r = last;
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                match r {
+                    Ok(s) => Ok((s.to_string(), None)),
+                    Err(m) => Err(PollErr::Transient(anyhow::anyhow!(m))),
+                }
+            })
+        }
+    }
+
+    type Slow = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(String, Option<String>), PollErr>>>,
+    >;
+
+    #[tokio::test]
+    async fn ext_wait_timeout_after_healthy_polls_reports_no_poll_error() {
+        let f = slow_polls(vec![Ok("uploaded")]);
+        let err = wait_for_status(
+            f,
+            WaitTarget::Published,
+            Duration::from_millis(10),
+            Duration::from_millis(60),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        let m = err.to_string();
+        assert!(
+            m.contains("timed out") && m.contains("last status: uploaded"),
+            "{m}"
+        );
+        assert!(!m.contains("poll error"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_successful_poll_clears_an_earlier_transient_error() {
+        let f = slow_polls(vec![Err("HTTP 503: down"), Ok("uploaded")]);
+        let err = wait_for_status(
+            f,
+            WaitTarget::Published,
+            Duration::from_millis(10),
+            Duration::from_millis(60),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        let m = err.to_string();
+        assert!(m.contains("timed out"), "{m}");
+        assert!(!m.contains("503") && !m.contains("poll error"), "{m}");
+    }
+
+    /// Serve one connection on localhost with `respond`, returning the URL.
+    fn one_shot_server(respond: fn(std::net::TcpStream)) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/status", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((s, _)) = listener.accept() {
+                respond(s);
+            }
+        });
+        url
+    }
+
+    fn read_request(s: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf);
+    }
+
+    async fn poll_once(url: &str) -> Result<(String, Option<String>), PollErr> {
+        let client = http_client().unwrap();
+        fetch_version_status(&client, url, "tok", "id-1").await
+    }
+
+    #[tokio::test]
+    async fn ext_wait_connection_closed_mid_request_is_transient() {
+        let url = one_shot_server(|mut s| {
+            read_request(&mut s);
+            // Drop without sending a response.
+        });
+        let r = poll_once(&url).await;
+        assert!(matches!(r, Err(PollErr::Transient(_))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_body_cut_short_on_2xx_is_transient() {
+        let url = one_shot_server(|mut s| {
+            use std::io::Write;
+            read_request(&mut s);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"data\":");
+        });
+        let r = poll_once(&url).await;
+        assert!(matches!(r, Err(PollErr::Transient(_))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_complete_unparsable_2xx_body_stays_fatal() {
+        let url = one_shot_server(|mut s| {
+            use std::io::Write;
+            read_request(&mut s);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnope");
+        });
+        let r = poll_once(&url).await;
+        assert!(matches!(r, Err(PollErr::Fatal(_))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn ext_wait_sleep_is_capped_to_remaining_time() {
+        let started = std::time::Instant::now();
+        let f = scripted(vec![("uploaded", None)]);
+        let _ = wait_for_status(
+            f,
+            WaitTarget::Published,
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 }

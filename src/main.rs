@@ -548,7 +548,9 @@ enum Commands {
         #[arg(long = "dnf-arg", num_args = 1, allow_hyphen_values = true, action = clap::ArgAction::Append)]
         dnf_args: Option<Vec<String>>,
         /// Sign TUF metadata via the Connect platform instead of locally.
-        /// Use this when deploying to a device that has received a Connect OTA update.
+        /// Use this when deploying to a device that is claimed by Connect or has
+        /// received a Connect OTA update: its trust anchor names the Connect server
+        /// key, so a deploy signed with your local key is rejected.
         /// Requires a local signing key configured for the runtime (signing.key, plus
         /// connect.server_key in a Connect project); without one no root.json is baked
         /// and the deploy fails during Phase 1 hash collection.
@@ -1064,6 +1066,15 @@ enum ConnectExtCommands {
         /// Profile name (defaults to the active default profile)
         #[arg(long)]
         profile: Option<String>,
+        /// After confirm, poll the version status until it reaches --wait-for
+        #[arg(long)]
+        wait: bool,
+        /// Status to wait for (ingested also accepts published)
+        #[arg(long, value_enum, default_value_t = commands::connect::ext::WaitTarget::Published, requires = "wait")]
+        wait_for: commands::connect::ext::WaitTarget,
+        /// Give up waiting after this many seconds
+        #[arg(long, default_value_t = 5400, requires = "wait", value_parser = clap::value_parser!(u64).range(1..))]
+        wait_timeout: u64,
     },
     /// Show the status of a published extension version
     Status {
@@ -2047,7 +2058,9 @@ enum RuntimeCommands {
         #[arg(long = "dnf-arg", num_args = 1, allow_hyphen_values = true, action = clap::ArgAction::Append)]
         dnf_args: Option<Vec<String>>,
         /// Sign TUF metadata via the Connect platform instead of locally.
-        /// Use this when deploying to a device that has received a Connect OTA update.
+        /// Use this when deploying to a device that is claimed by Connect or has
+        /// received a Connect OTA update: its trust anchor names the Connect server
+        /// key, so a deploy signed with your local key is rejected.
         /// Requires a local signing key configured for the runtime (signing.key, plus
         /// connect.server_key in a Connect project); without one no root.json is baked
         /// and the deploy fails during Phase 1 hash collection.
@@ -4239,6 +4252,9 @@ async fn main() -> Result<()> {
                     targets,
                     config,
                     profile,
+                    wait,
+                    wait_for,
+                    wait_timeout,
                 } => {
                     let cmd = commands::connect::ext::ExtPublishCommand {
                         config,
@@ -4250,6 +4266,9 @@ async fn main() -> Result<()> {
                         release,
                         arch,
                         targets,
+                        wait,
+                        wait_for,
+                        wait_timeout,
                     };
                     cmd.execute().await?;
                     Ok(())
@@ -5958,6 +5977,26 @@ mod tests {
     }
 
     #[test]
+    fn connect_sign_help_names_a_claimed_device() {
+        // A device claimed in Connect holds the Connect server key as its trust anchor, so a
+        // locally signed deploy is rejected before any OTA update.
+        let helps = on_big_stack(|| {
+            let cli = Cli::command();
+            let top = cli.find_subcommand("deploy").unwrap().clone();
+            let nested = cli
+                .find_subcommand("runtime")
+                .unwrap()
+                .find_subcommand("deploy")
+                .unwrap()
+                .clone();
+            [top, nested].map(|mut c| c.render_long_help().to_string())
+        });
+        for help in helps {
+            assert!(help.contains("claimed"), "{help}");
+        }
+    }
+
+    #[test]
     fn offline_skips_the_update_check() {
         assert!(!should_check_for_updates(true, false));
         assert!(!should_check_for_updates(false, true));
@@ -6553,5 +6592,26 @@ mod tests {
             needs_vm_routing(&cmd(&["avocado", "load", "--input", "state.tar.gz"])),
             "`load` writes the state volume and must route to the VM"
         );
+    }
+
+    #[test]
+    fn ext_publish_rejects_zero_wait_timeout() {
+        let args = |t: &'static str| {
+            on_big_stack(move || {
+                Cli::try_parse_from([
+                    "avocado",
+                    "connect",
+                    "ext",
+                    "publish",
+                    "x.rpm",
+                    "--wait",
+                    "--wait-timeout",
+                    t,
+                ])
+                .is_ok()
+            })
+        };
+        assert!(!args("0"));
+        assert!(args("1"));
     }
 }

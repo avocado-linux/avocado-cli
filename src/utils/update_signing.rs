@@ -685,8 +685,8 @@ pub fn local_deploy_signing_warning(
     if has_server_key && !server_key_matches_local {
         Some(
             "This project has a Connect server key configured. A locally-signed \
-             deploy may be rejected by a device that has received a Connect OTA \
-             update. Use `--connect-sign` to sign via Connect.",
+             deploy may be rejected by a device that is claimed by Connect or has \
+             received a Connect OTA update. Use `--connect-sign` to sign via Connect.",
         )
     } else {
         None
@@ -1392,6 +1392,14 @@ mod tests {
             local_deploy_signing_warning(true, false).expect("differing server key warns");
         assert!(warning.contains("--connect-sign"));
         assert!(!warning.contains('—'));
+    }
+
+    #[test]
+    fn test_local_deploy_warning_names_a_claimed_device() {
+        // A device claimed by Connect holds the server-key anchor without any OTA.
+        let warning =
+            local_deploy_signing_warning(true, false).expect("differing server key warns");
+        assert!(warning.contains("claimed"), "{warning}");
     }
 
     #[test]
