@@ -1170,6 +1170,18 @@ impl ResolvedFeedSet {
             .or_else(|| config.get_releasever());
         let mut feeds = Vec::new();
         let mut distro_priority_base = None;
+        // The pins an `org:` feed reads its snapshot from. Read here, and not
+        // handed in, because every caller that resolves the set (the stamp hash,
+        // the preflight, the materialization) has to land on the same paths.
+        let feed_pins = if repos.values().any(|d| d.org.is_some()) {
+            Some(
+                crate::utils::lockfile::LockFile::load(config_dir).with_context(|| {
+                    format!("reading the org feed pins in {}", config_dir.display())
+                })?,
+            )
+        } else {
+            None
+        };
 
         for (k, name) in order.iter().enumerate() {
             let priority = PRIORITY_STEP * (k as u32 + 1);
@@ -1319,9 +1331,31 @@ impl ResolvedFeedSet {
                 // URL change out of the stamp hash — the org is the input, the host
                 // is a detail of how it was served today.
                 let placeholder = format!("connect://{org}/{path}");
+                // The snapshot the lock pins for this feed moves it, and its
+                // extension half, under `snapshots/<id>`, which mirrors the
+                // channel's tree. A pin recorded for another release, channel or
+                // org is not applied here: the pin step refuses it, so a feed
+                // never silently reads the head instead. The lock keeps the
+                // unpinned `configured_locator`, so a new pin does not churn it.
+                let pin = feed_pins
+                    .as_ref()
+                    .and_then(|lock| lock.get_feed_snapshot(target, name))
+                    .filter(|p| crate::utils::snapshot::pin_is_for(p, &rel, &branch, Some(org)));
+                let baseurl = match pin {
+                    Some(p) if !crate::utils::snapshot::is_safe_snapshot_id(&p.snapshot) => bail!(
+                        "repos.{name}: avocado.lock pins snapshot {:?}, which is not one path \
+                         segment. Run `avocado update` to re-pin.",
+                        p.snapshot
+                    ),
+                    Some(p) => format!(
+                        "connect://{org}/{rel}/orgs/{org}/{branch}/snapshots/{}/target/{target}",
+                        p.snapshot
+                    ),
+                    None => placeholder.clone(),
+                };
                 let target_half = common(
                     FeedKind::Connect,
-                    placeholder.clone(),
+                    baseurl,
                     Locality::Shared,
                     None,
                     false,
@@ -1331,12 +1365,11 @@ impl ResolvedFeedSet {
                 // `<target>-ext`. The clone keeps every other field, so it takes no
                 // priority slot of its own and the per-process mint cache serves
                 // both halves with one token.
-                let ext_placeholder = format!("{}-ext", target_half.baseurl);
                 let mut ext_half = target_half.clone();
                 ext_half.name = format!("{name}-ext");
                 ext_half.extension_half = true;
-                ext_half.baseurl = ext_placeholder.clone();
-                ext_half.configured_locator = ext_placeholder;
+                ext_half.baseurl = format!("{}-ext", target_half.baseurl);
+                ext_half.configured_locator = format!("{}-ext", target_half.configured_locator);
                 feeds.push(target_half);
                 feeds.push(ext_half);
             } else if let Some(p) = &def.path {
@@ -2685,6 +2718,137 @@ distro:
                 !doc.contains(leak),
                 "canonical document leaked {leak:?}: {doc}"
             );
+        }
+    }
+
+    fn org_pin(id: &str) -> crate::utils::lockfile::RepoSnapshot {
+        crate::utils::lockfile::RepoSnapshot {
+            release: "2026".to_string(),
+            channel: "main".to_string(),
+            snapshot: id.to_string(),
+            repo_url: Some("https://repos.example/private".to_string()),
+            created: None,
+            org: Some(ORG.to_string()),
+        }
+    }
+
+    /// Resolve the org feed `acme` at target `t` with `pins` (target, feed,
+    /// pin) recorded in the lock beside it.
+    fn resolve_pinned(
+        pins: &[(&str, &str, crate::utils::lockfile::RepoSnapshot)],
+    ) -> Result<ResolvedFeedSet> {
+        let c = load(&format!(
+            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n    channel: main\n"
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = crate::utils::lockfile::LockFile::new();
+        for (target, feed, pin) in pins {
+            lock.set_feed_snapshot(target, feed, pin.clone());
+        }
+        lock.save(dir.path()).unwrap();
+        ResolvedFeedSet::resolve(&c, "t", dir.path(), None).map(|s| s.unwrap())
+    }
+
+    fn feed_named<'a>(set: &'a ResolvedFeedSet, name: &str) -> &'a ResolvedFeed {
+        set.feeds.iter().find(|f| f.name == name).unwrap()
+    }
+
+    /// A recorded pin moves both repositories of the feed into its snapshot.
+    /// The snapshot mirrors the channel's tree, so only the prefix changes.
+    #[test]
+    fn a_recorded_org_pin_moves_both_halves_into_its_snapshot() {
+        let pinned = resolve_pinned(&[("t", "acme", org_pin("42"))]).unwrap();
+        let head = format!("connect://{ORG}/2026/orgs/{ORG}/main");
+        assert_eq!(
+            feed_named(&pinned, "acme").baseurl,
+            format!("{head}/snapshots/42/target/t")
+        );
+        assert_eq!(
+            feed_named(&pinned, "acme-ext").baseurl,
+            format!("{head}/snapshots/42/target/t-ext")
+        );
+
+        let unpinned = resolve_pinned(&[]).unwrap();
+        assert_eq!(
+            feed_named(&unpinned, "acme").baseurl,
+            format!("{head}/target/t")
+        );
+        assert_eq!(
+            feed_named(&unpinned, "acme-ext").baseurl,
+            format!("{head}/target/t-ext")
+        );
+    }
+
+    /// The lock records the feed as configured, so a pin appearing or moving
+    /// must not change that record.
+    #[test]
+    fn the_lock_record_keeps_the_unpinned_placeholder_under_a_pin() {
+        let placeholder = format!("connect://{ORG}/2026/orgs/{ORG}/main/target/t");
+        for pins in [vec![], vec![("t", "acme", org_pin("42"))]] {
+            let set = resolve_pinned(&pins).unwrap();
+            let locked = set.locked_feeds();
+            let acme = locked.iter().find(|f| f.name == "acme").unwrap();
+            assert_eq!(acme.url, placeholder, "with {} pin(s)", pins.len());
+            assert!(locked.iter().all(|f| f.name != "acme-ext"));
+        }
+    }
+
+    /// An install stamp is keyed on the stage projection, so it has to move
+    /// when the pin moves.
+    #[test]
+    fn the_stage_projection_differs_between_two_pins() {
+        let projection = |id: &str| {
+            resolve_pinned(&[("t", "acme", org_pin(id))])
+                .unwrap()
+                .stage_projection_json(FeedStage::Rootfs)
+                .unwrap()
+        };
+        let (first, second) = (projection("42"), projection("43"));
+        assert!(first.contains("/snapshots/42/"), "{first}");
+        assert!(second.contains("/snapshots/43/"), "{second}");
+        assert_ne!(first, second);
+    }
+
+    /// Only a pin for this feed, in this target, at this release, channel and
+    /// org is applied. Any other is left for the pin step to refuse.
+    #[test]
+    fn a_pin_for_another_feed_is_not_applied_at_resolve() {
+        let unpinned = format!("connect://{ORG}/2026/orgs/{ORG}/main/target/t");
+        let mut other_release = org_pin("42");
+        other_release.release = "2027".to_string();
+        let mut other_channel = org_pin("42");
+        other_channel.channel = "next".to_string();
+        let mut other_org = org_pin("42");
+        other_org.org = Some("another-org".to_string());
+        let mut no_org = org_pin("42");
+        no_org.org = None;
+        for (what, pins) in [
+            ("release", vec![("t", "acme", other_release)]),
+            ("channel", vec![("t", "acme", other_channel)]),
+            ("org", vec![("t", "acme", other_org)]),
+            ("no org", vec![("t", "acme", no_org)]),
+            ("target", vec![("u", "acme", org_pin("42"))]),
+            ("feed name", vec![("t", "vendor", org_pin("42"))]),
+        ] {
+            let set = resolve_pinned(&pins).unwrap();
+            assert_eq!(feed_named(&set, "acme").baseurl, unpinned, "{what}");
+            assert_eq!(
+                feed_named(&set, "acme-ext").baseurl,
+                format!("{unpinned}-ext"),
+                "{what}"
+            );
+        }
+    }
+
+    /// The id is interpolated into a URL and into the generated .repo, where a
+    /// newline would inject an option.
+    #[test]
+    fn a_recorded_snapshot_id_that_is_not_one_path_segment_is_refused() {
+        for bad in ["../x", "a/b", "a b", "a\nb", ""] {
+            let err = resolve_pinned(&[("t", "acme", org_pin(bad))])
+                .expect_err(&format!("id {bad:?} must be refused"))
+                .to_string();
+            assert!(err.contains("repos.acme"), "{bad:?}: {err}");
         }
     }
 

@@ -59,6 +59,22 @@ pub enum PinStatus {
     Mismatch,
 }
 
+/// Whether `pin` was recorded for exactly this release, channel and org: the
+/// three that name a feed's channel. [`pin_status`] adds the repo URL on top.
+pub fn pin_is_for(pin: &RepoSnapshot, release: &str, channel: &str, org: Option<&str>) -> bool {
+    pin.release == release && pin.channel == channel && pin.org.as_deref() == org
+}
+
+/// Whether `id` can be one path segment of a snapshot URL. It is interpolated
+/// into a URL and into a generated `.repo`, where a slash reshapes the path and
+/// a newline injects an option, so a pointer or a lock file does not get to
+/// name anything else. Same character rule as a feed name.
+pub(crate) fn is_safe_snapshot_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// Classify a recorded pin against the configured feed. Pure — unit-tested.
 /// A pin recorded without a URL (older lock files) matches any URL.
 pub fn pin_status(
@@ -74,14 +90,7 @@ pub fn pin_status(
     };
     match pin {
         None => PinStatus::None,
-        Some(p)
-            if p.release == release
-                && p.channel == channel
-                && p.org.as_deref() == org
-                && url_matches(p) =>
-        {
-            PinStatus::Matches
-        }
+        Some(p) if pin_is_for(p, release, channel, org) && url_matches(p) => PinStatus::Matches,
         Some(_) => PinStatus::Mismatch,
     }
 }
@@ -744,6 +753,28 @@ mod tests {
             pin_status(Some(&p), "2026", "edge", None, "https://mirror.example.com"),
             PinStatus::Mismatch
         );
+    }
+
+    #[test]
+    fn pin_is_for_compares_release_channel_and_org() {
+        let mut p = snap("2026", "main", "X", Some(URL));
+        p.org = Some("o".to_string());
+        assert!(pin_is_for(&p, "2026", "main", Some("o")));
+        assert!(!pin_is_for(&p, "2027", "main", Some("o")));
+        assert!(!pin_is_for(&p, "2026", "next", Some("o")));
+        assert!(!pin_is_for(&p, "2026", "main", Some("other")));
+        assert!(!pin_is_for(&p, "2026", "main", None));
+    }
+
+    /// A snapshot id becomes one path segment of a URL and of a generated .repo.
+    #[test]
+    fn a_snapshot_id_is_one_path_segment() {
+        for ok in ["42", "20260531T120000Z-qemux86-64", "a.b_c-d"] {
+            assert!(is_safe_snapshot_id(ok), "{ok:?}");
+        }
+        for bad in ["", "../x", "a/b", "a b", "a\nb", ".hidden", "-x"] {
+            assert!(!is_safe_snapshot_id(bad), "{bad:?}");
+        }
     }
 
     #[test]

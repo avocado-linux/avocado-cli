@@ -1481,8 +1481,6 @@ impl LockFile {
     }
 
     /// Get the snapshot pin recorded for the `org:` feed `feed` of a target.
-    // Read by the org feed pin step, which lands in a later change of this series.
-    #[allow(dead_code)]
     pub fn get_feed_snapshot(&self, target: &str, feed: &str) -> Option<&RepoSnapshot> {
         self.targets.get(target)?.feed_snapshots.get(feed)
     }
