@@ -1006,6 +1006,15 @@ impl ResolvedFeedSet {
                          `org:` feed `{name}`; rename it"
                     );
                 }
+                // The built-in re-scope disables repos by `BUILTIN_EXT_REPO_GLOB`;
+                // a derived half matching it would be dropped by dnf.
+                if format!("{name}-ext").ends_with(BUILTIN_EXT_REPO_GLOB.trim_start_matches('*')) {
+                    bail!(
+                        "repos.{name}: the extension half `{name}-ext` of this `org:` feed \
+                         matches the built-in `{BUILTIN_EXT_REPO_GLOB}` repository glob and \
+                         would be dropped by dnf; rename the feed so it does not end in `-target`"
+                    );
+                }
                 // `channel` becomes the branch segment in
                 // `.../orgs/<org>/<branch>/...`, so it needs exactly the same rule
                 // as the org: a slash or a space produces a malformed path, and the
@@ -1049,6 +1058,15 @@ impl ResolvedFeedSet {
                     "repos.{name}: with `distro.org` set, the names `avocado-sdk` and \
                      `{target_prefix}*` belong to the distro's own repositories, which \
                      carry the org's feed token; rename this feed"
+                );
+            }
+            // Not caught above (`<target>` has no `<target>-` prefix), yet the
+            // derived `<target>-ext` half falls inside that reserved namespace.
+            if repos.get(target).is_some_and(|d| d.org.is_some()) {
+                bail!(
+                    "repos.{target}: with `distro.org` set, the extension half `{target}-ext` \
+                     of this `org:` feed falls under the distro's own `{target}-*` \
+                     repositories; rename this feed"
                 );
             }
         }
@@ -2697,6 +2715,60 @@ distro:
             .unwrap()
             .unwrap();
         assert!(set.feeds.iter().any(|f| f.name == "vendor-ext"));
+    }
+
+    /// The built-in re-scope disables `*-target-ext`, so an org feed whose name
+    /// ends in `-target` derives a `<name>-ext` half that dnf would drop.
+    #[test]
+    fn an_org_feed_name_ending_in_target_is_refused() {
+        let c = load(&format!(
+            "{BASE}  feeds: [acme-target]\nrepos:\n  acme-target:\n    org: o\n"
+        ));
+        let res = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None);
+        assert!(res.is_err(), "acme-target-ext matches *-target-ext");
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("acme-target-ext") && err.contains("*-target-ext"),
+            "error names the derived repo and the glob: {err}"
+        );
+    }
+
+    /// Only an `org:` feed derives a `-ext` half, so the suffix alone is fine.
+    #[test]
+    fn a_url_feed_ending_in_target_is_still_allowed() {
+        let c = load(&format!(
+            "{BASE}  feeds: [acme-target]\nrepos:\n  acme-target:\n    url: https://repo.example.org/a\n"
+        ));
+        let set = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None)
+            .unwrap()
+            .unwrap();
+        assert!(set.feeds.iter().any(|f| f.name == "acme-target"));
+    }
+
+    /// Under `distro.org` the `<target>-*` names are the distro's; an org feed
+    /// named exactly `<target>` slips past the prefix check but its `-ext` half
+    /// lands inside that namespace.
+    #[test]
+    fn under_distro_org_an_org_feed_cannot_be_named_like_the_target() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let c = org_config("  feeds: [t]\nrepos:\n  t:\n    org: o\n");
+        let res = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None);
+        assert!(res.is_err(), "t-ext falls under the distro's t-* repos");
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("t-ext") && err.contains("distro.org"),
+            "error names the derived repo and the cause: {err}"
+        );
+    }
+
+    #[test]
+    fn an_org_feed_named_like_the_target_is_allowed_without_distro_org() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let c = load(&format!("{BASE}  feeds: [t]\nrepos:\n  t:\n    org: o\n"));
+        let set = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None)
+            .unwrap()
+            .unwrap();
+        assert!(set.feeds.iter().any(|f| f.name == "t"));
     }
 
     /// An `org:` feed with its own credential would skip minting and keep the

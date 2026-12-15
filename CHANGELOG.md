@@ -16,8 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`skip_if_unavailable=1`): dnf skips it when the organization publishes only
   extensions. The extension repository is required (`skip_if_unavailable=0`).
   Both hold whatever default the SDK image's dnf.conf sets. A `repos:` entry
-  cannot define `<name>-ext` next to an `org:` feed `<name>`. The lock still
-  records one feed per `repos:` entry.
+  cannot define `<name>-ext` next to an `org:` feed `<name>`. An `org:` feed
+  name cannot end in `-target`, because its `-ext` half would match the
+  built-in `*-target-ext` glob, and with `distro.org` set it cannot equal the
+  target name. The lock still records one feed per `repos:` entry.
   An extension that must come from the extension repository alone sets
   `source.repo_name: <name>-ext`. A project with an `org:` feed rebuilds its
   sysroots once after upgrading, because the resolved feed set the build is
