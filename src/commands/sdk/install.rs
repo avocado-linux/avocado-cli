@@ -3439,6 +3439,9 @@ runtimes:
                 "[extra]",
             ),
         ),
+        // An org's private feed: other packages under the same release, channel and snapshot
+        // id, so never one layer with the public feed's.
+        ("distro.org", KeyRole::Keyed(L0, "acme")),
         ("distro.release", KeyRole::Keyed(L0, "'2099'")),
         (
             "distro.repo",
