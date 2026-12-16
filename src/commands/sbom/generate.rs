@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::component_files;
 use crate::utils::config::{ComposedConfig, Config};
 use crate::utils::container::{RunConfig, SdkContainer};
 use crate::utils::ext_deps::DependencyGraph;
@@ -196,6 +197,53 @@ pub(crate) struct Scope {
     /// not the rootfs. Carried so `seeding_warnings` can say which dependency a
     /// failed subtraction was measured against.
     seed: Option<Seed>,
+    /// Components the extension declares in its component files. Never
+    /// subject to seed subtraction and never counted by `seeding_warnings`.
+    components: Vec<component_files::Component>,
+    /// Component files that parsed.
+    fragment_files: usize,
+    /// Warnings for component files that were refused or ignored, each
+    /// starting with the scope name.
+    fragment_warnings: Vec<String>,
+}
+
+impl Scope {
+    /// RPM packages the scope reports, after seed subtraction.
+    pub(crate) fn rpm_package_count(&self) -> usize {
+        self.packages.len()
+    }
+
+    pub(crate) fn component_count(&self) -> usize {
+        self.components.len()
+    }
+
+    pub(crate) fn fragment_file_count(&self) -> usize {
+        self.fragment_files
+    }
+
+    pub(crate) fn fragment_warnings(&self) -> &[String] {
+        &self.fragment_warnings
+    }
+
+    /// The extension of an `ext:<runtime>/<name>` or `ext:<name>` scope.
+    pub(crate) fn extension_name(&self) -> Option<&str> {
+        let rest = self.name.strip_prefix("ext:")?;
+        Some(rest.rsplit_once('/').map_or(rest, |(_, name)| name))
+    }
+}
+
+/// Readable cause for a skip reason from the scan.
+fn fragment_skip_cause(reason: &str) -> &str {
+    match reason {
+        "symlink" => "is or is below a symbolic link",
+        "too_large" => "is larger than 512 KiB",
+        "bad_name" => {
+            "has a name with characters other than letters, digits, dot, dash and underscore"
+        }
+        "over_limit" => "is beyond the limit of 16 files",
+        "undecodable" => "could not be decoded",
+        other => other,
+    }
 }
 
 /// What an extension's declared `depends_on` resolved to in the scan.
@@ -1372,6 +1420,20 @@ impl SbomCommand {
 
                     packages.retain(|p| own_tids.contains(p.installtid.trim()));
                 }
+                let (components, merge_warnings, fragment_files) =
+                    component_files::merge_scope_component_files(&d.fragments);
+                let fragment_warnings = d
+                    .fragment_skips
+                    .iter()
+                    .map(|(file, reason)| {
+                        format!("{}: {file} {}", d.scope, fragment_skip_cause(reason))
+                    })
+                    .chain(
+                        merge_warnings
+                            .into_iter()
+                            .map(|w| format!("{}: {w}", d.scope)),
+                    )
+                    .collect();
                 Scope {
                     name: d.scope,
                     root: d.root,
@@ -1379,6 +1441,9 @@ impl SbomCommand {
                     failed: d.failed,
                     unreadable,
                     seed,
+                    components,
+                    fragment_files,
+                    fragment_warnings,
                 }
             })
             .collect()
@@ -5422,5 +5487,193 @@ extensions:
             v
         };
         assert_eq!(strip_image_props(without), strip_image_props(with));
+    }
+
+    mod fragment_scope {
+        use super::*;
+
+        fn b64(s: &str) -> String {
+            BASE64_STANDARD.encode(s)
+        }
+
+        fn frag(scope: &str, file: &str, body: &str) -> String {
+            format!("##FRAGMENT\t{scope}\t{file}\t{}\n", b64(body))
+        }
+
+        fn skip(scope: &str, file: &str, reason: &str) -> String {
+            format!("##FRAGMENT_SKIP\t{scope}\t{file}\t{reason}\n")
+        }
+
+        fn comp(name: &str) -> String {
+            format!(
+                r#"{{"format":1,"components":[{{"name":"{name}","version":"1","purl":"pkg:generic/{name}@1"}}]}}"#
+            )
+        }
+
+        fn scope<'a>(scopes: &'a [Scope], name: &str) -> &'a Scope {
+            scopes
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("no scope {name}"))
+        }
+
+        fn rpm(name: &str, tid: u64) -> String {
+            row_full(name, "1.0", "r0", "cortexa57", "MIT", "(none)", tid)
+        }
+
+        #[test]
+        fn dump_without_fragment_records_leaves_scopes_empty() {
+            let dump = format!(
+                "##SCOPE\trootfs\t/rootfs\n{}##SCOPE\text:dev/a\t/a\n{}",
+                rpm("libc6", 1000),
+                rpm("x", 2000)
+            );
+            for s in cmd(false).parse_scopes(&dump) {
+                assert_eq!(s.component_count(), 0, "{}", s.name);
+                assert_eq!(s.fragment_file_count(), 0);
+                assert!(s.fragment_warnings().is_empty());
+            }
+        }
+
+        #[test]
+        fn components_and_file_count_are_filled_and_rpm_count_excludes_them() {
+            let dump = format!(
+                "##SCOPE\text:dev/a\t/a\n{}{}{}",
+                rpm("x", 2000),
+                frag(
+                    "ext:dev/a",
+                    "one.json",
+                    &comp("c1").replace(
+                        "]}",
+                        ",{\"name\":\"c3\",\"version\":\"1\",\"purl\":\"pkg:generic/c3@1\"}]}"
+                    )
+                ),
+                frag("ext:dev/a", "two.json", &comp("c2")),
+            );
+            let scopes = cmd(false).parse_scopes(&dump);
+            let a = scope(&scopes, "ext:dev/a");
+            assert_eq!(a.rpm_package_count(), 1);
+            assert_eq!(a.component_count(), 3);
+            assert_eq!(a.fragment_file_count(), 2);
+            assert!(a.fragment_warnings().is_empty());
+        }
+
+        #[test]
+        fn app_extension_keeps_own_components_while_rpm_rows_are_subtracted() {
+            let rootfs = rpm("libc6", 1000);
+            let dump = format!(
+                "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+                 ##SCOPE\text:dev/base\t/b\n{rootfs}{}{}\
+                 ##SCOPE\text:dev/app\t/p\n{rootfs}{}{}{}",
+                rpm("cuda", 2000),
+                frag("ext:dev/base", "base.json", &comp("basec")),
+                rpm("cuda", 2000),
+                rpm("myapp", 3000),
+                frag("ext:dev/app", "app.json", &comp("appc")),
+            );
+            let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+            let app = scope(&scopes, "ext:dev/app");
+            let base = scope(&scopes, "ext:dev/base");
+            assert_eq!(ext_names(&scopes, "ext:dev/app"), vec!["myapp"]);
+            assert_eq!(app.rpm_package_count(), 1);
+            assert_eq!(app.components.len(), 1);
+            assert_eq!(app.components[0].name, "appc");
+            assert_eq!(base.components.len(), 1);
+            assert_eq!(base.components[0].name, "basec");
+        }
+
+        #[test]
+        fn seeding_warnings_count_rpm_rows_only() {
+            // Two rootfs rows arm the "as many as the rootfs" check; the
+            // extension has one rpm row and three components.
+            let rootfs = format!("{}{}", rpm("libc6", 1000), rpm("zlib", 1000));
+            let dump = format!(
+                "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+                 ##SCOPE\text:dev/app\t/p\n{rootfs}{}{}",
+                rpm("myapp", 3000),
+                ["a", "b", "c"]
+                    .iter()
+                    .map(|n| frag("ext:dev/app", &format!("{n}.json"), &comp(n)))
+                    .collect::<String>(),
+            );
+            let scopes = cmd(false).parse_scopes(&dump);
+            assert_eq!(scope(&scopes, "ext:dev/app").component_count(), 3);
+            assert_eq!(seeding_warnings(&scopes), Vec::<String>::new());
+        }
+
+        #[test]
+        fn each_skip_reason_yields_a_warning_with_its_cause() {
+            let cases = [
+                ("symlink", "is or is below a symbolic link"),
+                ("too_large", "is larger than 512 KiB"),
+                (
+                    "bad_name",
+                    "has a name with characters other than letters, digits, dot, dash and underscore",
+                ),
+                ("over_limit", "is beyond the limit of 16 files"),
+                ("undecodable", "could not be decoded"),
+            ];
+            for (reason, cause) in cases {
+                let dump = format!(
+                    "##SCOPE\text:dev/a\t/a\n{}",
+                    skip("ext:dev/a", "f.json", reason)
+                );
+                let scopes = cmd(false).parse_scopes(&dump);
+                assert_eq!(
+                    scope(&scopes, "ext:dev/a").fragment_warnings(),
+                    [format!("ext:dev/a: f.json {cause}")],
+                    "{reason}"
+                );
+            }
+        }
+
+        #[test]
+        fn undecodable_fragment_record_warns() {
+            let dump = "##SCOPE\text:dev/a\t/a\n##FRAGMENT\text:dev/a\tf.json\t!!!\n";
+            let scopes = cmd(false).parse_scopes(dump);
+            assert_eq!(
+                scope(&scopes, "ext:dev/a").fragment_warnings(),
+                ["ext:dev/a: f.json could not be decoded"]
+            );
+        }
+
+        #[test]
+        fn invalid_file_warns_with_scope_and_text_and_does_not_fail() {
+            let dump = format!(
+                "##SCOPE\text:dev/a\t/a\n{}{}",
+                frag("ext:dev/a", "bad.json", "{not json"),
+                frag("ext:dev/a", "good.json", &comp("ok")),
+            );
+            let scopes = cmd(false).parse_scopes(&dump);
+            let a = scope(&scopes, "ext:dev/a");
+            assert_eq!(a.component_count(), 1);
+            assert_eq!(a.fragment_file_count(), 1);
+            assert_eq!(a.fragment_warnings().len(), 1);
+            let w = &a.fragment_warnings()[0];
+            assert!(w.starts_with("ext:dev/a: bad.json: not valid JSON"), "{w}");
+        }
+
+        #[test]
+        fn extension_name_for_both_scope_forms_and_others() {
+            let dump = "##SCOPE\text:dev/a\t/a\n##SCOPE\text:b\t/b\n\
+                        ##SCOPE\trootfs\t/rootfs\n##SCOPE\truntime:dev\t/r\n";
+            let scopes = cmd(false).parse_scopes(dump);
+            assert_eq!(scope(&scopes, "ext:dev/a").extension_name(), Some("a"));
+            assert_eq!(scope(&scopes, "ext:b").extension_name(), Some("b"));
+            assert_eq!(scope(&scopes, "rootfs").extension_name(), None);
+            assert_eq!(scope(&scopes, "runtime:dev").extension_name(), None);
+        }
+
+        #[test]
+        fn both_scope_forms_as_distinct_trees_each_carry_their_copy() {
+            let dump = format!(
+                "##SCOPE\text:dev/a\t/a\n{}##SCOPE\text:a\t/legacy/a\n{}",
+                frag("ext:dev/a", "f.json", &comp("c")),
+                frag("ext:a", "f.json", &comp("c")),
+            );
+            let scopes = cmd(false).parse_scopes(&dump);
+            assert_eq!(scope(&scopes, "ext:dev/a").component_count(), 1);
+            assert_eq!(scope(&scopes, "ext:a").component_count(), 1);
+        }
     }
 }
