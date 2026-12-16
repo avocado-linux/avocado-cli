@@ -20,6 +20,42 @@ fn http_client() -> Result<reqwest::Client> {
         .context("Failed to build HTTP client")
 }
 
+/// Longest server message printed. A gateway page or a runaway body must not flood the terminal.
+const MAX_REASON_CHARS: usize = 300;
+
+/// The body comes from the network: a control character (an ANSI escape, a newline) must not
+/// reach the terminal, and the length is capped.
+fn printable(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let flat = flat.trim();
+    match flat.char_indices().nth(MAX_REASON_CHARS) {
+        Some((cut, _)) => format!("{}...", &flat[..cut]),
+        None => flat.to_string(),
+    }
+}
+
+/// The server's own reason from a JSON error body (`{"error": code, "message": text}`),
+/// with the code beside it. `None` when the body has no usable `message`.
+fn server_reason(body: &str) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_str(body).ok()?;
+    let message = printable(doc.get("message")?.as_str()?);
+    if message.is_empty() {
+        return None;
+    }
+    match doc
+        .get("error")
+        .and_then(|e| e.as_str())
+        .map(printable)
+        .filter(|e| !e.is_empty())
+    {
+        Some(code) => Some(format!("{message} ({code})")),
+        None => Some(message),
+    }
+}
+
 /// Map connect API errors to plain, actionable messages.
 fn api_error(status: u16, body: &str) -> anyhow::Error {
     let msg = match status {
@@ -28,7 +64,12 @@ fn api_error(status: u16, body: &str) -> anyhow::Error {
         }
         422 => format!("the request was rejected as invalid: {body}"),
         401 => "not authenticated — run 'avocado connect auth login'".to_string(),
-        403 => "not authorized — extension publish is super-admin only for now".to_string(),
+        // A 403 is not always "not a super-admin": the server states its own reason, for
+        // example a tenant org publishing into a public channel.
+        403 => match server_reason(body) {
+            Some(reason) => format!("not authorized: {reason}"),
+            None => "not authorized — extension publish is super-admin only for now".to_string(),
+        },
         404 => "not found".to_string(),
         _ => format!("HTTP {status}: {body}"),
     };
