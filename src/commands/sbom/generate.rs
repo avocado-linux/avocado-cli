@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::component_files;
+use super::empty_scopes;
 use crate::utils::config::{ComposedConfig, Config};
 use crate::utils::container::{RunConfig, SdkContainer};
 use crate::utils::ext_deps::DependencyGraph;
@@ -1099,6 +1100,8 @@ impl SbomCommand {
         // is read here, before the container round trip that dumps the
         // databases it is applied to.
         let dependencies = extension_dependencies_of(&composed, &target, warn);
+        // Likewise a property of the config: which extensions build content.
+        let built_content = empty_scopes::built_content_of(&composed, &target);
 
         let output = sysroot_scan::run_discovery(
             config,
@@ -1157,7 +1160,19 @@ impl SbomCommand {
             warn(&warning);
         }
 
-        if scopes.iter().all(|s| s.packages.is_empty()) {
+        // Component files that were refused or ignored, and extensions that
+        // build content but report none. Never fatal: they cost the reader a
+        // component, not the inventory.
+        for warning in scopes.iter().flat_map(|s| s.fragment_warnings()) {
+            warn(warning);
+        }
+        for warning in empty_scopes::empty_scope_warnings(&scopes, &built_content) {
+            warn(&warning);
+        }
+
+        // Components count: an extension that reports only components is a
+        // scan with content, not an empty project.
+        if !scopes.iter().any(|s| s.has_content()) {
             anyhow::bail!(
                 "No installed package was found in any sysroot for target '{target}'. Run \
                  `avocado install` first, and note that this command reads the state volume of \
@@ -1502,9 +1517,10 @@ impl SbomCommand {
         // keeps the namespace it always had.
         for scope in scopes {
             for c in &scope.components {
+                let (purl, name, version, license, supplier, homepage, file) = component_key(c);
                 lines.push(format!(
-                    "{}\tcomponent\t{}\t{}\t{}",
-                    scope.name, c.purl, c.name, c.version
+                    "{}\tcomponent\t{purl}\t{name}\t{version}\t{license}\t{supplier}\t{homepage}\t{file}",
+                    scope.name
                 ));
             }
         }
@@ -2160,7 +2176,16 @@ impl SbomCommand {
             "include_sdk": self.include_sdk,
             "scopes": scopes
                 .iter()
-                .map(|s| serde_json::json!({ "name": s.name, "packages": s.packages.len() }))
+                .map(|s| {
+                    let mut entry =
+                        serde_json::json!({ "name": s.name, "packages": s.packages.len() });
+                    // Only a scope that has components gains the key, so a
+                    // scan without them summarises as it always did.
+                    if !s.components.is_empty() {
+                        entry["components"] = s.components.len().into();
+                    }
+                    entry
+                })
                 .collect::<Vec<_>>(),
         })
     }
@@ -2189,7 +2214,16 @@ impl SbomCommand {
         }
 
         for scope in scopes {
-            println!("{:<40} {:>6}", scope.name, scope.packages.len());
+            if scope.components.is_empty() {
+                println!("{:<40} {:>6}", scope.name, scope.packages.len());
+            } else {
+                println!(
+                    "{:<40} {:>6}  (+{} component(s))",
+                    scope.name,
+                    scope.packages.len(),
+                    scope.components.len()
+                );
+            }
         }
         if occurrences > distinct {
             print_info(
@@ -6050,10 +6084,12 @@ extensions:
         }
 
         fn jetson_with_component() -> String {
-            format!(
-                "{}{}",
-                jetson_dump("dev"),
-                frag("ext:dev/avocado-ext-dev", "x.json", FULL)
+            // A scope's fragment records follow its rows, as the script prints them.
+            let next = "##SCOPE\text:dev/avocado-ext-sshd-dev";
+            jetson_dump("dev").replacen(
+                next,
+                &format!("{}{next}", frag("ext:dev/avocado-ext-dev", "x.json", FULL)),
+                1,
             )
         }
 
@@ -6139,6 +6175,27 @@ extensions:
                 none,
                 "https://avocadolinux.org/spdx/qemuarm64/7ec7ef2fa5ce629c"
             );
+        }
+
+        #[test]
+        fn a_component_field_other_than_the_version_also_moves_the_namespace() {
+            // The element id comes from the whole component, so two documents
+            // that differ only in a license or supplier must not share a
+            // namespace and an element id.
+            let c = cmd(false);
+            let ns = |body: &str| {
+                let doc = build(&c.parse_scopes(&dump_with(&frag("ext:dev/a", "x.json", body))));
+                id_of(&graph(&doc)[1])
+                    .split("/agent/")
+                    .next()
+                    .unwrap()
+                    .to_string()
+            };
+            let base = r#"{"format":1,"components":[{"name":"z","version":"2","purl":"pkg:generic/z@2","license":"MIT","supplier":"A","homepage":"https://a"}]}"#;
+            let same = ns(base);
+            assert_ne!(same, ns(&base.replace("MIT", "Apache-2.0")));
+            assert_ne!(same, ns(&base.replace("\"A\"", "\"B\"")));
+            assert_ne!(same, ns(&base.replace("https://a", "https://b")));
         }
 
         #[test]
