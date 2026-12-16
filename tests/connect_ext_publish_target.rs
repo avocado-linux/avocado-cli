@@ -478,3 +478,25 @@ fn absent_config_stays_silent() {
     assert_eq!(sent[0]["organization_id"], serde_json::Value::Null);
     assert!(!stderr(&out).contains("config"), "{}", stderr(&out));
 }
+
+#[test]
+fn distro_org_from_env_applies_without_a_config_file() {
+    let server = FakeConnect::start();
+    let dir = project(None);
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG],
+        &[
+            ("AVOCADO_DISTRO_RELEASE", "2026"),
+            ("AVOCADO_DISTRO_CHANNEL", "next"),
+            ("AVOCADO_DISTRO_ORG", ORG),
+        ],
+    );
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains(&format!("distro.org is set ({ORG})")), "{err}");
+    assert_eq!(server.total(), 0);
+}
