@@ -230,6 +230,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `*`, and a `--targets` wildcard, name no machine and are errors too: all
   targets is `supported_targets: '*'` or no key, which is also how a project
   that lists machines publishes an all-targets package.
+- **Building the CLI from source needs Rust 1.100 or newer.** `rust-version` in
+  `Cargo.toml` is now 1.100. For SDK builds, check that your channel provides
+  `nativesdk-rust` 1.100 or newer. Cargo rejects older compilers before the
+  build starts. Released binaries are unaffected.
 
 ### Fixed
 - **`avocado upgrade` fails with a non-zero exit and says why.** A lookup,
