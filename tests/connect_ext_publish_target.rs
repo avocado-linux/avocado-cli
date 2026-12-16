@@ -1406,6 +1406,56 @@ fn an_all_targets_publish_keeps_the_base_org_when_avocado_target_selects_a_clear
     }
 }
 
+/// A block of a machine other than the default one governs the publish whichever
+/// target AVOCADO_TARGET or `default_target` selects.
+#[test]
+fn an_all_targets_publish_scans_blocks_whichever_target_is_the_default() {
+    let yaml = format!(
+        "distro:\n  release: \"2026\"\n  channel: next\n  target-rpi5:\n    org: {ORG}\ndefault_target: imx93\n"
+    );
+    let dir = project(Some(&yaml));
+    for env in [&[][..], &[("AVOCADO_TARGET", "qemux86-64")][..]] {
+        let server = FakeConnect::start();
+
+        let out = publish(dir.path(), Some(&server), &["--org", ORG], env);
+
+        assert!(!out.status.success(), "{env:?}: stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("rpi5") && err.contains("--private-channel"),
+            "{env:?}: {err}"
+        );
+        assert_eq!(server.total(), 0, "{env:?}");
+    }
+}
+
+/// AVOCADO_TARGET wins over `default_target`, so the default target's own block is the
+/// one it names, and that organization is compared with every other block.
+#[test]
+fn an_all_targets_publish_compares_the_avocado_target_block_with_the_others() {
+    let yaml = format!(
+        "distro:\n  release: \"2026\"\n  channel: next\n  target-imx93:\n    org: {ORG}\n  target-rpi5:\n    org: {OTHER_ORG}\ndefault_target: imx93\n"
+    );
+    let server = FakeConnect::start();
+    let dir = project(Some(&yaml));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[("AVOCADO_TARGET", "rpi5")],
+    );
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("the default target") && err.contains("imx93"),
+        "{err}"
+    );
+    assert!(err.contains(ORG) && err.contains(OTHER_ORG), "{err}");
+    assert_eq!(server.total(), 0);
+}
+
 /// Only a `supported_targets` entry that is exactly `*` means all targets. The rest of
 /// the CLI matches entries literally (`Config::is_target_supported`), so `imx*` is one
 /// machine name that matches no block, and the per-machine guard sees only it.
@@ -1440,6 +1490,35 @@ fn a_supported_targets_list_holding_a_bare_wildcard_is_all_targets() {
     assert!(!out.status.success(), "stdout: {}", stdout(&out));
     assert!(stderr(&out).contains("rpi5"), "{}", stderr(&out));
     assert_eq!(server.total(), 0);
+}
+
+/// Machine names match `distro.target-<machine>` exactly, as the config loader does: a
+/// differently cased name takes the base organization, a block that clears it applies
+/// only to the exact name.
+#[test]
+fn a_machine_name_matches_its_block_in_the_same_case_only() {
+    let dir = project(Some(&base_org_config("''", None)));
+
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--targets", "IMX93"],
+        &[],
+    );
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    assert!(stderr(&out).contains("IMX93"), "{}", stderr(&out));
+    assert_eq!(server.total(), 0);
+
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--targets", "imx93"],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(server.publishes().len(), 1);
 }
 
 /// An all-targets publish reads the config a second time to scan its blocks, so a
