@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The SBOM lists components an extension ships in
+  `usr/share/avocado/sbom.d`.** An install step can write one or more JSON
+  files (format 1) into that directory of the extension tree, each declaring
+  components with a name, a version and a non-RPM package URL, and
+  `avocado sbom` and `connect upload` report them as packages of the
+  extension's scope, marked with the file that declared them. Up to 16 files of
+  at most 512 KiB are read per extension. An invalid file, a file that is or
+  sits below a symbolic link, or a file beyond a limit is skipped with a
+  warning that names it, and the scan still completes. The format has no hash
+  member, so Connect lists these packages as unkeyed. See
+  `docs/features/sbom-fragments.md`.
+- **The SBOM warns about an extension that builds content and reports
+  nothing.** When an extension of the configuration has a compile section or an
+  install script, is part of the scan, and its scope holds no RPM package and no
+  fragment component, the SBOM emits a warning that names the extension and the
+  content. A fragment with an empty `components` array records that the
+  extension has nothing to report and silences it. The warning changes neither
+  the document nor the exit status.
+
 ### Changed
 - **`connect ext publish` checks `--targets` against the RPM before any
   request.** The feed routes a package by the `avocado-target(<machine>)`
