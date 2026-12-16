@@ -400,7 +400,10 @@ fn unreadable_config_does_not_hide_distro_org_from_env() {
     );
     assert!(!out.status.success(), "stdout: {}", stdout(&out));
     let err = stderr(&out);
-    assert!(err.contains(&format!("distro.org is set ({ORG})")), "{err}");
+    assert!(
+        err.contains(&format!("distro.org (or AVOCADO_DISTRO_ORG) is {ORG}")),
+        "{err}"
+    );
     assert!(err.contains("--private-channel"), "{err}");
     assert_eq!(server.total(), 0);
     let out = publish(
@@ -411,7 +414,7 @@ fn unreadable_config_does_not_hide_distro_org_from_env() {
     );
     assert!(!stderr(&out).contains("Not logged in"), "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("distro.org is set"),
+        stderr(&out).contains("distro.org (or AVOCADO_DISTRO_ORG) is"),
         "{}",
         stderr(&out)
     );
@@ -513,7 +516,14 @@ fn distro_org_from_env_applies_without_a_config_file() {
 
     assert!(!out.status.success(), "stdout: {}", stdout(&out));
     let err = stderr(&out);
-    assert!(err.contains(&format!("distro.org is set ({ORG})")), "{err}");
+    assert!(
+        err.contains(&format!("distro.org (or AVOCADO_DISTRO_ORG) is {ORG}")),
+        "{err}"
+    );
+    assert!(
+        err.contains("or clear distro.org / AVOCADO_DISTRO_ORG"),
+        "{err}"
+    );
     assert_eq!(server.total(), 0);
 }
 

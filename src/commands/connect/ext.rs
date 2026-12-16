@@ -297,6 +297,17 @@ fn names_private_channel(plain_channel: Option<&str>) -> bool {
     plain_channel.is_some_and(|c| c.starts_with("orgs/"))
 }
 
+/// Install builds its feed path as `orgs/<distro.org>/<channel>`, so with `distro.org`
+/// set only `orgs/<distro.org>/<one branch segment>` is the project's own private channel.
+fn names_own_private_channel(distro_org: &str, plain_channel: Option<&str>) -> bool {
+    plain_channel
+        .and_then(|c| c.strip_prefix("orgs/"))
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(org, branch)| {
+            org.eq_ignore_ascii_case(distro_org) && is_channel_segment(branch)
+        })
+}
+
 /// The checks that depend only on the distro organization. The server reads a channel
 /// without an `orgs/<org>/` prefix as the public feed, so a publish whose build config
 /// names a private organization (`distro.org`) must either name a private target or stop
@@ -320,12 +331,15 @@ fn distro_org_guard(
             );
         }
     }
-    if flag_given || names_private_channel(plain_channel) {
+    if flag_given || names_own_private_channel(distro_org, plain_channel) {
         return Ok(());
     }
-    let channel = match plain_channel {
-        Some(c) => format!("channel '{c}'"),
-        None => "the plain channel".to_string(),
+    let problem = match plain_channel {
+        Some(c) if names_private_channel(plain_channel) => {
+            format!("channel '{c}' is not a private channel of that organization")
+        }
+        Some(c) => format!("channel '{c}' would be the public feed"),
+        None => "the plain channel would be the public feed".to_string(),
     };
     let org_arg = if org.is_none() {
         format!("--org {distro_org} ")
@@ -333,7 +347,7 @@ fn distro_org_guard(
         String::new()
     };
     anyhow::bail!(
-        "distro.org is set ({distro_org}) but no private target was named: {channel} would be the public feed. Pass {org_arg}--private-channel <branch> to publish into orgs/{distro_org}/<branch>"
+        "distro.org (or AVOCADO_DISTRO_ORG) is {distro_org} but no private target was named: {problem}. Pass {org_arg}--private-channel <branch> to publish into orgs/{distro_org}/<branch>, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed"
     )
 }
 
@@ -1223,9 +1237,36 @@ mod tests {
         assert_eq!(
             refusal(target(Some(ORG), Some(ORG), Some("next"))),
             format!(
-                "distro.org is set ({ORG}) but no private target was named: channel 'next' would be the public feed. Pass --private-channel <branch> to publish into orgs/{ORG}/<branch>"
+                "distro.org (or AVOCADO_DISTRO_ORG) is {ORG} but no private target was named: channel 'next' would be the public feed. Pass --private-channel <branch> to publish into orgs/{ORG}/<branch>, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed"
             )
         );
+    }
+
+    #[test]
+    fn publish_target_distro_org_refuses_an_orgs_channel_of_another_organization() {
+        // Install reads orgs/<distro.org>/<channel>, so a channel naming another
+        // organization (or nesting a path) can never be the feed this project builds from.
+        for bad in [
+            format!("orgs/{OTHER_ORG}/main"),
+            format!("orgs/{ORG}/a/b"),
+            format!("orgs/{ORG}/"),
+            format!("orgs/{ORG}/Main"),
+            "orgs/".to_string(),
+        ] {
+            let msg = refusal(target(Some(ORG), Some(ORG), Some(&bad)));
+            assert!(msg.contains("no private target was named"), "{bad}: {msg}");
+            assert!(msg.contains(&format!("channel '{bad}'")), "{bad}: {msg}");
+            assert!(!msg.contains("public feed"), "{bad}: {msg}");
+            assert!(msg.contains("--private-channel <branch>"), "{bad}: {msg}");
+        }
+    }
+
+    #[test]
+    fn publish_target_distro_org_accepts_its_own_orgs_channel_in_any_case() {
+        let lower = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
+        let channel = format!("orgs/{}/main", lower.to_uppercase());
+        let t = target(Some(lower), Some(lower), Some(&channel)).unwrap();
+        assert_eq!(t.channel, channel);
     }
 
     #[test]
