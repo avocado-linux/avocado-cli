@@ -825,7 +825,7 @@ const STAGED_LINKS: [(&str, &str); 2] = [
     ("rootfs/etc/systemd/system/wants/x.service", "../x.service"),
 ];
 
-fn staged_links_load_under(root: &str, extra_dirs: &[&str]) {
+fn assert_staging_skipped_under(root: &str, extra_dirs: &[&str]) {
     let fx = Fixture::new();
     let archive = fx.work.path().join("a.tar.gz");
     let names: Vec<String> = STAGED_LINKS
@@ -845,20 +845,68 @@ fn staged_links_load_under(root: &str, extra_dirs: &[&str]) {
         "load must succeed: {}",
         combined(&out)
     );
-    for (rel, target) in STAGED_LINKS {
-        let link = fx.project().join(".avocado/overlay-staging").join(rel);
-        assert_eq!(fs::read_link(&link).unwrap(), Path::new(target));
-    }
+    assert!(!fx
+        .project()
+        .join(".avocado/overlay-staging")
+        .try_exists()
+        .unwrap());
 }
 
 #[test]
-fn staged_overlay_links_under_config_avocado_load() {
-    staged_links_load_under("config", &["avocado-state/config/.avocado"]);
+fn config_restore_skips_staged_overlay_links() {
+    assert_staging_skipped_under("config", &["avocado-state/config/.avocado"]);
 }
 
 #[test]
-fn staged_overlay_links_under_src_avocado_load() {
-    staged_links_load_under("src", &["avocado-state/src", "avocado-state/src/.avocado"]);
+fn src_restore_skips_staged_overlay_links() {
+    assert_staging_skipped_under("src", &["avocado-state/src", "avocado-state/src/.avocado"]);
+}
+
+#[test]
+fn unreadable_staging_is_discarded_but_nested_staging_is_restored() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("./avocado-state/config/.avocado/overlay-staging", 0o000),
+            Item::File("avocado-state/src/.avocado/sub/overlay-staging/keep", b"ok"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+    assert!(out.status.success(), "{}", combined(&out));
+    let tree = fx.project().join(".avocado");
+    assert!(!tree.join("overlay-staging").try_exists().unwrap());
+    assert_eq!(
+        fs::read(tree.join("sub/overlay-staging/keep")).unwrap(),
+        b"ok"
+    );
+}
+
+#[test]
+fn restored_links_cannot_alias_existing_overlay_staging() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    let staged = fx.project().join(".avocado/overlay-staging");
+    fs::create_dir_all(&staged).unwrap();
+    write_archive(
+        &archive,
+        &[
+            Item::Symlink("avocado-state/config/.avocado/feeds", "alias"),
+            Item::Symlink("avocado-state/src/.avocado/alias", "overlay-staging/rootfs"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+    assert!(!out.status.success(), "{}", combined(&out));
+    assert!(
+        combined(&out).contains(".avocado/alias"),
+        "{}",
+        combined(&out)
+    );
+    assert!(!fx.project().join(".avocado/feeds").is_symlink());
+    assert!(staged.is_dir());
 }
 
 #[test]

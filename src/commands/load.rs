@@ -379,8 +379,8 @@ fn import_archive(
     Ok((manifest, volume_name))
 }
 
-/// Unpack every entry except the volume's into `temp_path`, and say whether the
-/// archive has volume entries. Those are not unpacked here: they stream into the
+/// Unpack host entries except generated overlay staging into `temp_path`.
+/// Return whether the archive has volume entries. Those stream into the
 /// volume from the archive itself (`stream_volume_entries`), which keeps their
 /// owners, hardlinks and special files as `save` wrote them.
 fn unpack_host_entries<R: Read>(archive: &mut tar::Archive<R>, temp_path: &Path) -> Result<bool> {
@@ -417,6 +417,22 @@ fn unpack_host_entries<R: Read>(archive: &mut tar::Archive<R>, temp_path: &Path)
                     path.display()
                 );
             }
+        }
+        // Both restore passes write into the same project. Omit generated
+        // staging before either pass can copy it, including any verbatim
+        // overlay symlinks. The staging root itself must be a directory.
+        let relative = path.strip_prefix(".").unwrap_or(&path);
+        if let Some(rest) = [
+            "avocado-state/config/.avocado/overlay-staging",
+            "avocado-state/src/.avocado/overlay-staging",
+        ]
+        .into_iter()
+        .find_map(|root| relative.strip_prefix(root).ok())
+        {
+            if rest.as_os_str().is_empty() && !entry_type.is_dir() {
+                anyhow::bail!("Expected an overlay staging directory: {}", path.display());
+            }
+            continue;
         }
         // The restore reads these directories with `read_dir`, which follows a
         // symlink, so one of them as a symlink entry would pull whatever it
@@ -605,11 +621,6 @@ fn check_archive_shape(temp_path: &Path, config_path: &Path) -> Result<()> {
 /// Refuse a symlink under `dir` whose target is absolute or climbs with `..`.
 /// A relative target made of plain components stays inside the tree, whatever
 /// chain of such links it follows, so those keep round-tripping.
-///
-/// The top-level `overlay-staging` directory is not checked. It holds copies of
-/// the user's overlay trees with their symlinks verbatim (`/dev/null` masks,
-/// `../x.service` links), and the next build removes and recreates each staged
-/// label before using it, so a link there is never written through.
 fn refuse_escaping_symlinks(dir: &Path, root: &Path) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -631,6 +642,20 @@ fn refuse_escaping_symlinks(dir: &Path, root: &Path) -> Result<()> {
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
             let target = fs::read_link(&path)?;
+            // Existing project staging can contain arbitrary overlay links.
+            // A restored link must not make it reachable from another name.
+            if dir == root
+                && target
+                    .components()
+                    .next()
+                    .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("overlay-staging"))
+            {
+                anyhow::bail!(
+                    "Archive symlink points into overlay staging: .avocado/{} -> {}",
+                    entry.file_name().to_string_lossy(),
+                    target.display()
+                );
+            }
             if target.is_absolute()
                 || target
                     .components()
@@ -643,9 +668,6 @@ fn refuse_escaping_symlinks(dir: &Path, root: &Path) -> Result<()> {
                 );
             }
         } else if file_type.is_dir() {
-            if dir == root && entry.file_name() == "overlay-staging" {
-                continue;
-            }
             refuse_escaping_symlinks(&path, root)?;
         }
     }
