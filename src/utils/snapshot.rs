@@ -676,7 +676,9 @@ fn pinned_notice(name: &str, release: &str, org: &str, branch: &str, id: &str) -
 }
 
 /// The line printed when an org feed is pinned again after its release or
-/// channel changed in avocado.yaml.
+/// channel changed in avocado.yaml. It ends by saying the locked package
+/// versions did not move: the next install asks for those versions from the
+/// new snapshot, so `avocado update` is how they get re-resolved.
 fn re_pinned_notice(
     name: &str,
     old: &RepoSnapshot,
@@ -685,7 +687,8 @@ fn re_pinned_notice(
     id: &str,
 ) -> String {
     format!(
-        "Re-pinned repos.{name}: {}/{} changed to {release}/{branch}, snapshot {} -> {id}.",
+        "Re-pinned repos.{name}: {}/{} changed to {release}/{branch}, snapshot {} -> {id}. \
+         Package versions stay locked; `avocado update` re-resolves them.",
         old.release, old.channel, old.snapshot
     )
 }
@@ -2131,7 +2134,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 notices,
-                ["Re-pinned repos.acme: 2026/stable changed to 2026/main, snapshot 42 -> 99."]
+                ["Re-pinned repos.acme: 2026/stable changed to 2026/main, snapshot 42 -> 99. Package versions stay locked; `avocado update` re-resolves them."]
             );
 
             let notices = with_connect(
@@ -2150,7 +2153,7 @@ mod tests {
             old.channel = "stable".to_string();
             assert_eq!(
                 re_pinned_notice("acme", &old, "2026", "main", "99"),
-                "Re-pinned repos.acme: 2025/stable changed to 2026/main, snapshot 42 -> 99."
+                "Re-pinned repos.acme: 2025/stable changed to 2026/main, snapshot 42 -> 99. Package versions stay locked; `avocado update` re-resolves them."
             );
         }
 
