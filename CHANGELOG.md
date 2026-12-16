@@ -198,6 +198,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot be loaded.** A missing file is still fine.
 - **An uppercase organization UUID in `distro.org` or an `org:` feed is
   refused.** Write it in lowercase, the form publish uses in the feed path.
+- **Building the CLI from source needs Rust 1.100 or newer.** `rust-version` in
+  `Cargo.toml` is now 1.100, and CI tests on the stable compiler instead of a
+  separate older one. An older `rustc` stops at cargo's version check before
+  compiling. Released binaries are unaffected.
 
 ### Fixed
 - **`avocado upgrade` fails with a non-zero exit and says why.** A lookup,
