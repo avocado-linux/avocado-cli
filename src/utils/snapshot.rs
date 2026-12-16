@@ -2175,6 +2175,45 @@ mod tests {
             assert_eq!(tui.count("Re-pinned repos.acme"), 1);
         }
 
+        /// The re-pin notice says package versions stay locked, so pin that: a
+        /// re-pin replaces the feed's pin and nothing else in the lock.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_re_pin_keeps_the_package_and_kernel_locks() {
+            use crate::utils::lockfile::SysrootType;
+            let feed = feed_with_pointer("99").await;
+            let dir = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config(""), dir.path());
+            let mut stale = org_pin("42", &feed.url);
+            stale.channel = "stable".to_string();
+            record(dir.path(), |l| {
+                l.set_feed_snapshot("t", "acme", stale);
+                l.set_locked_version("t", &SysrootType::Rootfs, "curl", "8.0.0-r0");
+                l.set_kernel_version("t", &SysrootType::Rootfs, "6.12.1");
+            });
+
+            with_connect(
+                &feed.url,
+                pin_org_feeds_noticing(&set, dir.path(), false, None),
+            )
+            .await
+            .unwrap();
+
+            let lock = LockFile::load(dir.path()).unwrap();
+            assert_eq!(lock.get_feed_snapshot("t", "acme").unwrap().snapshot, "99");
+            assert_eq!(
+                lock.get_locked_version("t", &SysrootType::Rootfs, "curl")
+                    .map(String::as_str),
+                Some("8.0.0-r0")
+            );
+            assert_eq!(
+                lock.get_kernel_version("t", &SysrootType::Rootfs)
+                    .map(String::as_str),
+                Some("6.12.1")
+            );
+        }
+
         #[test]
         fn the_re_pin_notice_names_what_moved_and_both_snapshots() {
             let mut old = org_pin("42", "https://feed.example");
