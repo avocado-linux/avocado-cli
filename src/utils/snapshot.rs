@@ -688,16 +688,11 @@ fn no_pointer_message(
 
 /// The error for a recorded pin that is not for the feed `repos:` names now.
 /// Names what moved, never a URL: a hand-edited lock could carry credentials in one.
-fn pin_mismatch_message(
-    feed: &OrgFeedRef<'_>,
-    pin: &RepoSnapshot,
-    feed_url_matches: bool,
-) -> String {
+fn pin_mismatch_message(feed: &OrgFeedRef<'_>, pin: &RepoSnapshot) -> String {
     let moved: Vec<&str> = [
         ("release", pin.release != feed.release),
         ("channel", pin.channel != feed.branch),
         ("org", pin.org.as_deref() != Some(feed.org)),
-        ("feed host", !feed_url_matches),
     ]
     .into_iter()
     .filter_map(|(what, moved)| moved.then_some(what))
@@ -748,6 +743,8 @@ async fn read_org_pointer(
     let builder = reqwest::ClientBuilder::new()
         .default_headers(basic_auth_headers(&minted.key_id, &minted.token)?)
         .timeout(std::time::Duration::from_secs(20))
+        // The token is for the host the mint named; a redirect is not followed.
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(crate::utils::feeds::user_agent_for(
             Some(&minted.key_id),
             minted.tier,
@@ -787,14 +784,16 @@ async fn read_org_pointer(
 /// does that cannot be reproduced. So each feed is pinned the first time it is
 /// used, from the pointer of its own channel, and there is no unpinned
 /// fallback: a channel that serves no pointer is an error, and so is a pin
-/// whose release, channel, org or host no longer matches the feed (resolving
-/// it is `avocado update`). One pin covers both repositories of a feed, which
-/// are published in one snapshot.
+/// whose release, channel or org no longer matches the feed (resolving it is
+/// `avocado update`; the host is compared at the mint, see
+/// `ResolvedFeedSet::resolve_connect_credentials`). One pin covers both
+/// repositories of a feed, which are published in one snapshot.
 ///
 /// Every feed in the set is pinned, whichever stage runs, so that one pass
-/// settles the target. The mint is the per-process one dnf reuses. A recorded
-/// pin that matches makes no pointer request. Offline pins nothing: it can
-/// neither mint nor read, and a feed it needs still fails at its own mint.
+/// settles the target. A feed that already has a pin is not minted for and not
+/// asked about. A feed with none mints (the per-process mint dnf reuses) and
+/// reads its pointer. Offline pins nothing: it can neither mint nor read, and a
+/// feed it needs still fails at its own mint.
 pub(crate) async fn pin_org_feeds(set: &ResolvedFeedSet, src_dir: &Path) -> Result<()> {
     let feeds = set.org_feeds();
     if feeds.is_empty() || crate::utils::offline::is_offline() {
@@ -806,6 +805,15 @@ pub(crate) async fn pin_org_feeds(set: &ResolvedFeedSet, src_dir: &Path) -> Resu
     let mut notices = Vec::new();
     for feed in &feeds {
         let subject = format!("repos.{}", feed.name);
+        match lock.get_feed_snapshot(target, feed.name) {
+            // A pin for this feed needs no request at all. The host it was recorded
+            // against is compared where the feed is minted for a stage that reads
+            // it (`resolve_connect_credentials`), so a stage that does not read the
+            // feed needs no login for it.
+            Some(pin) if pin_is_for(pin, feed.release, feed.branch, Some(feed.org)) => continue,
+            Some(pin) => anyhow::bail!(pin_mismatch_message(feed, pin)),
+            None => {}
+        }
         let minted = mint_feed_token(feed.org, &subject).await?;
         // The URL is recorded in the lock, which people commit, and it reaches
         // error messages.
@@ -814,24 +822,6 @@ pub(crate) async fn pin_org_feeds(set: &ResolvedFeedSet, src_dir: &Path) -> Resu
                 "{subject}: the feed URL Connect returned carries credentials in the URL, and \
                  the lock records that URL. Fix the Connect deployment's feed_url."
             );
-        }
-        let recorded = lock.get_feed_snapshot(target, feed.name);
-        match pin_status(
-            recorded,
-            feed.release,
-            feed.branch,
-            Some(feed.org),
-            &minted.feed_url,
-        ) {
-            PinStatus::Matches => continue,
-            PinStatus::Mismatch => {
-                let pin = recorded.expect("a mismatch has a pin");
-                let host_matches = pin.repo_url.as_deref().is_none_or(|r| {
-                    r.trim_end_matches('/') == minted.feed_url.trim_end_matches('/')
-                });
-                anyhow::bail!(pin_mismatch_message(feed, pin, host_matches));
-            }
-            PinStatus::None => {}
         }
         let pin = read_org_pointer(feed, &minted, target).await?;
         notices.push(pinned_notice(
@@ -1801,7 +1791,12 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert_eq!(feed.count("GET "), 0, "no pointer read: {:?}", feed.seen);
+            assert_eq!(
+                feed.total(),
+                0,
+                "a recorded pin needs neither a mint nor a pointer read: {:?}",
+                feed.seen
+            );
             assert_eq!(
                 std::fs::read_to_string(lock_path(dir.path())).unwrap(),
                 before,
@@ -1870,13 +1865,10 @@ mod tests {
         #[serial_test::serial(offline)]
         async fn a_pin_that_no_longer_names_the_feed_is_an_error() {
             type Change = fn(&mut RepoSnapshot);
-            let changes: [(&str, Change); 4] = [
+            let changes: [(&str, Change); 3] = [
                 ("release", |p| p.release = "2025".to_string()),
                 ("channel", |p| p.channel = "stable".to_string()),
                 ("org", |p| p.org = Some(OTHER_ORG.to_string())),
-                ("host", |p| {
-                    p.repo_url = Some("https://elsewhere.example".to_string())
-                }),
             ];
             for (what, change) in changes {
                 let feed = feed_with_pointer("99").await;
@@ -1893,7 +1885,12 @@ mod tests {
                 let msg = format!("{err:#}");
                 assert!(msg.contains("repos.acme"), "{what}: {msg}");
                 assert!(msg.contains("avocado update"), "{what}: {msg}");
-                assert_eq!(feed.count("GET "), 0, "{what}: a pointer was read");
+                assert_eq!(
+                    feed.total(),
+                    0,
+                    "{what}: the feed was asked: {:?}",
+                    feed.seen
+                );
                 assert_eq!(
                     std::fs::read_to_string(lock_path(dir.path())).unwrap(),
                     before,
@@ -1912,39 +1909,50 @@ mod tests {
                 l.set_repo_snapshot("t", snap("2026", "next", "DISTRO", Some(URL)));
                 l.set_feed_snapshot("t", "acme", org_pin("42", &feed.url));
             });
-            let lock = LockFile::load(dir.path()).unwrap();
+            let distro_pin = snap("2026", "next", "DISTRO", Some(URL));
+            let config = |distro_channel: &str, org_channel: &str| -> Config {
+                serde_yaml::from_str(&format!(
+                    "distro:\n  release: 2026\n  channel: {distro_channel}\n  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n    channel: {org_channel}\n"
+                ))
+                .unwrap()
+            };
+            let lock_pins = || {
+                let lock = LockFile::load(dir.path()).unwrap();
+                (
+                    lock.get_repo_snapshot("t").cloned(),
+                    lock.get_feed_snapshot("t", "acme").cloned(),
+                )
+            };
 
-            // The distro moves channel: its pin no longer matches, the org
-            // feed's still does, so the org pin step neither fails nor asks.
-            let moved_distro = org_config("");
-            let distro_pin = lock.get_repo_snapshot("t");
+            // The distro moves channel: its own pin no longer matches, but the org
+            // feed's does, so the org pin step neither fails nor asks, and it
+            // leaves the distro pin on disk as it was.
             assert_eq!(
-                pin_status(distro_pin, "2026", "stable", None, URL),
+                pin_status(Some(&distro_pin), "2026", "stable", None, URL),
                 PinStatus::Mismatch
             );
-            assert_eq!(
-                pin_status(distro_pin, "2026", "next", None, URL),
-                PinStatus::Matches
-            );
-            let set = set_for(&moved_distro, dir.path());
+            let set = set_for(&config("stable", "main"), dir.path());
             with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
                 .await
-                .expect("the org pin still matches");
-            assert_eq!(feed.count("GET "), 0);
+                .expect("the org pin still matches while the distro moved");
+            assert_eq!(feed.total(), 0);
+            assert_eq!(lock_pins().0, Some(distro_pin.clone()));
 
-            // The org feed moves channel: its pin is refused, the distro's
-            // still matches.
-            let moved_org = serde_yaml::from_str::<Config>(&format!(
-                "distro:\n  release: 2026\n  channel: next\n  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n    channel: stable\n"
-            ))
-            .unwrap();
-            let set = set_for(&moved_org, dir.path());
+            // The org feed moves channel: its pin is refused, and the distro pin
+            // that matches its own channel is not touched by that.
+            assert_eq!(
+                pin_status(Some(&distro_pin), "2026", "next", None, URL),
+                PinStatus::Matches
+            );
+            let set = set_for(&config("next", "stable"), dir.path());
             with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
                 .await
                 .expect_err("the org pin is for another channel now");
+            assert_eq!(lock_pins().0, Some(distro_pin));
             assert_eq!(
-                pin_status(distro_pin, "2026", "next", None, URL),
-                PinStatus::Matches
+                lock_pins().1.map(|p| p.snapshot),
+                Some("42".to_string()),
+                "the refused pin is not rewritten"
             );
         }
 
@@ -2095,6 +2103,46 @@ mod tests {
                 assert!(format!("{err:#}").contains("repos.acme"), "{bad:?}");
                 assert!(!lock_path(dir.path()).exists(), "{bad:?}: lock written");
             }
+        }
+
+        /// The token goes only to the host the mint named. A pointer URL that
+        /// redirects is not followed, so it cannot carry the token elsewhere, and
+        /// the answer is not a pointer, so nothing is pinned.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_redirected_pointer_is_not_followed() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let elsewhere = feed_with_pointer("42").await;
+            let target = format!("{}{POINTER}", elsewhere.url);
+            let redirector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redirector_url = format!("http://{}", redirector.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = redirector.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nlocation: {target}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            let feed =
+                serve_feed(MintUrl::Fixed(redirector_url), |_, _| (404, String::new())).await;
+            let dir = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config(""), dir.path());
+
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                .await
+                .expect_err("a redirect is not a pointer");
+
+            assert_eq!(
+                elsewhere.total(),
+                0,
+                "the redirect was followed: {:?}",
+                elsewhere.seen
+            );
+            assert!(!lock_path(dir.path()).exists());
         }
 
         #[tokio::test]

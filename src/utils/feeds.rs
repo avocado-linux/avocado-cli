@@ -525,6 +525,12 @@ pub struct ResolvedFeed {
     /// canonical document and the stamp hash already carry the path.
     #[serde(skip)]
     org_channel: Option<(String, String)>,
+    /// The `feed_url` the lock's pin for this `org:` feed was recorded against,
+    /// when a pin applies. Compared with the minted one where the feed is minted
+    /// for a stage that reads it, so a stage that does not read the feed needs no
+    /// login to check it. `#[serde(skip)]` like the two fields above.
+    #[serde(skip)]
+    pinned_feed_url: Option<String>,
     /// The locator as configured, for the lock: a `url:` with `$releasever` and
     /// `$target` expanded but WITHOUT the loopback rewrite, or a `path:` exactly
     /// as written. `baseurl` is the container's view — `host.docker.internal` on
@@ -1241,6 +1247,7 @@ impl ResolvedFeedSet {
                     rewrite_loopback: false,
                     extension_half: false,
                     org_channel: None,
+                    pinned_feed_url: None,
                     placement: Placement::Any,
                 });
                 continue;
@@ -1309,6 +1316,7 @@ impl ResolvedFeedSet {
                     rewrite_loopback: rewrite,
                     extension_half: false,
                     org_channel: None,
+                    pinned_feed_url: None,
                     placement: addon_placement.get(name).copied().unwrap_or_default(),
                 }
             };
@@ -1362,6 +1370,7 @@ impl ResolvedFeedSet {
                     .as_ref()
                     .and_then(|lock| lock.get_feed_snapshot(target, name))
                     .filter(|p| crate::utils::snapshot::pin_is_for(p, &rel, &branch, Some(org)));
+                let pinned_feed_url = pin.and_then(|p| p.repo_url.clone());
                 let baseurl = match pin {
                     Some(p) if !crate::utils::snapshot::is_safe_snapshot_id(&p.snapshot) => bail!(
                         "repos.{name}: avocado.lock pins snapshot {:?}, which is not one path \
@@ -1383,6 +1392,7 @@ impl ResolvedFeedSet {
                     placeholder,
                 );
                 target_half.org_channel = Some((rel, branch));
+                target_half.pinned_feed_url = pinned_feed_url;
                 // Extension packages are published beside the target tree under
                 // `<target>-ext`. The clone keeps every other field, so it takes no
                 // priority slot of its own and the per-process mint cache serves
@@ -1437,6 +1447,7 @@ impl ResolvedFeedSet {
                 loopback_rewritten: false,
                 extension_half: false,
                 org_channel: None,
+                pinned_feed_url: None,
                 rewrite_loopback: false,
                 placement: Placement::Any,
             });
@@ -1705,6 +1716,21 @@ impl ResolvedFeedSet {
                 "distro.org".to_string()
             };
             let minted = mint_feed_token(&org, &subject).await?;
+
+            // The pin was recorded against a feed host. Read from another one
+            // it is not the pin that was recorded, and the lock's way out is a
+            // re-pin. Checked here, where the feed is minted for a stage that
+            // reads it, and not where the pin is found, so a stage that does
+            // not read the feed needs no login for it.
+            if let Some(recorded) = &feed.pinned_feed_url {
+                if recorded.trim_end_matches('/') != minted.feed_url.trim_end_matches('/') {
+                    bail!(
+                        "{subject}: avocado.lock pins this feed's snapshot from a different feed \
+                         host than Connect serves it from now (feed host changed). Run \
+                         `avocado update` to re-pin."
+                    );
+                }
+            }
 
             // Only an `org:` feed takes its URL from the mint. The distro feed and
             // its add-ons already point at the private base, through the SDK
@@ -2781,8 +2807,16 @@ distro:
     fn resolve_pinned(
         pins: &[(&str, &str, crate::utils::lockfile::RepoSnapshot)],
     ) -> Result<ResolvedFeedSet> {
+        resolve_pinned_with("", pins)
+    }
+
+    /// [`resolve_pinned`] with `extra` lines under `repos.acme`.
+    fn resolve_pinned_with(
+        extra: &str,
+        pins: &[(&str, &str, crate::utils::lockfile::RepoSnapshot)],
+    ) -> Result<ResolvedFeedSet> {
         let c = load(&format!(
-            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n    channel: main\n"
+            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n    channel: main\n{extra}"
         ));
         let dir = tempfile::tempdir().unwrap();
         let mut lock = crate::utils::lockfile::LockFile::new();
@@ -2882,6 +2916,54 @@ distro:
                 "{what}"
             );
         }
+    }
+
+    /// A pin is recorded against the host Connect served the feed from. It is
+    /// compared where the feed is minted for a stage that reads it, so a stage
+    /// that does not read the feed needs no login to check it.
+    #[tokio::test]
+    #[serial_test::serial(offline)]
+    async fn a_pin_recorded_for_another_host_is_refused_where_the_feed_is_minted() {
+        let pin_at = |url: &str| {
+            let mut p = org_pin("42");
+            p.repo_url = Some(url.to_string());
+            p
+        };
+
+        // The mint answers https://repos.example/private.
+        for (what, url, ok) in [
+            ("same host", "https://repos.example/private", true),
+            ("trailing slash", "https://repos.example/private/", true),
+            ("another host", "https://elsewhere.example", false),
+        ] {
+            let (api, seen) = serve_counting_mint().await;
+            let mut set = resolve_pinned(&[("t", "acme", pin_at(url))]).unwrap();
+            let res = with_connect(&api, set.resolve_connect_credentials(FeedStage::Ext)).await;
+            assert_eq!(res.is_ok(), ok, "{what}: {res:?}");
+            if !ok {
+                let msg = res.unwrap_err().to_string();
+                assert!(msg.contains("repos.acme"), "{msg}");
+                assert!(msg.contains("avocado update"), "{msg}");
+                assert!(!msg.contains("elsewhere"), "the message names a URL: {msg}");
+            }
+            assert_eq!(mints(&seen), 1, "{what}");
+        }
+
+        // A feed the stage does not read is not minted for, so nothing is compared.
+        let (api, seen) = serve_counting_mint().await;
+        let mut set = resolve_pinned_with(
+            "    stages: [rootfs]\n",
+            &[("t", "acme", pin_at("https://elsewhere.example"))],
+        )
+        .unwrap();
+        with_connect(&api, set.resolve_connect_credentials(FeedStage::Ext))
+            .await
+            .expect("a feed outside the stage is not checked");
+        assert_eq!(
+            mints(&seen),
+            0,
+            "a login for a feed the stage does not read"
+        );
     }
 
     /// The id is interpolated into a URL and into the generated .repo, where a

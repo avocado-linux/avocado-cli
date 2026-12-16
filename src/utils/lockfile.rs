@@ -901,7 +901,7 @@ impl LockFile {
             }
             if matches!(lock_file.version, 3 | 4 | 6 | 7 | 8) {
                 // v3 → v4 → v5 → v6 → v7 → v8 → v9: each of these parses cleanly
-                // as the current shape — the intervening additions (kernel-versions,
+                // as the current shape: the intervening additions (kernel-versions,
                 // kernels/boot, repo-snapshot, feeds, feed-snapshots) are all
                 // `#[serde(default)]`, and v6's runtime shape is already the
                 // current one. Only the `version` field differs, bumped here.
@@ -1483,6 +1483,21 @@ impl LockFile {
     /// Get the snapshot pin recorded for the `org:` feed `feed` of a target.
     pub fn get_feed_snapshot(&self, target: &str, feed: &str) -> Option<&RepoSnapshot> {
         self.targets.get(target)?.feed_snapshots.get(feed)
+    }
+
+    /// Drop the snapshot pins of `target` whose feed is not in `keep`. A feed
+    /// that left the resolved set has no use for its pin, which would keep the
+    /// lock at a version older CLIs refuse and be reused if the feed came back.
+    /// Whether any pin is dropped is returned.
+    pub fn retain_feed_snapshots(&mut self, target: &str, keep: &[&str]) -> bool {
+        let Some(locks) = self.targets.get_mut(target) else {
+            return false;
+        };
+        let before = locks.feed_snapshots.len();
+        locks
+            .feed_snapshots
+            .retain(|feed, _| keep.contains(&feed.as_str()));
+        locks.feed_snapshots.len() != before
     }
 
     /// The feed set recorded for a target, in priority order.

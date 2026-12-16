@@ -42,13 +42,14 @@ publish_snapshot() {
     > "$root/target/$TARGET/snapshots-latest.json"
 }
 
-# The snapshot id repos.private is pinned to in the project's lock, or nothing.
+# The snapshot id repos.private is pinned to in the project's lock, or `none`.
+# A lock that cannot be read prints nothing, which no check here reads as `none`.
 pinned_snapshot() {
   python3 -I -c '
 import json, sys
 lock = json.load(open(sys.argv[1]))
 pin = lock["targets"].get(sys.argv[2], {}).get("feed-snapshots", {}).get("private")
-print(pin["snapshot"] if pin else "")
+print(pin["snapshot"] if pin else "none")
 ' "$PROJ/avocado.lock" "$TARGET"
 }
 
@@ -297,7 +298,7 @@ export AVOCADO_CONNECT_URL=http://127.0.0.1:$PORT2
 
 # A different feed is a different pin: the one recorded above names the first
 # edge's host, and a pin that no longer matches is refused. `unlock` drops it.
-if "$AVOCADO" --no-tui unlock --target "$TARGET" > "$WORK/unlock.log" 2>&1 && [[ -z $(pinned_snapshot) ]]; then
+if "$AVOCADO" --no-tui unlock --target "$TARGET" > "$WORK/unlock.log" 2>&1 && [[ $(pinned_snapshot) == none ]]; then
   ok "unlock dropped the feed pin"
 else
   bad "unlock left a feed pin behind (see $WORK/unlock.log)"
@@ -403,7 +404,7 @@ if grep -q "serves no snapshot pointer" "$WORK/dnf-nopointer.log"; then
 else
   bad "the output does not say the channel serves no snapshot pointer (see $WORK/dnf-nopointer.log)"
 fi
-if [[ -z $(pinned_snapshot) ]]; then
+if [[ $(pinned_snapshot) == none ]]; then
   ok "no pin was recorded for a channel without a pointer"
 else
   bad "a pin was recorded for a channel without a pointer"

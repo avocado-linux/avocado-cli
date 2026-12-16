@@ -5587,16 +5587,27 @@ fn record_feed_set_in_lock(
     };
     let previous = lock.get_feeds(target);
     let recorded = lock.has_feed_record(target);
+    // A pin names a feed of this set. One that left it (removed, renamed, scoped
+    // to another target) is dropped, which is the only place that happens: the
+    // pin step only adds.
+    let live: Vec<&str> = set
+        .map(|s| s.org_feeds().into_iter().map(|f| f.name).collect())
+        .unwrap_or_default();
+    let stale_pins = lock.targets.get(target).is_some_and(|t| {
+        t.feed_snapshots
+            .keys()
+            .any(|feed| !live.contains(&feed.as_str()))
+    });
     // A project with no named feeds and no record should not gain an empty
     // `feeds` key it will never use; there is nothing to clear.
-    if set.is_none() && !recorded {
+    if set.is_none() && !recorded && !stale_pins {
         return;
     }
     // And nothing to write when the lock already says exactly this. Comparing
     // the record's presence against `set.is_some()` was wrong: `set_feeds`
     // always writes `Some(..)`, so on the no-feeds path that test never
     // matched and every invocation re-saved the lock.
-    if recorded && previous == locked.as_slice() {
+    if recorded && previous == locked.as_slice() && !stale_pins {
         return;
     }
     // Reported whenever a record existed before, empty or not. Gating on
@@ -5652,7 +5663,10 @@ fn record_feed_set_in_lock(
         }
         crate::utils::output::print_info(&message, crate::utils::output::OutputLevel::Normal);
     }
-    lock.set_feeds(target, locked);
+    lock.retain_feed_snapshots(target, &live);
+    if set.is_some() || recorded {
+        lock.set_feeds(target, locked);
+    }
     if let Err(e) = lock.save(project_root) {
         crate::utils::output::print_info(
             &format!("could not record the feed set in the lock: {e}"),
@@ -8798,6 +8812,65 @@ mod tests {
             .unwrap();
         assert_eq!(before, after, "a no-op must not rewrite the lock");
     }
+
+    /// A pin names a feed of the resolved set. One that left the set (removed,
+    /// renamed, scoped to another target) has no use: it would keep the lock at
+    /// a version that older CLIs refuse, and be reused if the feed came back
+    /// under the same name.
+    #[test]
+    fn recording_the_feed_set_drops_the_pins_of_feeds_that_left_it() {
+        use crate::utils::lockfile::{LockFile, RepoSnapshot};
+        let pin = |id: &str| RepoSnapshot {
+            release: "2026".to_string(),
+            channel: "main".to_string(),
+            snapshot: id.to_string(),
+            repo_url: Some("https://repos.example".to_string()),
+            created: None,
+            org: Some("acme-org".to_string()),
+        };
+        let config: Config = serde_yaml::from_str(
+            "distro:\n  release: 2026\n  channel: next\n  feeds: [acme]\nrepos:\n  acme:\n    org: acme-org\n    channel: main\n",
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut lock = LockFile::load(root).unwrap();
+        lock.set_feed_snapshot("t", "acme", pin("1"));
+        lock.set_feed_snapshot("t", "vendor", pin("2"));
+        lock.set_feed_snapshot("u", "other", pin("3"));
+        lock.save(root).unwrap();
+
+        // `vendor` is not in the set any more: its pin goes, and nothing else does.
+        let set = crate::utils::feeds::ResolvedFeedSet::resolve(&config, "t", root, None)
+            .unwrap()
+            .unwrap();
+        super::record_feed_set_in_lock("t", Some(&set), root);
+        let lock = LockFile::load(root).unwrap();
+        assert!(lock.get_feed_snapshot("t", "acme").is_some());
+        assert!(lock.get_feed_snapshot("t", "vendor").is_none());
+        assert!(lock.get_feed_snapshot("u", "other").is_some());
+
+        // The last org feed leaves: no pin of the target remains.
+        super::record_feed_set_in_lock("t", None, root);
+        let lock = LockFile::load(root).unwrap();
+        assert!(lock.get_feed_snapshot("t", "acme").is_none());
+        assert!(lock.get_feed_snapshot("u", "other").is_some());
+
+        // With no pin left anywhere the lock is readable by a CLI that predates
+        // the map again, and the target did not gain an empty feeds record.
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = LockFile::load(dir.path()).unwrap();
+        lock.set_feed_snapshot("t", "acme", pin("1"));
+        lock.save(dir.path()).unwrap();
+        super::record_feed_set_in_lock("t", None, dir.path());
+        let raw = std::fs::read_to_string(dir.path().join("avocado.lock")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["version"], 8, "{raw}");
+        assert!(!raw.contains("feed-snapshots"), "{raw}");
+        assert!(!LockFile::load(dir.path()).unwrap().has_feed_record("t"));
+    }
+
     #[test]
     fn fit_signing_reads_key_and_explicit_unsigned_per_runtime() {
         let yaml = r#"
@@ -17999,6 +18072,39 @@ mod invocation_feeds_tests {
 
             let lock = LockFile::load(dir.path()).unwrap();
             assert!(lock.get_feed_snapshot("pin-stage", "acme").is_some());
+        }
+
+        /// A stage that does not read a feed never needed a login for it, and a
+        /// pin that is already recorded does not change that.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_recorded_pin_for_a_feed_scoped_out_of_the_stage_costs_no_login() {
+            let feed = feed_for(ORG, "pin-nologin", "99").await;
+            let (dir, config, path) = project("acme", &acme("    stages: [rootfs]\n"));
+            let mut lock = LockFile::load(dir.path()).unwrap();
+            lock.set_feed_snapshot(
+                "pin-nologin",
+                "acme",
+                RepoSnapshot {
+                    release: "2026".to_string(),
+                    channel: "main".to_string(),
+                    snapshot: "42".to_string(),
+                    repo_url: Some(feed.url.clone()),
+                    created: None,
+                    org: Some(ORG.to_string()),
+                },
+            );
+            lock.save(dir.path()).unwrap();
+
+            with_connect(
+                &feed.url,
+                config.materialize_feeds("pin-nologin", FeedStage::Ext, &path),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(feed.total(), 0, "a request was made: {:?}", feed.seen);
         }
 
         #[tokio::test]

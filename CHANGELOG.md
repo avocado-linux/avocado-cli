@@ -65,11 +65,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   URL. There is no unpinned fallback: publish a snapshot to the channel, or
   remove the feed from `avocado.yaml`. A pin whose host, release, channel or
   org no longer matches the feed is an error that points to `avocado update`,
-  and `tls_verify: false` on an `org:` feed is refused, because the CLI sends
-  the feed token to read the pointer. A project that holds a pin cannot be read
-  by an older CLI, which stops with `Lock file version 9 is newer than
-  supported version 8`; a project with no pin is still written as version 8 and
-  is read as before. A project with an `org:` feed rebuilds its sysroots once
+  and the CLI will not read the snapshot pointer with `tls_verify: false`,
+  because it sends the feed token with that request, so an `org:` feed that sets
+  it cannot be pinned (a feed already pinned is read as before). A project that
+  holds a pin cannot be read by an older CLI, which stops with `Lock file
+  version 9 is newer than supported version 8`; a project with no pin is still
+  written as version 8 and is read as before. A pin of a feed that leaves the
+  config is dropped, and so is the reason for version 9. A project with an `org:` feed rebuilds its sysroots once
   after upgrading, because the feed's paths move into its snapshot.
 - **The runtime version is no longer stamped into the rootfs image's
   `os-release`.** `avocado build` wrote `AVOCADO_RUNTIME_VERSION` into the
