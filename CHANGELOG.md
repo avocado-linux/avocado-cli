@@ -75,9 +75,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its packages; install pins the feed again). The CLI will not read the snapshot pointer with `tls_verify: false`,
   because it sends the feed token with that request, so an `org:` feed that sets
   it cannot be pinned (a feed already pinned is read as before). A project that
-  holds a pin cannot be read by an older CLI, which stops with `Lock file
-  version 9 is newer than supported version 8`; a project with no pin is still
-  written as version 8 and is read as before. A pin of a feed that leaves the
+  holds a pin is written as lock version 9, which the released 1.2.0 refuses
+  with `Lock file version 9 is newer than supported version 8` on the commands
+  that load the lock: `install`, `build`, `fetch`, `update`, `unlock`,
+  `sdk install`, `rootfs install`, `ext install`, `runtime install` and
+  `runtime build`. Not every command loads it. 1.2.0's `sdk dnf` and `sdk run`
+  load the lock only to record the feed set, print that error as an info line
+  and carry on, reading the org feed from its live channel head, so a teammate
+  on 1.2.0 can run them against the head of a channel the project pins.
+  `sbom`, `ext list` and `runtime list` did not read the lock in the check. That
+  is not a regression, since 1.2.0 never pinned an org feed. A project that
+  pins an org feed should set `cli_requirement` to a release that has pinning,
+  so every older CLI stops at load. A project with no pin is still written as
+  version 8 and is read as before. A pin of a feed that leaves the
   config is dropped, and so is the reason for version 9. `ext fetch --locked`
   never records a pin: an `org:` feed with no pin in the lock is an error that
   names the feed and says `avocado install` records one,
