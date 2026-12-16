@@ -690,8 +690,8 @@ fn no_pointer_message(
     format!(
         "repos.{name}: the org feed orgs/{org}/{branch} serves no snapshot pointer at {url}{status}, \
          so it cannot be pinned in avocado.lock. Every feed a project reads is pinned and there is \
-         no unpinned fallback. Publish a snapshot to this channel, or remove repos.{name} from \
-         avocado.yaml."
+         no unpinned fallback. Publish a snapshot to this channel, scope repos.{name} to the \
+         machines the channel serves with `targets:`, or remove repos.{name} from avocado.yaml."
     )
 }
 
@@ -1846,6 +1846,7 @@ mod tests {
                     &format!("{}{POINTER}", feed.url),
                     "there is no unpinned fallback",
                     "Publish a snapshot to this channel",
+                    "`targets:`",
                 ] {
                     assert!(msg.contains(needle), "{status}: {needle:?} not in {msg}");
                 }

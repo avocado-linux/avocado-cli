@@ -76,7 +76,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names the feed and says `avocado install` (or `avocado update`) records one,
   and the command asks the feed for nothing and writes nothing for it. A
   project with an `org:` feed rebuilds its sysroots once after upgrading,
-  because the feed's paths move into its snapshot.
+  because the feed's paths move into its snapshot. A project that builds more
+  than one target must scope each `org:` feed with `targets:`. An unscoped feed
+  applies to every target, and a channel has `target/<machine>-ext` and a
+  snapshot pointer only for the machines it was rendered for, so for any other
+  target dnf fails on the missing extension repository, or the install stops
+  because no pointer is served, with an error that names `targets:`.
 - **The runtime version is no longer stamped into the rootfs image's
   `os-release`.** `avocado build` wrote `AVOCADO_RUNTIME_VERSION` into the
   image, and the version changes on every build. A freshly built rootfs image
