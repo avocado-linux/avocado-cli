@@ -4983,8 +4983,8 @@ enum ExtCommands {
         force: bool,
         /// Fail instead of updating avocado.lock: a declared extension with
         /// no lock entry, a pinned version that moved, or a pin that cannot
-        /// satisfy the current requirements. Never writes the lock. Use this
-        /// in CI.
+        /// satisfy the current requirements, or an `org:` feed with no pin in
+        /// the lock. Never writes the lock. Use this in CI.
         #[arg(long)]
         locked: bool,
         /// Extension name (deprecated, use positional argument)

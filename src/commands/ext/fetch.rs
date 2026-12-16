@@ -73,7 +73,8 @@ impl ExtFetchCommand {
 
     /// Fail rather than update the lock. A declared extension with no lock
     /// entry, a pinned version that moved, and a pin that cannot satisfy the
-    /// current requirements are all errors, and `avocado.lock` is never
+    /// current requirements are all errors, and so is an `org:` feed with no pin
+    /// in the lock, which this command never records. `avocado.lock` is never
     /// written.
     pub fn with_locked(mut self, locked: bool) -> Self {
         self.locked = locked;
@@ -257,10 +258,11 @@ impl ExtFetchCommand {
         .with_repo_url(config.get_sdk_repo_url())
         .with_feeds(
             config
-                .materialize_feeds(
+                .materialize_feeds_for(
                     &target,
                     crate::utils::feeds::FeedStage::Ext,
                     &self.config_path,
+                    self.locked,
                 )
                 .await?,
         )

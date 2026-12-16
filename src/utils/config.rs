@@ -5569,6 +5569,7 @@ fn record_feed_set_in_lock(
     target: &str,
     set: Option<&crate::utils::feeds::ResolvedFeedSet>,
     project_root: &Path,
+    prune_pins: bool,
 ) {
     use crate::utils::lockfile::LockedFeed;
     // `None` is the "this project declares no named feeds" path, and it has to
@@ -5593,11 +5594,12 @@ fn record_feed_set_in_lock(
     let live: Vec<&str> = set
         .map(|s| s.org_feeds().into_iter().map(|f| f.name).collect())
         .unwrap_or_default();
-    let stale_pins = lock.targets.get(target).is_some_and(|t| {
-        t.feed_snapshots
-            .keys()
-            .any(|feed| !live.contains(&feed.as_str()))
-    });
+    let stale_pins = prune_pins
+        && lock.targets.get(target).is_some_and(|t| {
+            t.feed_snapshots
+                .keys()
+                .any(|feed| !live.contains(&feed.as_str()))
+        });
     // A project with no named feeds and no record should not gain an empty
     // `feeds` key it will never use; there is nothing to clear.
     if set.is_none() && !recorded && !stale_pins {
@@ -5664,7 +5666,9 @@ fn record_feed_set_in_lock(
         }
         crate::utils::output::print_info(&message, crate::utils::output::OutputLevel::Normal);
     }
-    lock.retain_feed_snapshots(target, &live);
+    if prune_pins {
+        lock.retain_feed_snapshots(target, &live);
+    }
     if set.is_some() || recorded {
         lock.set_feeds(target, locked);
     }
@@ -5685,7 +5689,7 @@ fn record_feed_set_in_lock(
 static FEEDS_RECORDED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
 
-fn record_empty_feed_set_once(target: &str, project_root: &Path) {
+fn record_empty_feed_set_once(target: &str, project_root: &Path, locked: bool) {
     let seen = FEEDS_RECORDED.get_or_init(Default::default);
     {
         let Ok(mut guard) = seen.lock() else { return };
@@ -5693,7 +5697,7 @@ fn record_empty_feed_set_once(target: &str, project_root: &Path) {
             return;
         }
     }
-    record_feed_set_in_lock(target, None, project_root);
+    record_feed_set_in_lock(target, None, project_root, !locked);
 }
 
 /// One resolved, minted feed set per invocation, per target.
@@ -5737,6 +5741,7 @@ static ORG_PINS: std::sync::OnceLock<tokio::sync::Mutex<HashMap<(PathBuf, String
 async fn pin_org_feeds_once(
     set: &crate::utils::feeds::ResolvedFeedSet,
     project_root: &Path,
+    locked: bool,
 ) -> Result<()> {
     let map = ORG_PINS.get_or_init(Default::default);
     let cell = {
@@ -5746,7 +5751,7 @@ async fn pin_org_feeds_once(
             .or_default()
             .clone()
     };
-    cell.get_or_try_init(|| crate::utils::snapshot::pin_org_feeds(set, project_root))
+    cell.get_or_try_init(|| crate::utils::snapshot::pin_org_feeds(set, project_root, locked))
         .await
         .map(|_| ())
 }
@@ -5822,6 +5827,7 @@ async fn invocation_feeds(
     set: crate::utils::feeds::ResolvedFeedSet,
     project_root: &Path,
     client: &reqwest::Client,
+    locked: bool,
 ) -> Result<std::sync::Arc<InvocationFeeds>> {
     // The map lock is released before the mint starts; it is held only long enough
     // to hand out this target's cell. The single-mint guarantee comes from the
@@ -5846,7 +5852,7 @@ async fn invocation_feeds(
         // whichever command is running. Doing it in each install command missed
         // every other path, which is how the first attempt recorded nothing for a
         // `sdk install`.
-        record_feed_set_in_lock(target, Some(&set), project_root);
+        record_feed_set_in_lock(target, Some(&set), project_root, !locked);
         // No minting here: it is per stage, and this cell is per target.
         let parent = feeds_dir_parent(crate::utils::container::vm_workspace().as_deref());
         std::fs::create_dir_all(&parent)
@@ -6030,6 +6036,21 @@ impl Config {
         stage: crate::utils::feeds::FeedStage,
         config_path: &str,
     ) -> Result<Option<crate::utils::feeds::FeedMaterialization>> {
+        self.materialize_feeds_for(target, stage, config_path, false)
+            .await
+    }
+
+    /// [`Self::materialize_feeds`] for a command that must not write the lock
+    /// (`ext fetch --locked`). With `locked`, an org feed that has no recorded
+    /// pin is an error and no pointer is read, a pin for a feed that left the set
+    /// is not dropped, and the pin step never saves.
+    pub async fn materialize_feeds_for(
+        &self,
+        target: &str,
+        stage: crate::utils::feeds::FeedStage,
+        config_path: &str,
+        locked: bool,
+    ) -> Result<Option<crate::utils::feeds::FeedMaterialization>> {
         // `path:` feeds resolve against project_root, like every other relative
         // path in the config; the canonical document goes under <config_dir>/.avocado/.
         // Both the resolved feeds and the canonical document key off project_root,
@@ -6050,7 +6071,7 @@ impl Config {
             // No named feeds. Still a fact worth recording, because it is the fact
             // that removes a set the lock may still be carrying from a config that
             // used to declare one.
-            record_empty_feed_set_once(target, &project_root);
+            record_empty_feed_set_once(target, &project_root, locked);
             return Ok(None);
         };
         // An org feed is read from the snapshot the lock pins for it, so the pin is
@@ -6058,7 +6079,7 @@ impl Config {
         // concurrent stage got here first wrote it; resolving again picks it up in
         // every one of them, and the first set adopted is then the pinned one.
         if !set.org_feeds().is_empty() {
-            pin_org_feeds_once(&set, &project_root).await?;
+            pin_org_feeds_once(&set, &project_root, locked).await?;
             set = crate::utils::feeds::ResolvedFeedSet::resolve_with_container_args(
                 self,
                 target,
@@ -6075,7 +6096,7 @@ impl Config {
         // depended on (`connect:<org>`) and never the short-lived token or the
         // host it was served from today.
         let client = crate::utils::snapshot::build_client(self)?;
-        let shared = invocation_feeds(target, set, &project_root, &client).await?;
+        let shared = invocation_feeds(target, set, &project_root, &client, locked).await?;
         // Mint inside the lock: two stages starting at once must not both mint the
         // same feed, and the second must see the first one's token.
         let mut guard = shared.set.lock().await;
@@ -8776,7 +8797,7 @@ mod tests {
         let root = dir.path();
 
         // Nothing recorded, nothing to record: no lock file appears.
-        super::record_feed_set_in_lock("t", None, root);
+        super::record_feed_set_in_lock("t", None, root, true);
         assert!(
             !root.join("avocado.lock").exists(),
             "a project with no feeds must not gain a lock just to say so"
@@ -8795,7 +8816,7 @@ mod tests {
             }],
         );
         lock.save(root).unwrap();
-        super::record_feed_set_in_lock("t", None, root);
+        super::record_feed_set_in_lock("t", None, root, true);
         let lock = LockFile::load(root).unwrap();
         assert!(lock.get_feeds("t").is_empty(), "the removed feed must go");
         assert!(lock.has_feed_record("t"), "and be recorded as none");
@@ -8806,7 +8827,7 @@ mod tests {
             .modified()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        super::record_feed_set_in_lock("t", None, root);
+        super::record_feed_set_in_lock("t", None, root, true);
         let after = std::fs::metadata(root.join("avocado.lock"))
             .unwrap()
             .modified()
@@ -8846,14 +8867,14 @@ mod tests {
         let set = crate::utils::feeds::ResolvedFeedSet::resolve(&config, "t", root, None)
             .unwrap()
             .unwrap();
-        super::record_feed_set_in_lock("t", Some(&set), root);
+        super::record_feed_set_in_lock("t", Some(&set), root, true);
         let lock = LockFile::load(root).unwrap();
         assert!(lock.get_feed_snapshot("t", "acme").is_some());
         assert!(lock.get_feed_snapshot("t", "vendor").is_none());
         assert!(lock.get_feed_snapshot("u", "other").is_some());
 
         // The last org feed leaves: no pin of the target remains.
-        super::record_feed_set_in_lock("t", None, root);
+        super::record_feed_set_in_lock("t", None, root, true);
         let lock = LockFile::load(root).unwrap();
         assert!(lock.get_feed_snapshot("t", "acme").is_none());
         assert!(lock.get_feed_snapshot("u", "other").is_some());
@@ -8864,7 +8885,7 @@ mod tests {
         let mut lock = LockFile::load(dir.path()).unwrap();
         lock.set_feed_snapshot("t", "acme", pin("1"));
         lock.save(dir.path()).unwrap();
-        super::record_feed_set_in_lock("t", None, dir.path());
+        super::record_feed_set_in_lock("t", None, dir.path(), true);
         let raw = std::fs::read_to_string(dir.path().join("avocado.lock")).unwrap();
         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(value["version"], 8, "{raw}");
@@ -17687,9 +17708,15 @@ mod invocation_feeds_tests {
             crate::utils::feeds::ResolvedFeedSet::resolve(&c, "feeds-dir-test", dir.path(), None)
                 .unwrap()
                 .unwrap();
-        let feeds = invocation_feeds("feeds-dir-test", set, dir.path(), &reqwest::Client::new())
-            .await
-            .unwrap();
+        let feeds = invocation_feeds(
+            "feeds-dir-test",
+            set,
+            dir.path(),
+            &reqwest::Client::new(),
+            false,
+        )
+        .await
+        .unwrap();
         let path = feeds.root.path();
         let name = path.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with(&format!("avocado-feeds-{}-", std::process::id())));
@@ -18106,6 +18133,93 @@ mod invocation_feeds_tests {
             .unwrap();
 
             assert_eq!(feed.total(), 0, "a request was made: {:?}", feed.seen);
+        }
+
+        /// `ext fetch --locked` must not write the lock. A feed with no pin is an
+        /// error that asks nothing of the feed and leaves the lock as it was.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_locked_materialization_with_no_pin_fails_and_touches_nothing() {
+            let feed = feed_for(ORG, "pin-locked-none", "42").await;
+            let (dir, config, path) = project("acme", &acme(""));
+            let mut lock = LockFile::load(dir.path()).unwrap();
+            lock.set_locked_version(
+                "pin-locked-none",
+                &crate::utils::lockfile::SysrootType::Rootfs,
+                "curl",
+                "8.0.0-r0",
+            );
+            lock.save(dir.path()).unwrap();
+            let before = std::fs::read(dir.path().join("avocado.lock")).unwrap();
+
+            let err = with_connect(
+                &feed.url,
+                config.materialize_feeds_for("pin-locked-none", FeedStage::Ext, &path, true),
+            )
+            .await
+            .expect_err("a locked run does not record a first pin");
+
+            let msg = format!("{err:#}");
+            assert!(msg.contains("repos.acme"), "{msg}");
+            assert!(msg.contains("no snapshot pin"), "{msg}");
+            assert_eq!(feed.total(), 0, "a request was made: {:?}", feed.seen);
+            assert_eq!(
+                std::fs::read(dir.path().join("avocado.lock")).unwrap(),
+                before,
+                "the lock was written"
+            );
+            assert!(!dir
+                .path()
+                .join(".avocado/feeds/pin-locked-none.json")
+                .exists());
+        }
+
+        /// With the pin recorded and the feed set already on record, a locked run
+        /// has nothing to write, and that includes the pin of a feed that left the
+        /// set, which an unlocked run drops.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_locked_materialization_writes_nothing_not_even_a_stale_pin_drop() {
+            let feed = feed_for(ORG, "pin-locked-ok", "99").await;
+            let (dir, config, path) = project("acme", &acme(""));
+            let pin = |id: &str| RepoSnapshot {
+                release: "2026".to_string(),
+                channel: "main".to_string(),
+                snapshot: id.to_string(),
+                repo_url: Some(feed.url.clone()),
+                created: None,
+                org: Some(ORG.to_string()),
+            };
+            let set = crate::utils::feeds::ResolvedFeedSet::resolve(
+                &config,
+                "pin-locked-ok",
+                dir.path(),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let mut lock = LockFile::load(dir.path()).unwrap();
+            lock.set_feed_snapshot("pin-locked-ok", "acme", pin("42"));
+            lock.set_feed_snapshot("pin-locked-ok", "vendor", pin("7"));
+            lock.set_feeds("pin-locked-ok", set.locked_feeds());
+            lock.save(dir.path()).unwrap();
+            let before = std::fs::read(dir.path().join("avocado.lock")).unwrap();
+
+            with_connect(
+                &feed.url,
+                config.materialize_feeds_for("pin-locked-ok", FeedStage::Ext, &path, true),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                std::fs::read(dir.path().join("avocado.lock")).unwrap(),
+                before,
+                "the lock was written"
+            );
+            assert_eq!(feed.count("GET "), 0, "{:?}", feed.seen);
         }
 
         #[tokio::test]

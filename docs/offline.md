@@ -49,6 +49,11 @@ no recorded pin is not pinned offline, so run an install online once to record
 it. A feed that needs a token still fails under `--offline`, as the next section
 says.
 
+`avocado ext fetch --locked` never records a pin either: an `org:` feed with no
+pin in `avocado.lock` is an error that names the feed and says that
+`avocado install` (or `avocado update`) records one. A feed that has a pin is
+used as it is, with no request for its pointer.
+
 ## Commands that need the network
 
 - `avocado update` looks up the channel's latest snapshot, so it fails under

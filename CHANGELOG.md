@@ -71,8 +71,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   holds a pin cannot be read by an older CLI, which stops with `Lock file
   version 9 is newer than supported version 8`; a project with no pin is still
   written as version 8 and is read as before. A pin of a feed that leaves the
-  config is dropped, and so is the reason for version 9. A project with an `org:` feed rebuilds its sysroots once
-  after upgrading, because the feed's paths move into its snapshot.
+  config is dropped, and so is the reason for version 9. `ext fetch --locked`
+  never records a pin: an `org:` feed with no pin in the lock is an error that
+  names the feed and says `avocado install` (or `avocado update`) records one,
+  and the command asks the feed for nothing and writes nothing for it. A
+  project with an `org:` feed rebuilds its sysroots once after upgrading,
+  because the feed's paths move into its snapshot.
 - **The runtime version is no longer stamped into the rootfs image's
   `os-release`.** `avocado build` wrote `AVOCADO_RUNTIME_VERSION` into the
   image, and the version changes on every build. A freshly built rootfs image

@@ -803,7 +803,15 @@ async fn read_org_pointer(
 /// asked about. A feed with none mints (the per-process mint dnf reuses) and
 /// reads its pointer. Offline pins nothing: it can neither mint nor read, and a
 /// feed it needs still fails at its own mint.
-pub(crate) async fn pin_org_feeds(set: &ResolvedFeedSet, src_dir: &Path) -> Result<()> {
+///
+/// With `locked` (`ext fetch --locked`) the step never records anything: a feed
+/// with a pin is used as it is, and one without is an error that asks nothing of
+/// the feed and leaves the lock untouched.
+pub(crate) async fn pin_org_feeds(
+    set: &ResolvedFeedSet,
+    src_dir: &Path,
+    locked: bool,
+) -> Result<()> {
     let feeds = set.org_feeds();
     if feeds.is_empty() || crate::utils::offline::is_offline() {
         return Ok(());
@@ -821,6 +829,12 @@ pub(crate) async fn pin_org_feeds(set: &ResolvedFeedSet, src_dir: &Path) -> Resu
             // feed needs no login for it.
             Some(pin) if pin_is_for(pin, feed.release, feed.branch, Some(feed.org)) => continue,
             Some(pin) => anyhow::bail!(pin_mismatch_message(feed, pin)),
+            // A run that must not write the lock records no first pin: it asks
+            // nothing of the feed and says what records one.
+            None if locked => anyhow::bail!(
+                "{subject}: avocado.lock has no snapshot pin for this org feed, and --locked \
+                 forbids recording one. Run `avocado install` (or `avocado update`) to record it."
+            ),
             None => {}
         }
         let minted = mint_feed_token(feed.org, &subject).await?;
@@ -1742,7 +1756,7 @@ mod tests {
             });
             let set = set_for(&org_config(""), dir.path());
 
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                 .await
                 .unwrap();
 
@@ -1796,7 +1810,7 @@ mod tests {
             let before = std::fs::read_to_string(lock_path(dir.path())).unwrap();
             let set = set_for(&org_config(""), dir.path());
 
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                 .await
                 .unwrap();
 
@@ -1822,7 +1836,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let set = set_for(&org_config(""), dir.path());
 
-                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                     .await
                     .expect_err(&format!("{status} must not resolve a pin"));
                 let msg = format!("{err:#}");
@@ -1850,7 +1864,7 @@ mod tests {
             let feed = serve_feed(MintUrl::Own, |_, _| (200, "{}".to_string())).await;
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), dir.path());
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                 .await
                 .expect_err("a pointer with no id is not a pin");
             assert!(!lock_path(dir.path()).exists());
@@ -1863,7 +1877,7 @@ mod tests {
             let feed = serve_feed(MintUrl::Fixed(closed), |_, _| (200, String::new())).await;
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), dir.path());
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                 .await
                 .expect_err("an unreachable feed is not an unpinned read");
             assert!(!lock_path(dir.path()).exists());
@@ -1888,7 +1902,7 @@ mod tests {
                 let before = std::fs::read_to_string(lock_path(dir.path())).unwrap();
                 let set = set_for(&org_config(""), dir.path());
 
-                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                     .await
                     .expect_err(&format!("a changed {what} must be refused"));
                 let msg = format!("{err:#}");
@@ -1941,7 +1955,7 @@ mod tests {
                 PinStatus::Mismatch
             );
             let set = set_for(&config("stable", "main"), dir.path());
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                 .await
                 .expect("the org pin still matches while the distro moved");
             assert_eq!(feed.total(), 0);
@@ -1954,7 +1968,7 @@ mod tests {
                 PinStatus::Matches
             );
             let set = set_for(&config("next", "stable"), dir.path());
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                 .await
                 .expect_err("the org pin is for another channel now");
             assert_eq!(lock_pins().0, Some(distro_pin));
@@ -1990,7 +2004,7 @@ mod tests {
             .unwrap();
             let set = set_for(&config, dir.path());
 
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                 .await
                 .unwrap();
 
@@ -2030,7 +2044,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), dir.path());
 
-            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                 .await
                 .expect_err("a feed URL with credentials must be refused");
             let msg = format!("{err:#}");
@@ -2053,7 +2067,7 @@ mod tests {
             let set = set_for(&org_config(""), dir.path());
 
             crate::utils::offline::set_offline(true);
-            let res = with_connect(&feed.url, pin_org_feeds(&set, dir.path())).await;
+            let res = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false)).await;
             crate::utils::offline::set_offline(false);
 
             res.expect("offline is not an error here");
@@ -2084,11 +2098,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), dir.path());
 
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                 .await
                 .expect("the first use pins");
             let set = set_for(&org_config(""), dir.path());
-            let again = with_connect(&feed.url, pin_org_feeds(&set, dir.path())).await;
+            let again = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false)).await;
 
             let msg = format!("{again:?}");
             assert!(again.is_ok(), "{msg}");
@@ -2106,12 +2120,92 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let set = set_for(&org_config(""), dir.path());
 
-                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                     .await
                     .expect_err(&format!("id {bad:?} must be refused"));
                 assert!(format!("{err:#}").contains("repos.acme"), "{bad:?}");
                 assert!(!lock_path(dir.path()).exists(), "{bad:?}: lock written");
             }
+        }
+
+        /// A command that must not write the lock (`ext fetch --locked`) never
+        /// records a first pin: it makes no request and leaves the lock exactly
+        /// as it was, and says what records the pin.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn locked_mode_refuses_a_feed_with_no_pin_and_touches_nothing() {
+            let feed = feed_with_pointer("42").await;
+            let dir = tempfile::tempdir().unwrap();
+            record(dir.path(), |l| {
+                l.set_repo_snapshot("t", snap("2026", "next", "DISTRO", Some(URL)));
+                l.set_locked_version(
+                    "t",
+                    &crate::utils::lockfile::SysrootType::Rootfs,
+                    "curl",
+                    "8.0.0-r0",
+                );
+            });
+            let before = std::fs::read(lock_path(dir.path())).unwrap();
+            let set = set_for(&org_config(""), dir.path());
+
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), true))
+                .await
+                .expect_err("a locked run does not record a first pin");
+
+            let msg = format!("{err:#}");
+            for needle in [
+                "repos.acme",
+                "no snapshot pin",
+                "--locked",
+                "avocado install",
+                "avocado update",
+            ] {
+                assert!(msg.contains(needle), "{needle:?} not in {msg}");
+            }
+            assert_eq!(feed.total(), 0, "a request was made: {:?}", feed.seen);
+            assert_eq!(std::fs::read(lock_path(dir.path())).unwrap(), before);
+
+            // With no lock file at all, none appears.
+            let empty = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config(""), empty.path());
+            with_connect(&feed.url, pin_org_feeds(&set, empty.path(), true))
+                .await
+                .expect_err("no pin, no lock");
+            assert!(!lock_path(empty.path()).exists());
+        }
+
+        /// With a pin recorded a locked run behaves as any other run does: no
+        /// mint, no pointer read, no write. One that names another channel is
+        /// refused, and the lock is not touched either.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn locked_mode_uses_a_recorded_pin_and_refuses_a_stale_one() {
+            let feed = feed_with_pointer("99").await;
+            let dir = tempfile::tempdir().unwrap();
+            record(dir.path(), |l| {
+                l.set_feed_snapshot("t", "acme", org_pin("42", &feed.url))
+            });
+            let before = std::fs::read(lock_path(dir.path())).unwrap();
+            let set = set_for(&org_config(""), dir.path());
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), true))
+                .await
+                .expect("a recorded pin is used as it is");
+            assert_eq!(feed.total(), 0, "{:?}", feed.seen);
+            assert_eq!(std::fs::read(lock_path(dir.path())).unwrap(), before);
+
+            let moved: Config = serde_yaml::from_str(&format!(
+                "distro:\n  release: 2026\n  channel: next\n  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n    channel: stable\n"
+            ))
+            .unwrap();
+            let set = set_for(&moved, dir.path());
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), true))
+                .await
+                .expect_err("a pin for another channel is refused");
+            assert!(format!("{err:#}").contains("repos.acme"));
+            assert_eq!(feed.total(), 0);
+            assert_eq!(std::fs::read(lock_path(dir.path())).unwrap(), before);
         }
 
         /// The token goes only to the host the mint named. A pointer URL that
@@ -2141,7 +2235,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), dir.path());
 
-            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                 .await
                 .expect_err("a redirect is not a pointer");
             let msg = format!("{err:#}");
@@ -2165,7 +2259,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config("    tls_verify: false\n"), dir.path());
 
-            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                 .await
                 .expect_err("the token is not sent over an unverified connection");
             let msg = format!("{err:#}");
