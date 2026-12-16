@@ -1727,7 +1727,8 @@ impl ResolvedFeedSet {
                     bail!(
                         "{subject}: avocado.lock pins this feed's snapshot from a different feed \
                          host than Connect serves it from now (feed host changed; only a change of \
-                         release or channel re-pins by itself). Run `avocado update` to re-pin."
+                         release or channel re-pins by itself). {}",
+                        crate::utils::snapshot::repin_advice(&self.target)
                     );
                 }
             }
@@ -2945,6 +2946,11 @@ distro:
                 assert!(msg.contains("repos.acme"), "{msg}");
                 assert!(msg.contains("avocado update"), "{msg}");
                 assert!(msg.contains("feed host changed"), "{msg}");
+                assert!(
+                    msg.contains("Run `avocado update`, then `avocado install`")
+                        && msg.contains("every package of `t`"),
+                    "{msg}"
+                );
                 assert!(
                     msg.contains("only a change of release or channel re-pins by itself"),
                     "{msg}"

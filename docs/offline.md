@@ -51,15 +51,17 @@ says.
 
 `avocado ext fetch --locked` never records a pin either: an `org:` feed with no
 pin in `avocado.lock` is an error that names the feed and says that
-`avocado install` (or `avocado update`) records one. A feed that has a pin is
+`avocado install` records one. A feed that has a pin is
 used as it is, with no request for its pointer. A pin that no longer matches
 the feed is an error under `--locked`.
 
 Editing a feed's `release:` or `channel:` in `avocado.yaml` pins that feed again
 from the new channel's pointer and prints a `Re-pinned` line with the old and
 new snapshot; other feeds' pins are untouched. A changed org or feed host is an
-error that names the field and points to `avocado update`, because a snapshot id
-from another deployment or tenant is not comparable.
+error that names the field, because a snapshot id from another deployment or
+tenant is not comparable. Run `avocado update`, then `avocado install`: update
+drops every pin of the target, not just that feed's, and re-resolves every
+package of it, and install pins the feed again.
 
 A pinned project sees a newly published extension after the render that
 publishes it moves the channel's pointer and `avocado update` is run. In a

@@ -725,12 +725,12 @@ fn moved_fields(feed: &OrgFeedRef<'_>, pin: &RepoSnapshot) -> Vec<&'static str> 
 /// The error for a recorded pin that is not for the feed `repos:` names now and
 /// that the step may not replace by itself. Names what moved, never a URL: a
 /// hand-edited lock could carry credentials in one.
-fn pin_mismatch_message(feed: &OrgFeedRef<'_>, pin: &RepoSnapshot) -> String {
+fn pin_mismatch_message(feed: &OrgFeedRef<'_>, pin: &RepoSnapshot, target: &str) -> String {
     let moved = moved_fields(feed, pin);
     format!(
-        "repos.{}: avocado.lock pins snapshot '{}' of {}/{}, which is not the feed {}/orgs/{}/{} \
-         resolves to now ({} changed; only a change of release or channel re-pins by itself, and \
-         not under --locked). Run `avocado update` to re-pin.",
+        "repos.{}: avocado.lock pins snapshot '{}' of {}/{}, but this feed now resolves to \
+         {}/orgs/{}/{} ({} changed; only a change of release or channel re-pins by itself, and \
+         not under --locked). {}",
         feed.name,
         pin.snapshot,
         pin.release,
@@ -738,7 +738,19 @@ fn pin_mismatch_message(feed: &OrgFeedRef<'_>, pin: &RepoSnapshot) -> String {
         feed.release,
         feed.org,
         feed.branch,
-        moved.join(", ")
+        moved.join(", "),
+        repin_advice(target)
+    )
+}
+
+/// What to run to replace a pin the CLI will not replace by itself. `avocado
+/// update` does not record a pin: it drops every pin of the target and
+/// re-resolves its packages, and the next install pins the feed again.
+pub(crate) fn repin_advice(target: &str) -> String {
+    format!(
+        "Run `avocado update`, then `avocado install`: update drops every pin of `{target}` (not \
+         just this feed's) and re-resolves every package of `{target}`, and install pins this feed \
+         again."
     )
 }
 
@@ -874,14 +886,14 @@ async fn pin_org_feeds_noticing(
             // again from the new channel's pointer, as for a first pin. A snapshot
             // id of another org is not comparable, and a locked run records nothing.
             Some(pin) if locked || moved_fields(feed, pin).contains(&"org") => {
-                anyhow::bail!(pin_mismatch_message(feed, pin))
+                anyhow::bail!(pin_mismatch_message(feed, pin, target))
             }
             Some(pin) => replaced = Some(pin.clone()),
             // A run that must not write the lock records no first pin: it asks
             // nothing of the feed and says what records one.
             None if locked => anyhow::bail!(
                 "{subject}: avocado.lock has no snapshot pin for this org feed, and --locked \
-                 forbids recording one. Run `avocado install` (or `avocado update`) to record it."
+                 forbids recording one. Run `avocado install` to record it."
             ),
             None => {}
         }
@@ -1985,7 +1997,10 @@ mod tests {
                 "repos.acme",
                 "org changed",
                 "only a change of release or channel re-pins by itself",
-                "avocado update",
+                "but this feed now resolves to 2026/orgs/",
+                "Run `avocado update`, then `avocado install`",
+                "every pin of `t`",
+                "every package of `t`",
             ] {
                 assert!(msg.contains(needle), "{needle:?} not in {msg}");
             }
@@ -2360,11 +2375,12 @@ mod tests {
                 "repos.acme",
                 "no snapshot pin",
                 "--locked",
-                "avocado install",
-                "avocado update",
+                "Run `avocado install` to record it",
             ] {
                 assert!(msg.contains(needle), "{needle:?} not in {msg}");
             }
+            // `avocado update` clears pins, it does not record one.
+            assert!(!msg.contains("avocado update"), "{msg}");
             assert_eq!(feed.total(), 0, "a request was made: {:?}", feed.seen);
             assert_eq!(std::fs::read(lock_path(dir.path())).unwrap(), before);
 

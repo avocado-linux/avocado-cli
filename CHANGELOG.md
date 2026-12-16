@@ -70,8 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pointer and prints `Re-pinned repos.<name>: ...` with the old and new
   snapshot; other feeds' pins are untouched. A pin whose host or org no longer
   matches the feed is an error that names the field, says only a change of
-  release or channel re-pins by itself, and points to `avocado update`, and the
-  CLI will not read the snapshot pointer with `tls_verify: false`,
+  release or channel re-pins by itself, and says to run `avocado update` and
+  then `avocado install` (update drops every pin of the target and re-resolves
+  its packages; install pins the feed again). The CLI will not read the snapshot pointer with `tls_verify: false`,
   because it sends the feed token with that request, so an `org:` feed that sets
   it cannot be pinned (a feed already pinned is read as before). A project that
   holds a pin cannot be read by an older CLI, which stops with `Lock file
@@ -79,7 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written as version 8 and is read as before. A pin of a feed that leaves the
   config is dropped, and so is the reason for version 9. `ext fetch --locked`
   never records a pin: an `org:` feed with no pin in the lock is an error that
-  names the feed and says `avocado install` (or `avocado update`) records one,
+  names the feed and says `avocado install` records one,
   and the command asks the feed for nothing and writes nothing for it, and a
   pin that no longer matches the feed is an error there instead of a re-pin. A
   project with an `org:` feed rebuilds its sysroots once after upgrading,
