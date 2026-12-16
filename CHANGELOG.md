@@ -65,6 +65,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   organization's private channel.** It targets `orgs/<org>/<BRANCH>` of the
   publish organization (`--org`, else `connect.org`, a lowercase hyphenated
   UUID) and takes the release from `distro.release`.
+- **`avocado connect ext publish` resolves `distro.org` for each machine it
+  publishes.** The machines are those of `--targets`, else `supported_targets`,
+  and each is loaded as the target, so an organization set only in a
+  `distro.target-<machine>` block now requires `--private-channel`, and the
+  refusal names the machines that carry it. Machines that resolve different
+  organizations are refused with both machines and both values named, because
+  all machines of one publish go into one channel. A machine with no
+  organization takes no part in that comparison. A publish that lists no
+  machines keeps using the default target's `distro.org`. A `repos:` entry with
+  `org:` is not read: it names a feed the project reads, not where it
+  publishes.
 
 ### Changed
 - **An `org:` feed must have a snapshot to pin, and a pinned project needs this
@@ -194,6 +205,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot be loaded.** A missing file is still fine.
 - **An uppercase organization UUID in `distro.org` or an `org:` feed is
   refused.** Write it in lowercase, the form publish uses in the feed path.
+- **`avocado connect ext publish` fails on a `-C` path that does not exist.**
+  An explicit `-C`/`--config` path that does not exist, a dangling symlink
+  included, used to read as an absent config, so a typo hid a `distro.org` that
+  lives only in that file and the publish went to the public channel. It is now
+  an error that names the path. The default `avocado.yaml` may still be absent,
+  so CI that publishes with environment variables alone is unaffected. A job
+  that passes `-C` to a file present only on some runners drops `-C` or creates
+  the file.
 
 ### Fixed
 - **Signing out of the default Connect profile no longer leaves you signed
