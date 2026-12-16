@@ -63,9 +63,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CLI.** A channel that serves no snapshot pointer (404, 403 or 5xx) now stops
   the install with an error that names the feed, the channel and the pointer
   URL. There is no unpinned fallback: publish a snapshot to the channel, or
-  remove the feed from `avocado.yaml`. A pin whose host, release, channel or
-  org no longer matches the feed is an error that points to `avocado update`,
-  and the CLI will not read the snapshot pointer with `tls_verify: false`,
+  remove the feed from `avocado.yaml`. Changing a feed's `release:` or
+  `channel:` in `avocado.yaml` pins that feed again from the new channel's
+  pointer and prints `Re-pinned repos.<name>: ...` with the old and new
+  snapshot; other feeds' pins are untouched. A pin whose host or org no longer
+  matches the feed is an error that names the field, says only a change of
+  release or channel re-pins by itself, and points to `avocado update`, and the
+  CLI will not read the snapshot pointer with `tls_verify: false`,
   because it sends the feed token with that request, so an `org:` feed that sets
   it cannot be pinned (a feed already pinned is read as before). A project that
   holds a pin cannot be read by an older CLI, which stops with `Lock file
@@ -74,14 +78,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   config is dropped, and so is the reason for version 9. `ext fetch --locked`
   never records a pin: an `org:` feed with no pin in the lock is an error that
   names the feed and says `avocado install` (or `avocado update`) records one,
-  and the command asks the feed for nothing and writes nothing for it. A
+  and the command asks the feed for nothing and writes nothing for it, and a
+  pin that no longer matches the feed is an error there instead of a re-pin. A
   project with an `org:` feed rebuilds its sysroots once after upgrading,
   because the feed's paths move into its snapshot. A project that builds more
   than one target must scope each `org:` feed with `targets:`. An unscoped feed
   applies to every target, and a channel has `target/<machine>-ext` and a
   snapshot pointer only for the machines it was rendered for, so for any other
   target dnf fails on the missing extension repository, or the install stops
-  because no pointer is served, with an error that names `targets:`.
+  because no pointer is served, with an error that names `targets:`. A pinned
+  project sees an extension published later only after the render that
+  publishes it moves the channel's pointer and `avocado update` is run.
 - **The runtime version is no longer stamped into the rootfs image's
   `os-release`.** `avocado build` wrote `AVOCADO_RUNTIME_VERSION` into the
   image, and the version changes on every build. A freshly built rootfs image
