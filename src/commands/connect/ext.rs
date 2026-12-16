@@ -398,7 +398,8 @@ impl ExtPublishCommand {
         // absent file is fine, since CI publishes with environment variables alone.
         let (project_cfg, config_error) = match crate::utils::config::load_config(&self.config) {
             Ok(cfg) => (Some(cfg), None),
-            Err(_) if !Path::new(&self.config).exists() => (None, None),
+            // `try_exists`, not `exists`: a permission error also reads as "absent" there.
+            Err(_) if matches!(Path::new(&self.config).try_exists(), Ok(false)) => (None, None),
             Err(e) => (None, Some(e)),
         };
         let org = self.org.clone().or_else(|| {

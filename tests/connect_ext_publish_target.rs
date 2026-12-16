@@ -500,3 +500,38 @@ fn distro_org_from_env_applies_without_a_config_file() {
     assert!(err.contains(&format!("distro.org is set ({ORG})")), "{err}");
     assert_eq!(server.total(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn config_that_cannot_be_checked_is_an_error_not_an_absent_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = FakeConnect::start();
+    let dir = project(None);
+    let locked = dir.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("avocado.yaml"), config("next", Some(ORG), None)).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // As root the directory stays readable and there is nothing to test.
+    let enforced = fs::read_dir(&locked).is_err();
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["-C", "locked/avocado.yaml"],
+        &[
+            ("AVOCADO_DISTRO_RELEASE", "2026"),
+            ("AVOCADO_DISTRO_CHANNEL", "next"),
+        ],
+    );
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    if enforced {
+        assert!(!out.status.success(), "stdout: {}", stdout(&out));
+        assert!(
+            stderr(&out).contains("locked/avocado.yaml"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(server.total(), 0, "an unreadable config must not publish");
+    }
+}
