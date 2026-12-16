@@ -44,6 +44,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the lock's `repo-snapshot` and the SBOM's feed provenance record the `org`. `AVOCADO_DISTRO_ORG`
   overrides the key; an empty value clears it. Omit `org` for Avocado's
   public feed, which is unchanged.
+- **`avocado connect ext publish --private-channel <BRANCH>` publishes into an
+  organization's private channel.** It publishes into `orgs/<org>/<BRANCH>` of
+  the publish organization (`--org`, else `connect.org`, which must be a UUID)
+  and sends that organization as `organization_id`, so the two cannot
+  disagree. The release still comes from `distro.release`, and `distro.channel`
+  and `AVOCADO_DISTRO_CHANNEL` are not read when the flag is given. The flag
+  takes one branch name such as `main`, so it cannot name a public channel or
+  another organization's channel. It has no environment variable and no
+  `avocado.yaml` key, so a value cannot stay set between runs. Every refusal is
+  decided before login, so it needs no credentials and sends no request. A
+  private `orgs/<org>/<branch>` value in `AVOCADO_DISTRO_CHANNEL` or
+  `distro.channel` keeps working as before.
 
 ### Changed
 - **The runtime version is no longer stamped into the rootfs image's
@@ -122,6 +134,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing so the field cannot be written. avocadoctl refuses to stream a
   runtime without that field, so until a release carries this change, a runtime
   built by an earlier CLI cannot stream to a device running that avocadoctl.
+- **`avocado connect ext publish` refuses a publish that would reach the public
+  feed from a project on a private feed.** With `distro.org` (or
+  `AVOCADO_DISTRO_ORG`) set, publish now stops unless `--private-channel
+  <branch>` names a private target, and it refuses a publish organization that
+  differs from `distro.org`. Before, the organization plus a plain
+  `distro.channel` filed the package in the public feed, because the server
+  reads a channel without an `orgs/<org>/` prefix as public and publish never
+  looked at `distro.org`. A publish with no `distro.org` is unchanged. The
+  output now says `private channel <release>/orgs/<org>/<branch>` or `public
+  channel <release>/<channel>` on both the pre-upload and the success line. A
+  script that publishes with `distro.org` set adds `--private-channel`, or
+  clears `distro.org` for a publish that is not for that feed.
+- **`avocado connect ext publish` fails on an `avocado.yaml` that exists but
+  cannot be loaded.** It used to ignore the load error and read the config as
+  empty, which hid `distro.org`. The error names the file and the cause. A
+  missing file is still fine, so CI that publishes with environment variables
+  alone is unaffected, and while the file is unreadable `AVOCADO_DISTRO_ORG`
+  still triggers the refusals above.
 
 ### Fixed
 - **Signing out of the default Connect profile no longer leaves you signed
