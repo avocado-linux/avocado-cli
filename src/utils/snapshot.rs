@@ -675,6 +675,21 @@ fn pinned_notice(name: &str, release: &str, org: &str, branch: &str, id: &str) -
     format!("Pinned repos.{name} ({release}/orgs/{org}/{branch}) to snapshot '{id}'.")
 }
 
+/// The line printed when an org feed is pinned again after its release or
+/// channel changed in avocado.yaml.
+fn re_pinned_notice(
+    name: &str,
+    old: &RepoSnapshot,
+    release: &str,
+    branch: &str,
+    id: &str,
+) -> String {
+    format!(
+        "Re-pinned repos.{name}: {}/{} changed to {release}/{branch}, snapshot {} -> {id}.",
+        old.release, old.channel, old.snapshot
+    )
+}
+
 /// The error for an org channel that serves no pointer. `status` is what a
 /// non-404 refusal answered; a 403 is what a private CDN says for a missing
 /// object, so it reads as no pointer, not as a bad token.
@@ -695,20 +710,27 @@ fn no_pointer_message(
     )
 }
 
-/// The error for a recorded pin that is not for the feed `repos:` names now.
-/// Names what moved, never a URL: a hand-edited lock could carry credentials in one.
-fn pin_mismatch_message(feed: &OrgFeedRef<'_>, pin: &RepoSnapshot) -> String {
-    let moved: Vec<&str> = [
+/// What of a recorded pin no longer names the feed `repos:` names now.
+fn moved_fields(feed: &OrgFeedRef<'_>, pin: &RepoSnapshot) -> Vec<&'static str> {
+    [
         ("release", pin.release != feed.release),
         ("channel", pin.channel != feed.branch),
         ("org", pin.org.as_deref() != Some(feed.org)),
     ]
     .into_iter()
     .filter_map(|(what, moved)| moved.then_some(what))
-    .collect();
+    .collect()
+}
+
+/// The error for a recorded pin that is not for the feed `repos:` names now and
+/// that the step may not replace by itself. Names what moved, never a URL: a
+/// hand-edited lock could carry credentials in one.
+fn pin_mismatch_message(feed: &OrgFeedRef<'_>, pin: &RepoSnapshot) -> String {
+    let moved = moved_fields(feed, pin);
     format!(
         "repos.{}: avocado.lock pins snapshot '{}' of {}/{}, which is not the feed {}/orgs/{}/{} \
-         resolves to now ({} changed). Run `avocado update` to re-pin.",
+         resolves to now ({} changed; only a change of release or channel re-pins by itself, and \
+         not under --locked). Run `avocado update` to re-pin.",
         feed.name,
         pin.snapshot,
         pin.release,
@@ -793,9 +815,10 @@ async fn read_org_pointer(
 /// does that cannot be reproduced. So each feed is pinned the first time it is
 /// used, from the pointer of its own channel, and there is no unpinned
 /// fallback: a channel that serves no pointer is an error, and so is a pin
-/// whose release, channel or org no longer matches the feed (resolving it is
-/// `avocado update`; the host is compared at the mint, see
-/// `ResolvedFeedSet::resolve_connect_credentials`). One pin covers both
+/// for another org (`avocado update` resolves it; the host is compared at the
+/// mint, see `ResolvedFeedSet::resolve_connect_credentials`). A pin whose
+/// release or channel no longer matches was changed by an edit of
+/// avocado.yaml, so that feed alone is pinned again from the new pointer. One pin covers both
 /// repositories of a feed, which are published in one snapshot.
 ///
 /// Every feed in the set is pinned, whichever stage runs, so that one pass
@@ -822,13 +845,20 @@ pub(crate) async fn pin_org_feeds(
     let mut notices = Vec::new();
     for feed in &feeds {
         let subject = format!("repos.{}", feed.name);
+        let mut replaced = None;
         match lock.get_feed_snapshot(target, feed.name) {
             // A pin for this feed needs no request at all. The host it was recorded
             // against is compared where the feed is minted for a stage that reads
             // it (`resolve_connect_credentials`), so a stage that does not read the
             // feed needs no login for it.
             Some(pin) if pin_is_for(pin, feed.release, feed.branch, Some(feed.org)) => continue,
-            Some(pin) => anyhow::bail!(pin_mismatch_message(feed, pin)),
+            // An edit of `release:` or `channel:` is explicit: the feed is pinned
+            // again from the new channel's pointer, as for a first pin. A snapshot
+            // id of another org is not comparable, and a locked run records nothing.
+            Some(pin) if locked || moved_fields(feed, pin).contains(&"org") => {
+                anyhow::bail!(pin_mismatch_message(feed, pin))
+            }
+            Some(pin) => replaced = Some(pin.clone()),
             // A run that must not write the lock records no first pin: it asks
             // nothing of the feed and says what records one.
             None if locked => anyhow::bail!(
@@ -847,13 +877,16 @@ pub(crate) async fn pin_org_feeds(
             );
         }
         let pin = read_org_pointer(feed, &minted, target).await?;
-        notices.push(pinned_notice(
-            feed.name,
-            feed.release,
-            feed.org,
-            feed.branch,
-            &pin.snapshot,
-        ));
+        notices.push(match &replaced {
+            Some(old) => re_pinned_notice(feed.name, old, feed.release, feed.branch, &pin.snapshot),
+            None => pinned_notice(
+                feed.name,
+                feed.release,
+                feed.org,
+                feed.branch,
+                &pin.snapshot,
+            ),
+        });
         lock.set_feed_snapshot(target, feed.name, pin);
     }
     if notices.is_empty() {
@@ -1884,15 +1917,47 @@ mod tests {
             assert!(!lock_path(dir.path()).exists());
         }
 
+        /// A pin for another org is not comparable with this feed's snapshots: a
+        /// snapshot id of another tenant means nothing here. It stays an error that
+        /// names the field, asks nothing of the feed and leaves the lock alone.
         #[tokio::test]
         #[serial_test::serial]
         #[serial_test::serial(offline)]
-        async fn a_pin_that_no_longer_names_the_feed_is_an_error() {
+        async fn a_pin_for_another_org_is_an_error() {
+            let feed = feed_with_pointer("99").await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut pin = org_pin("42", &feed.url);
+            pin.org = Some(OTHER_ORG.to_string());
+            record(dir.path(), |l| l.set_feed_snapshot("t", "acme", pin));
+            let before = std::fs::read(lock_path(dir.path())).unwrap();
+            let set = set_for(&org_config(""), dir.path());
+
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+                .await
+                .expect_err("a changed org must be refused");
+            let msg = format!("{err:#}");
+            for needle in [
+                "repos.acme",
+                "org changed",
+                "only a change of release or channel re-pins by itself",
+                "avocado update",
+            ] {
+                assert!(msg.contains(needle), "{needle:?} not in {msg}");
+            }
+            assert_eq!(feed.total(), 0, "the feed was asked: {:?}", feed.seen);
+            assert_eq!(std::fs::read(lock_path(dir.path())).unwrap(), before);
+        }
+
+        /// An edit of `release:` or `channel:` in avocado.yaml is explicit, so the
+        /// feed is pinned again from the new channel's pointer, as for a first pin.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_changed_release_or_channel_re_pins_the_feed() {
             type Change = fn(&mut RepoSnapshot);
-            let changes: [(&str, Change); 3] = [
+            let changes: [(&str, Change); 2] = [
                 ("release", |p| p.release = "2025".to_string()),
                 ("channel", |p| p.channel = "stable".to_string()),
-                ("org", |p| p.org = Some(OTHER_ORG.to_string())),
             ];
             for (what, change) in changes {
                 let feed = feed_with_pointer("99").await;
@@ -1900,27 +1965,79 @@ mod tests {
                 let mut pin = org_pin("42", &feed.url);
                 change(&mut pin);
                 record(dir.path(), |l| l.set_feed_snapshot("t", "acme", pin));
-                let before = std::fs::read_to_string(lock_path(dir.path())).unwrap();
                 let set = set_for(&org_config(""), dir.path());
 
-                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+                with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                     .await
-                    .expect_err(&format!("a changed {what} must be refused"));
-                let msg = format!("{err:#}");
-                assert!(msg.contains("repos.acme"), "{what}: {msg}");
-                assert!(msg.contains("avocado update"), "{what}: {msg}");
+                    .unwrap_or_else(|e| panic!("{what}: {e:#}"));
+
+                let lock = LockFile::load(dir.path()).unwrap();
+                let pin = lock.get_feed_snapshot("t", "acme").expect(what);
                 assert_eq!(
-                    feed.total(),
-                    0,
-                    "{what}: the feed was asked: {:?}",
-                    feed.seen
+                    (
+                        pin.release.as_str(),
+                        pin.channel.as_str(),
+                        pin.snapshot.as_str()
+                    ),
+                    ("2026", "main", "99"),
+                    "{what}"
                 );
-                assert_eq!(
-                    std::fs::read_to_string(lock_path(dir.path())).unwrap(),
-                    before,
-                    "{what}: the lock changed"
-                );
+                assert_eq!(pin.org.as_deref(), Some(ORG), "{what}");
+                assert_eq!(feed.requests("GET").len(), 1, "{what}: {:?}", feed.seen);
             }
+        }
+
+        /// Only the feed whose release or channel changed is read again. A second
+        /// feed's pin is neither asked about nor rewritten.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn re_pinning_one_feed_leaves_the_pin_of_another_alone() {
+            let feed = feed_with_pointer("99").await;
+            let dir = tempfile::tempdir().unwrap();
+            let vendor_pin = RepoSnapshot {
+                release: "2027".to_string(),
+                channel: "stable".to_string(),
+                snapshot: "7".to_string(),
+                repo_url: Some(feed.url.clone()),
+                created: Some("2026-12-01T00:00:00Z".to_string()),
+                org: Some(OTHER_ORG.to_string()),
+            };
+            let mut acme_pin = org_pin("42", &feed.url);
+            acme_pin.channel = "stable".to_string();
+            record(dir.path(), |l| {
+                l.set_feed_snapshot("t", "acme", acme_pin);
+                l.set_feed_snapshot("t", "vendor", vendor_pin.clone());
+            });
+            let config: Config = serde_yaml::from_str(&format!(
+                "distro:\n  release: 2026\n  channel: next\n  feeds: [acme, vendor]\nrepos:\n  acme:\n    org: {ORG}\n    channel: main\n  vendor:\n    org: {OTHER_ORG}\n    release: 2027\n    channel: stable\n"
+            ))
+            .unwrap();
+            let set = set_for(&config, dir.path());
+
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+                .await
+                .unwrap();
+
+            let lock = LockFile::load(dir.path()).unwrap();
+            assert_eq!(lock.get_feed_snapshot("t", "acme").unwrap().snapshot, "99");
+            assert_eq!(
+                serde_json::to_string(lock.get_feed_snapshot("t", "vendor").unwrap()).unwrap(),
+                serde_json::to_string(&vendor_pin).unwrap(),
+                "the other feed's pin changed"
+            );
+            assert_eq!(feed.requests("GET").len(), 1, "{:?}", feed.seen);
+        }
+
+        #[test]
+        fn the_re_pin_notice_names_what_moved_and_both_snapshots() {
+            let mut old = org_pin("42", "https://feed.example");
+            old.release = "2025".to_string();
+            old.channel = "stable".to_string();
+            assert_eq!(
+                re_pinned_notice("acme", &old, "2026", "main", "99"),
+                "Re-pinned repos.acme: 2025/stable changed to 2026/main, snapshot 42 -> 99."
+            );
         }
 
         #[tokio::test]
@@ -1962,8 +2079,9 @@ mod tests {
             assert_eq!(feed.total(), 0);
             assert_eq!(lock_pins().0, Some(distro_pin.clone()));
 
-            // The org feed moves channel: its pin is refused, and the distro pin
-            // that matches its own channel is not touched by that.
+            // The org feed moves channel: its pin is replaced only after a pointer
+            // is read, and the distro pin that matches its own channel is not
+            // touched by that. This feed serves no pointer there, so it fails.
             assert_eq!(
                 pin_status(Some(&distro_pin), "2026", "next", None, URL),
                 PinStatus::Matches
@@ -1971,12 +2089,12 @@ mod tests {
             let set = set_for(&config("next", "stable"), dir.path());
             with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
                 .await
-                .expect_err("the org pin is for another channel now");
+                .expect_err("the new channel serves no pointer");
             assert_eq!(lock_pins().0, Some(distro_pin));
             assert_eq!(
                 lock_pins().1.map(|p| p.snapshot),
                 Some("42".to_string()),
-                "the refused pin is not rewritten"
+                "a failed re-pin does not rewrite the pin"
             );
         }
 

@@ -1726,8 +1726,8 @@ impl ResolvedFeedSet {
                 if recorded.trim_end_matches('/') != minted.feed_url.trim_end_matches('/') {
                     bail!(
                         "{subject}: avocado.lock pins this feed's snapshot from a different feed \
-                         host than Connect serves it from now (feed host changed). Run \
-                         `avocado update` to re-pin."
+                         host than Connect serves it from now (feed host changed; only a change of \
+                         release or channel re-pins by itself). Run `avocado update` to re-pin."
                     );
                 }
             }
@@ -2944,6 +2944,11 @@ distro:
                 let msg = res.unwrap_err().to_string();
                 assert!(msg.contains("repos.acme"), "{msg}");
                 assert!(msg.contains("avocado update"), "{msg}");
+                assert!(msg.contains("feed host changed"), "{msg}");
+                assert!(
+                    msg.contains("only a change of release or channel re-pins by itself"),
+                    "{msg}"
+                );
                 assert!(!msg.contains("elsewhere"), "the message names a URL: {msg}");
             }
             assert_eq!(mints(&seen), 1, "{what}");
