@@ -479,18 +479,6 @@ impl ExtPublishCommand {
                     self.config
                 ),
                 Ok(false) => (None, None),
-                // A typed path that cannot exist for another reason (a parent that is a
-                // regular file, a symlink loop) is the same mistake as a missing one. Only
-                // PermissionDenied means the file may exist and cannot be checked.
-                Err(io)
-                    if self.config_explicit
-                        && io.kind() != std::io::ErrorKind::PermissionDenied =>
-                {
-                    anyhow::bail!(
-                        "config file {} cannot be reached: a path given with -C/--config must exist ({io})",
-                        self.config
-                    )
-                }
                 Ok(true) => (None, Some(e)),
                 Err(io) => (
                     None,

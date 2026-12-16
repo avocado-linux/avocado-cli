@@ -207,8 +207,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An uppercase organization UUID in `distro.org` or an `org:` feed is
   refused.** Write it in lowercase, the form publish uses in the feed path.
 - **`avocado connect ext publish` fails on a `-C` path that does not exist.**
-  An explicit `-C`/`--config` path that does not exist, a dangling symlink, a
-  symlink loop or a path under a regular file included, used to read as an
+  An explicit `-C`/`--config` path that does not exist, a dangling symlink
+  included, used to read as an
   absent config, so a typo hid a `distro.org` that lives only in that file and
   the publish went to the public channel. It is now an error that names the
   path. The default `avocado.yaml` may still be absent, so CI that publishes
