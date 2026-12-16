@@ -2,6 +2,11 @@ name: Test Suite (Reusable)
 
 on:
   workflow_call:
+    inputs:
+      run-coverage:
+        description: Run the production coverage job (about 38 minutes). Off until it is stable.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -107,10 +112,10 @@ jobs:
   coverage:
     name: Production coverage
     # Paused: the instrumented run takes about 38 minutes and fails on load-dependent
-    # tests, which holds every pull request. Remove this line once the job is stable
-    # and fast enough to run on a pull request (run it by hand with
-    # scripts/coverage-production.sh meanwhile).
-    if: ${{ false }}
+    # tests, which holds every pull request. Pass run-coverage: true from a caller
+    # once the job is stable and fast enough to run on a pull request (run it by
+    # hand with scripts/coverage-production.sh meanwhile).
+    if: ${{ inputs.run-coverage }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
