@@ -100,6 +100,9 @@ mk() {
   rm -rf "${P:?}/$1"
   cp -r "$REFS/$2" "$P/$1"
   rm -f "$P/$1/.avocado-state"
+  if [ "$2" = shell-heartbeat ] && [ "$1" != a ]; then
+    cp "$P/snapshot.lock" "$P/$1/avocado.lock" || exit 1
+  fi
   if [ -n "${3:-}" ]; then
     mkdir -p "$P/$1/rootfs-overlay/etc"
     echo "$3" >"$P/$1/rootfs-overlay/etc/e2e-marker"
@@ -107,12 +110,26 @@ mk() {
   fi
 }
 mk a shell-heartbeat marker-A
-mk b shell-heartbeat marker-B
-mk c shell-heartbeat marker-A
-mk d cpp-tui-dashboard
 
 echo "== A: cold, warm, build"
 inst "$P/a" "$L/a-cold.log"
+# The channel can advance during this run. Give the other shell-heartbeat
+# projects A's feed snapshot alone. C must still get package pins from its hits.
+python3 - "$P/a/avocado.lock" "$P/snapshot.lock" <<'PY' || exit 1
+import json, sys
+with open(sys.argv[1]) as src:
+    lock = json.load(src)
+target, = lock["targets"].values()
+pin = target["repo-snapshot"]
+print("Comparing SDK trees at snapshot", pin["snapshot"])
+target.clear()
+target["repo-snapshot"] = pin
+with open(sys.argv[2], "w") as dst:
+    json.dump(lock, dst)
+PY
+mk b shell-heartbeat marker-B
+mk c shell-heartbeat marker-A
+mk d cpp-tui-dashboard
 check "A cold builds 3 layers" '[ $(built "$L/a-cold.log") -eq 3 ]'
 check "A's lock has sdk, rootfs and initramfs pins" 'lock_has "$P/a" sdk rootfs initramfs'
 check "A's rootfs has its overlay" '[ "$(peek "$P/a" "cat \$AVOCADO_PREFIX/rootfs/etc/e2e-marker")" = marker-A ]'
