@@ -835,9 +835,21 @@ pub(crate) async fn pin_org_feeds(
     src_dir: &Path,
     locked: bool,
 ) -> Result<()> {
+    for notice in pin_org_feeds_noticing(set, src_dir, locked).await? {
+        print_info(&notice, OutputLevel::Normal);
+    }
+    Ok(())
+}
+
+/// [`pin_org_feeds`], returning the lines it reports instead of printing them.
+async fn pin_org_feeds_noticing(
+    set: &ResolvedFeedSet,
+    src_dir: &Path,
+    locked: bool,
+) -> Result<Vec<String>> {
     let feeds = set.org_feeds();
     if feeds.is_empty() || crate::utils::offline::is_offline() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let target = set.target.as_str();
     let mut lock = LockFile::load(src_dir)
@@ -890,14 +902,11 @@ pub(crate) async fn pin_org_feeds(
         lock.set_feed_snapshot(target, feed.name, pin);
     }
     if notices.is_empty() {
-        return Ok(());
+        return Ok(notices);
     }
     lock.save(src_dir)
         .with_context(|| "Failed to record snapshot pin in lock file")?;
-    for notice in notices {
-        print_info(&notice, OutputLevel::Normal);
-    }
-    Ok(())
+    Ok(notices)
 }
 
 /// A loopback server standing in for Connect's feed-token mint and an org feed, for the
@@ -2027,6 +2036,44 @@ mod tests {
                 "the other feed's pin changed"
             );
             assert_eq!(feed.requests("GET").len(), 1, "{:?}", feed.seen);
+        }
+
+        /// What the step reports: a first pin says `Pinned`, a pin replaced after
+        /// an edit of `channel:` says `Re-pinned`, and a feed that is already
+        /// pinned says nothing.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn the_step_reports_a_first_pin_and_a_re_pin_differently() {
+            let feed = feed_with_pointer("99").await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config(""), dir.path());
+            let notices = with_connect(&feed.url, pin_org_feeds_noticing(&set, dir.path(), false))
+                .await
+                .unwrap();
+            assert_eq!(
+                notices,
+                [format!(
+                    "Pinned repos.acme (2026/orgs/{ORG}/main) to snapshot '99'."
+                )]
+            );
+
+            let mut stale = org_pin("42", &feed.url);
+            stale.channel = "stable".to_string();
+            record(dir.path(), |l| l.set_feed_snapshot("t", "acme", stale));
+            let notices = with_connect(&feed.url, pin_org_feeds_noticing(&set, dir.path(), false))
+                .await
+                .unwrap();
+            assert_eq!(
+                notices,
+                ["Re-pinned repos.acme: 2026/stable changed to 2026/main, snapshot 42 -> 99."]
+            );
+
+            let notices = with_connect(&feed.url, pin_org_feeds_noticing(&set, dir.path(), false))
+                .await
+                .unwrap();
+            assert!(notices.is_empty(), "{notices:?}");
         }
 
         #[test]
