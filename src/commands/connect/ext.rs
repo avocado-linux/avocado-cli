@@ -260,6 +260,73 @@ fn classify_http_error(code: u16, body: &str, id: &str) -> PollErr {
     }
 }
 
+/// Where a publish lands, decided from flags, environment and config before
+/// any request is made.
+#[derive(Debug, PartialEq, Eq)]
+struct PublishTarget {
+    /// Sent as `organization_id`.
+    organization_id: Option<String>,
+    /// Sent as `target_channel`.
+    channel: String,
+    /// `private channel <release>/<channel>` or `public channel ...`, the one
+    /// description both output lines use.
+    label: String,
+}
+
+/// Pure so every refusal is decided with no credentials and no network. The
+/// server reads a channel without an `orgs/<org>/` prefix as the public feed,
+/// so a publish whose build config names a private organization (`distro.org`)
+/// must either name a private target or stop here.
+fn resolve_publish_target(
+    org: Option<&str>,
+    distro_org: Option<&str>,
+    release: &str,
+    plain_channel: Option<&str>,
+) -> Result<PublishTarget> {
+    if let (Some(org), Some(distro_org)) = (org, distro_org) {
+        if !org.eq_ignore_ascii_case(distro_org) {
+            anyhow::bail!(
+                "publish organization {org} differs from distro.org {distro_org}: pass --org {distro_org}, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed"
+            );
+        }
+    }
+    if let Some(distro_org) = distro_org {
+        let channel = match plain_channel {
+            Some(c) => format!("channel '{c}'"),
+            None => "the plain channel".to_string(),
+        };
+        let org_arg = if org.is_none() {
+            format!("--org {distro_org} ")
+        } else {
+            String::new()
+        };
+        anyhow::bail!(
+            "distro.org is set ({distro_org}) but no private target was named: {channel} would be the public feed. Pass {org_arg}--private-channel <branch> to publish into orgs/{distro_org}/<branch>"
+        );
+    }
+    let channel = plain_channel.context(
+        "no target feed channel - set distro.channel in avocado.yaml (or AVOCADO_DISTRO_CHANNEL)",
+    )?;
+    let kind = if channel.starts_with("orgs/") {
+        "private"
+    } else {
+        "public"
+    };
+    Ok(PublishTarget {
+        organization_id: org.map(str::to_string),
+        channel: channel.to_string(),
+        label: format!("{kind} channel {release}/{channel}"),
+    })
+}
+
+/// `AVOCADO_DISTRO_ORG`, an empty value counting as none (as in
+/// `Config::get_distro_org`).
+fn env_distro_org() -> Option<String> {
+    std::env::var("AVOCADO_DISTRO_ORG")
+        .ok()
+        .filter(|o| !o.is_empty())
+}
+
 pub struct ExtPublishCommand {
     pub config: String,
     pub org: Option<String>,
@@ -281,7 +348,7 @@ impl ExtPublishCommand {
         // platform (Peridio) org, which connect fills in server-side for super-admins.
         // When given (flag or connect.org), it publishes into that tenant org and
         // selects a matching auth profile.
-        // Load the project config once — it drives the org fallback, the target machines, AND
+        // Load the project config once: it drives the org fallback, the target machines, and
         // the target feed (release/channel) below.
         let project_cfg = crate::utils::config::load_config(&self.config).ok();
         let org = self.org.clone().or_else(|| {
@@ -290,6 +357,37 @@ impl ExtPublishCommand {
                 .and_then(|c| c.connect.as_ref())
                 .and_then(|c| c.org.clone())
         });
+
+        // Target feed release/channel: AVOCADO_DISTRO_RELEASE/CHANNEL env > distro.release/channel
+        // in avocado.yaml. The target is resolved before login so every refusal needs no
+        // credentials. A publish for an organization whose build config names a private feed
+        // (distro.org) must name a private target; see `resolve_publish_target`.
+        let target_release = project_cfg
+            .as_ref()
+            .and_then(|c| c.get_distro_release())
+            .or_else(|| std::env::var("AVOCADO_DISTRO_RELEASE").ok())
+            .context(
+                "no target feed release - set distro.release in avocado.yaml (or AVOCADO_DISTRO_RELEASE)",
+            )?;
+        let plain_channel = project_cfg
+            .as_ref()
+            .and_then(|c| c.get_distro_channel())
+            .or_else(|| std::env::var("AVOCADO_DISTRO_CHANNEL").ok());
+        let distro_org = project_cfg
+            .as_ref()
+            .and_then(|c| c.get_distro_org())
+            .or_else(env_distro_org);
+        let PublishTarget {
+            organization_id,
+            channel: target_channel,
+            label: target_label,
+        } = resolve_publish_target(
+            org.as_deref(),
+            distro_org.as_deref(),
+            &target_release,
+            plain_channel.as_deref(),
+        )?;
+
         let cfg = client::load_config()?
             .context("Not logged in. Run 'avocado connect auth login' first.")?;
         let (_name, profile) = cfg.resolve_profile(self.profile.as_deref(), org.as_deref())?;
@@ -339,32 +437,13 @@ impl ExtPublishCommand {
                 .unwrap_or_default(),
         };
 
-        // Target feed = the configured distro release/channel (AVOCADO_DISTRO_RELEASE/CHANNEL
-        // env > distro.release/channel in avocado.yaml). There is no separate publish flag: the
-        // feed you publish into always matches the distro you're configured to build, so the two
-        // can't silently diverge. To publish into a different feed, change the distro config/env.
-        let target_release = project_cfg
-            .as_ref()
-            .and_then(|c| c.get_distro_release())
-            .or_else(|| std::env::var("AVOCADO_DISTRO_RELEASE").ok())
-            .context(
-                "no target feed release — set distro.release in avocado.yaml (or AVOCADO_DISTRO_RELEASE)",
-            )?;
-        let target_channel = project_cfg
-            .as_ref()
-            .and_then(|c| c.get_distro_channel())
-            .or_else(|| std::env::var("AVOCADO_DISTRO_CHANNEL").ok())
-            .context(
-                "no target feed channel — set distro.channel in avocado.yaml (or AVOCADO_DISTRO_CHANNEL)",
-            )?;
-
         let client = http_client()?;
 
         // 1. reserve version + get presigned staging URL (409 if taken)
-        let org_label = org.as_deref().unwrap_or("platform");
+        let org_label = organization_id.as_deref().unwrap_or("platform");
         print_info(
             &format!(
-                "Publishing {name}-{version}-{release}.{arch} to {target_release}/{target_channel} via {api} (org {org_label})..."
+                "Publishing {name}-{version}-{release}.{arch} to {target_label} via {api} (org {org_label})..."
             ),
             OutputLevel::Normal,
         );
@@ -372,7 +451,7 @@ impl ExtPublishCommand {
             .post(format!("{api}/api/admin/extensions/publish"))
             .bearer_auth(&token)
             .json(&serde_json::json!({
-                "organization_id": org,
+                "organization_id": organization_id,
                 "name": name,
                 "version": version,
                 "release": release,
@@ -430,7 +509,7 @@ impl ExtPublishCommand {
         }
 
         print_success(
-            &format!("Published {name}-{version}; ingest queued."),
+            &format!("Published {name}-{version} to {target_label}; ingest queued."),
             OutputLevel::Normal,
         );
         print_info(
@@ -945,5 +1024,111 @@ mod tests {
         .await
         .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    const ORG: &str = "11111111-1111-1111-1111-111111111111";
+    const OTHER_ORG: &str = "22222222-2222-2222-2222-222222222222";
+
+    fn target(
+        org: Option<&str>,
+        distro_org: Option<&str>,
+        channel: Option<&str>,
+    ) -> Result<PublishTarget> {
+        resolve_publish_target(org, distro_org, "2026", channel)
+    }
+
+    fn refusal(r: Result<PublishTarget>) -> String {
+        r.expect_err("expected a refusal").to_string()
+    }
+
+    #[test]
+    fn publish_target_without_org_or_distro_org_is_a_public_publish() {
+        assert_eq!(
+            target(None, None, Some("edge")).unwrap(),
+            PublishTarget {
+                organization_id: None,
+                channel: "edge".into(),
+                label: "public channel 2026/edge".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn publish_target_with_org_and_plain_channel_is_left_to_the_server() {
+        assert_eq!(
+            target(Some(ORG), None, Some("edge")).unwrap(),
+            PublishTarget {
+                organization_id: Some(ORG.into()),
+                channel: "edge".into(),
+                label: "public channel 2026/edge".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn publish_target_labels_an_orgs_channel_value_private() {
+        let channel = format!("orgs/{ORG}/main");
+        let t = target(Some(ORG), None, Some(&channel)).unwrap();
+        assert_eq!(t.channel, channel);
+        assert_eq!(t.label, format!("private channel 2026/{channel}"));
+    }
+
+    #[test]
+    fn publish_target_without_a_channel_says_what_to_set() {
+        let msg = refusal(target(None, None, None));
+        assert!(msg.contains("no target feed channel"), "{msg}");
+        assert!(msg.contains("AVOCADO_DISTRO_CHANNEL"), "{msg}");
+    }
+
+    #[test]
+    fn publish_target_refuses_an_org_that_differs_from_distro_org() {
+        assert_eq!(
+            refusal(target(Some(OTHER_ORG), Some(ORG), Some("next"))),
+            format!(
+                "publish organization {OTHER_ORG} differs from distro.org {ORG}: pass --org {ORG}, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed"
+            )
+        );
+    }
+
+    #[test]
+    fn publish_target_refuses_distro_org_without_a_private_target() {
+        assert_eq!(
+            refusal(target(Some(ORG), Some(ORG), Some("next"))),
+            format!(
+                "distro.org is set ({ORG}) but no private target was named: channel 'next' would be the public feed. Pass --private-channel <branch> to publish into orgs/{ORG}/<branch>"
+            )
+        );
+    }
+
+    #[test]
+    fn publish_target_distro_org_refusal_asks_for_org_when_none_is_set() {
+        let msg = refusal(target(None, Some(ORG), Some("next")));
+        assert!(
+            msg.contains(&format!("Pass --org {ORG} --private-channel <branch>")),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn publish_target_distro_org_refusal_does_not_need_a_channel() {
+        let msg = refusal(target(Some(ORG), Some(ORG), None));
+        assert!(
+            msg.contains("the plain channel would be the public feed"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn publish_target_org_match_ignores_ascii_case_before_refusing_for_no_target() {
+        // Same organization in another case is not a mismatch; the refusal
+        // that fires is the missing private target.
+        let lower = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
+        let msg = refusal(target(
+            Some(&lower.to_uppercase()),
+            Some(lower),
+            Some("next"),
+        ));
+        assert!(msg.contains("no private target was named"), "{msg}");
+        assert!(!msg.contains("differs"), "{msg}");
     }
 }
