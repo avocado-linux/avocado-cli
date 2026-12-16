@@ -658,3 +658,162 @@ fn a_refused_archive_creates_no_volume_and_leaves_the_project_config_alone() {
         .collect();
     assert!(created.is_empty(), "a volume was created: {created:?}");
 }
+
+#[test]
+fn archive_without_a_project_avocado_directory_still_loads() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[Item::File(
+            "avocado-state/config/avocado.yaml",
+            b"default_target: t\n",
+        )],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(
+        out.status.success(),
+        "load must succeed: {}",
+        combined(&out)
+    );
+    assert!(fx.project().join("avocado.yaml").is_file());
+}
+
+#[test]
+fn unreadable_directory_under_config_avocado_is_refused_and_named() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root reads a mode 000 directory");
+        return;
+    }
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    // The directory entry comes last: its mode applies after the file inside
+    // it was written, so extraction succeeds and the shape check cannot list it.
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::File("avocado-state/config/.avocado/sub/hidden", b"x"),
+            Item::Dir("avocado-state/config/.avocado/sub", 0o000),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert!(
+        combined(&out).contains(".avocado/sub"),
+        "the error must name the directory: {}",
+        combined(&out)
+    );
+    assert!(
+        fs::symlink_metadata(fx.project().join(".avocado/sub")).is_err(),
+        "the refused archive restored part of the tree"
+    );
+}
+
+#[test]
+fn symlink_chain_that_stays_in_the_tree_loads() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::File("avocado-state/config/.avocado/real", b"r"),
+            Item::Symlink("avocado-state/config/.avocado/mid", "real"),
+            Item::Symlink("avocado-state/config/.avocado/top", "mid"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(
+        out.status.success(),
+        "load must succeed: {}",
+        combined(&out)
+    );
+    assert_eq!(
+        fs::read_link(fx.project().join(".avocado/top")).unwrap(),
+        Path::new("mid")
+    );
+}
+
+#[test]
+fn symlink_to_a_link_that_leaves_the_tree_is_refused() {
+    let fx = Fixture::new();
+    let outside = fx.outside_dir();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::Symlink(
+                "avocado-state/config/.avocado/mid",
+                outside.to_str().unwrap(),
+            ),
+            Item::Symlink("avocado-state/config/.avocado/top", "mid"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert!(
+        combined(&out).contains(".avocado/mid"),
+        "the error must name the escaping link: {}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn symlink_that_points_at_its_own_directory_is_refused() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::Dir("avocado-state/config/.avocado/sub", 0o755),
+            Item::Symlink("avocado-state/config/.avocado/sub/self", "."),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert!(
+        combined(&out).contains(".avocado/sub/self"),
+        "the error must name the symlink: {}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn nested_relative_symlink_inside_the_tree_loads() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::Dir("avocado-state/config/.avocado/a", 0o755),
+            Item::Dir("avocado-state/config/.avocado/a/b", 0o755),
+            Item::File("avocado-state/config/.avocado/a/b/file", b"f"),
+            Item::Symlink("avocado-state/config/.avocado/a/link", "b/file"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(
+        out.status.success(),
+        "load must succeed: {}",
+        combined(&out)
+    );
+    let link = fx.project().join(".avocado/a/link");
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("b/file"));
+    assert_eq!(fs::read_to_string(&link).unwrap(), "f");
+}

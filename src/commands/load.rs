@@ -608,7 +608,17 @@ fn check_archive_shape(temp_path: &Path, config_path: &Path) -> Result<()> {
 fn refuse_escaping_symlinks(dir: &Path, root: &Path) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(_) => return Ok(()),
+        // An archive without the tree has nothing to check. Any other failure,
+        // or a missing directory below the top, could be hiding a link.
+        Err(e) if dir == root && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "Cannot read archive directory to check its symlinks: .avocado/{}",
+                    dir.strip_prefix(root).unwrap_or(dir).display()
+                )
+            });
+        }
     };
     for entry in entries {
         let entry = entry?;
