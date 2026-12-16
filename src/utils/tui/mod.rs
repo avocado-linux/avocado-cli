@@ -7,7 +7,6 @@
 //! `print_success` / etc. calls throughout the codebase automatically route
 //! through `renderer.print_above()` instead of writing directly to stderr.
 
-pub mod input_detect;
 pub mod renderer;
 pub mod task_state;
 

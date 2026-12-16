@@ -21,7 +21,7 @@
 //! ```
 //!
 //! Every iterator that walks `runtime.extensions` must funnel through
-//! [`parse_entry`] so a missed call site can never silently drop the new
+//! `parse_entry` so a missed call site can never silently drop the new
 //! map form (`as_str()` returns `None` on a map → the extension
 //! disappears from `ext_deps`, `active_extensions`, etc., with no error).
 //! Centralizing the parse also gives one place to grow new per-extension

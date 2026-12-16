@@ -39,6 +39,10 @@ impl RemoteHost {
             anyhow::bail!("Remote host specification cannot be empty");
         }
 
+        if spec.starts_with('-') {
+            anyhow::bail!("Invalid remote host '{spec}': must not start with '-'");
+        }
+
         if spec.contains('@') {
             let parts: Vec<&str> = spec.splitn(2, '@').collect();
             let user = parts[0].to_string();
@@ -50,6 +54,10 @@ impl RemoteHost {
 
             if host.is_empty() {
                 anyhow::bail!("Hostname cannot be empty in '{spec}'");
+            }
+
+            if host.starts_with('-') {
+                anyhow::bail!("Invalid remote host '{spec}': the hostname must not start with '-'");
             }
 
             Ok(Self {
@@ -140,6 +148,7 @@ impl SshClient {
         args.extend([
             "-o".to_string(),
             "ConnectTimeout=10".to_string(),
+            "--".to_string(),
             self.remote.ssh_target(),
             "echo".to_string(),
             "ok".to_string(),
@@ -230,6 +239,7 @@ impl SshClient {
         args.extend([
             "-o".to_string(),
             "ConnectTimeout=10".to_string(),
+            "--".to_string(),
             self.remote.ssh_target(),
             "test -f ~/.profile && . ~/.profile; test -f ~/.bashrc && . ~/.bashrc; avocado --version 2>/dev/null || echo 'not-installed'".to_string(),
         ]);
@@ -289,7 +299,11 @@ impl SshClient {
         }
 
         let mut args = self.base_ssh_args();
-        args.extend([self.remote.ssh_target(), command.to_string()]);
+        args.extend([
+            "--".to_string(),
+            self.remote.ssh_target(),
+            command.to_string(),
+        ]);
 
         let output = AsyncCommand::new("ssh")
             .args(&args)
@@ -326,7 +340,11 @@ impl SshClient {
         }
 
         let mut args = self.base_ssh_args();
-        args.extend([self.remote.ssh_target(), command.to_string()]);
+        args.extend([
+            "--".to_string(),
+            self.remote.ssh_target(),
+            command.to_string(),
+        ]);
 
         let output = AsyncCommand::new("ssh")
             .args(&args)
@@ -385,7 +403,11 @@ impl SshClient {
         }
 
         let mut args = self.base_ssh_args();
-        args.extend([self.remote.ssh_target(), command.to_string()]);
+        args.extend([
+            "--".to_string(),
+            self.remote.ssh_target(),
+            command.to_string(),
+        ]);
 
         let mut child = AsyncCommand::new("ssh")
             .args(&args)
@@ -457,6 +479,7 @@ impl SshClient {
 
         args.extend([
             "-tt".to_string(), // Force pseudo-terminal allocation (double -t for forced allocation)
+            "--".to_string(),
             self.remote.ssh_target(),
             command.to_string(),
         ]);
@@ -499,6 +522,7 @@ impl SshClient {
         args.extend([
             "-o".to_string(),
             "ConnectTimeout=10".to_string(),
+            "--".to_string(),
             self.remote.ssh_target(),
             "uname -m".to_string(),
         ]);
@@ -579,6 +603,7 @@ impl SshControlMaster {
                 &format!("ControlPath={}", control_path.display()),
                 "-o",
                 "ControlPersist=yes",
+                "--",
                 &remote.ssh_target(),
             ])
             .stdout(Stdio::null())
@@ -639,6 +664,7 @@ impl SshControlMaster {
                 &format!("ControlPath={}", self.control_path.display()),
                 "-O",
                 "exit",
+                "--",
                 &self.remote.ssh_target(),
             ])
             .output()
@@ -905,6 +931,7 @@ impl SshTunnel {
                 "-N", // Don't execute a remote command
                 "-R",
                 &format!("{}:{}", remote_socket, local_socket.display()),
+                "--",
                 &remote.ssh_target(),
             ])
             .stdout(Stdio::null())
@@ -1020,6 +1047,7 @@ pub async fn get_local_ip_for_remote(remote_host: &str) -> Result<IpAddr> {
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=5",
+            "--",
             remote_host,
             "echo $SSH_CLIENT | cut -d' ' -f1",
         ])

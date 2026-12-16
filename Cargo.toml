@@ -2,6 +2,8 @@
 name = "avocado-cli"
 version = "1.2.0"
 edition = "2021"
+rust-version = "1.94"
+publish = false
 description = "CLI for Avocado OS"
 authors = ["Avocado"]
 license = "Apache-2.0"
@@ -86,7 +88,6 @@ blake3 = "1.5"
 chrono = { version = "0.4", features = ["serde"] }
 cryptoki = "0.12"
 rpassword = "7.3"
-tough = { version = "0.22", default-features = false }
 semver = "1"
 crossterm = "0.29"
 num_cpus = "1.16"
@@ -126,5 +127,5 @@ windows-sys = { version = "0.61", features = [
 # injected deterministically - a truncated real HTTP body just makes the server
 # wait for bytes that never arrive.
 tower = { version = "0.5", features = ["util"] }
-tokio-test = "0.4"
 serial_test = "3.0"
+tough = { version = "0.22", default-features = false }
