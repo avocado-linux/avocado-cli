@@ -1,0 +1,19 @@
+# cargo-audit config. cargo-audit ignore entries carry no reason field, so
+# each id has a comment with the reason and a review-by date. deny.toml holds
+# the same exceptions for cargo-deny; keep the two in step.
+[advisories]
+ignore = [
+    # chrono unmaintained: used for timestamps in build and CLI output; no
+    # exploitable flaw described. Replacing it is its own change.
+    # Review by 2027-06-01.
+    "RUSTSEC-2026-0543",
+    # unsafe-libyaml unmaintained: arrives through serde_yaml, which parses
+    # avocado.yaml. No known exploitable flaw; ends with a serde_yaml
+    # replacement. Review by 2027-06-01.
+    "RUSTSEC-2024-0449",
+    # scc unsound (Array::insert double-free if a compare function panics):
+    # reached only through the serial_test dev-dependency, never in the
+    # release binary. Ends when serial_test moves to a fixed scc.
+    # Review by 2027-06-01.
+    "RUSTSEC-2026-0205",
+]

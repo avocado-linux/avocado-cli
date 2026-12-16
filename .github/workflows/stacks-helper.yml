@@ -38,7 +38,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Build
         run: docker build -f crates/avocado-stacks/Dockerfile.helper -t "$IMAGE:${{ github.sha }}-${{ matrix.arch }}" crates/avocado-stacks
       - name: Smoke test

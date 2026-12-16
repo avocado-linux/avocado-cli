@@ -168,7 +168,7 @@ pub const SYSROOT_POST_INSTALL: &str = "kernel-module-deps-1";
 /// Input hashes that determine if a stamp is stale
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StampInputs {
-    /// Hash of the relevant config section (e.g., sdk.dependencies, ext.<name>.dependencies)
+    /// Hash of the relevant config section (e.g., sdk.dependencies, ext.`<name>`.dependencies)
     pub config_hash: String,
     /// Hash of the declared package list from config
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -663,14 +663,14 @@ impl StampRequirement {
         Self::new(StampCommand::Build, StampComponent::Runtime, Some(name))
     }
 
-    /// Runtime sign requirement (used in tests and for API completeness)
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Runtime sign requirement (used in tests)
+    #[cfg(test)]
     pub fn runtime_sign(name: &str) -> Self {
         Self::new(StampCommand::Sign, StampComponent::Runtime, Some(name))
     }
 
-    /// Runtime provision requirement (used in tests and for API completeness)
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Runtime provision requirement (used in tests)
+    #[cfg(test)]
     pub fn runtime_provision(name: &str) -> Self {
         Self::new(StampCommand::Provision, StampComponent::Runtime, Some(name))
     }
@@ -775,7 +775,7 @@ impl StampRequirement {
     ///
     /// For SDK stamps with a specific host architecture (from --runs-on), the fix
     /// command will suggest running on the remote to install the SDK for that arch.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn fix_command(&self) -> String {
         self.fix_command_with_remote(None)
     }
@@ -841,12 +841,8 @@ impl fmt::Display for StampRequirement {
 pub enum StampStatus {
     /// Stamp exists and is current (stamp data available for future caching/logging)
     Current(#[allow(unused)] Stamp),
-    /// Stamp exists but is stale (inputs changed) - stamp data for future caching
-    Stale {
-        #[allow(unused)]
-        stamp: Stamp,
-        reason: String,
-    },
+    /// Stamp exists but is stale (inputs changed)
+    Stale { reason: String },
     /// Stamp does not exist
     Missing,
     /// Stamp exists but its JSON does not parse. Kept apart from `Missing`
@@ -1165,7 +1161,7 @@ impl StampValidationError {
         serde_json::json!({ "event": "error", "message": self.to_string() })
     }
 
-    /// Print the error with formatted [ERROR]/[INFO] tags matching CLI output style,
+    /// Print the error with formatted `[ERROR]`/`[INFO]` tags matching CLI output style,
     /// then exit with a non-zero status code.
     pub fn print_and_exit(&self) -> ! {
         use crate::utils::output::{print_error, print_info, print_warning, OutputLevel};
@@ -1766,7 +1762,7 @@ pub fn compute_compile_deps_input_hash(
 ///
 /// - the `sdk.compile.<section>` node itself
 /// - the bytes of `script`, the compile script that runs (resolved for the
-///   target), found the way [`fold_package_scripts`] finds it
+///   target), found the way `fold_package_scripts` finds it
 /// - the `package_files` tree and `source` of every extension in `exts`. The
 ///   lists are the only declared record of the sources a compile script reads
 ///   (see [`sdk_compile_inputs_are_complete`])
@@ -1940,7 +1936,7 @@ fn compile_script_root<'a>(
 }
 
 /// Digest of the lockfile pins of one sysroot of `target`, the same digest the
-/// sysroot install stamps record ([`package_list_hash`]). The SDK and
+/// sysroot install stamps record (`package_list_hash`). The SDK and
 /// compile-deps stamps hash only config, so a re-pin moves neither of them.
 /// A compile section folds this instead, so it runs again against the new
 /// toolchain or libraries.
@@ -2423,6 +2419,9 @@ fn default_post_install(section: &str) -> Option<&'static [&'static str]> {
 ///   invalidates (over-invalidation is the safe side).
 /// - `<section>.post_install` — by content, so an in-place edit invalidates.
 ///   Absent folds nothing, as the install hash does.
+/// - `rootfs.format_revision` — rootfs only: what the build script writes
+///   into the image, which no config input shows. Bumped when the script
+///   changes the image bytes, so a cached older image is rebuilt once.
 /// - `permissions` — the bodies behind `<section>.permissions: <name>` refs.
 /// - `source_date_epoch` — `mkfs.erofs -T` and the cpio mtime normalization.
 /// - `sdk.image` — the container whose mkfs/cpio/zstd produce the bytes.
@@ -2501,6 +2500,14 @@ fn sysroot_image_hash_data(
                     .iter()
                     .map(|s| serde_yaml::Value::String(s.to_string()))
                     .collect(),
+            ),
+        );
+    }
+    if section == "rootfs" {
+        hash_data.insert(
+            serde_yaml::Value::String("rootfs.format_revision".to_string()),
+            serde_yaml::Value::Number(
+                crate::commands::rootfs::image::ROOTFS_IMAGE_FORMAT_REVISION.into(),
             ),
         );
     }
@@ -3973,23 +3980,6 @@ pub fn validate_stamps_parsed(
     validation
 }
 
-/// Generate shell script to compute package list hash
-/// (For future caching/staleness detection based on installed packages)
-#[allow(unused)]
-pub fn generate_package_hash_script(installroot: &str) -> String {
-    format!(
-        r#"rpm --root={installroot} -qa --queryformat '%{{NAME}}-%{{VERSION}}-%{{RELEASE}}\n' 2>/dev/null | LC_ALL=C sort | sha256sum | cut -d' ' -f1"#
-    )
-}
-
-/// Generate shell script to check if stamp exists
-/// (For future quick existence checks without reading full content)
-#[allow(unused)]
-pub fn generate_stamp_exists_script(req: &StampRequirement) -> String {
-    let stamp_path = req.relative_path();
-    format!(r#"test -f "$AVOCADO_PREFIX/.stamps/{stamp_path}""#)
-}
-
 use crate::utils::config::RuntimeExtDep;
 
 /// Resolve required stamps for a command based on component type and dependencies
@@ -4192,7 +4182,7 @@ pub fn validate_stamp(
                             } else {
                                 "config hash mismatch".to_string()
                             };
-                            StampStatus::Stale { stamp, reason }
+                            StampStatus::Stale { reason }
                         }
                     } else {
                         // No inputs to check, assume current
@@ -9095,6 +9085,58 @@ rootfs:
         std::fs::write(tmp.path().join("post.sh"), "true\n").unwrap();
         let scripted = data("rootfs", "post_install: post.sh\n", tmp.path());
         assert!(folded(&scripted, "rootfs.default_post_install").is_none());
+    }
+
+    /// A rootfs image built before the format revision joined the inputs
+    /// still holds the per-build `AVOCADO_RUNTIME_VERSION` line. Its stamp was
+    /// written over inputs without the revision, so a build on a volume that
+    /// holds it must rebuild the image once instead of reusing it.
+    #[test]
+    fn rootfs_image_stamped_before_format_revision_is_rebuilt() {
+        let cfg = serde_yaml::Value::Mapping(Default::default());
+        let node: serde_yaml::Value = serde_yaml::from_str("filesystem: erofs\n").unwrap();
+        let root = Path::new(".");
+        let data = |section: &str| {
+            sysroot_image_hash_data(section, &node, "sha256:aa", &cfg, Some("dev"), root).unwrap()
+        };
+        let inputs_of = |m: serde_yaml::Mapping| {
+            StampInputs::new(compute_config_hash(&serde_yaml::Value::Mapping(m)).unwrap())
+        };
+        let batch_for = |stamp: &Stamp, req: &StampRequirement| {
+            format!(
+                "{}:::{}\n",
+                req.relative_path(),
+                serde_json::to_string(stamp).unwrap()
+            )
+        };
+
+        let mut old = data("rootfs");
+        assert!(
+            old.remove("rootfs.format_revision").is_some(),
+            "the rootfs inputs carry a format revision"
+        );
+        let req = StampRequirement::rootfs_image("dev");
+        let old_stamp =
+            Stamp::rootfs_image("dev", "qemux86-64", inputs_of(old), StampOutputs::default());
+        let current = inputs_of(data("rootfs"));
+        assert!(
+            !own_stamp_is_current(&batch_for(&old_stamp, &req), &req, &current),
+            "an image stamped before the revision must not be reused"
+        );
+
+        let new_stamp = Stamp::rootfs_image(
+            "dev",
+            "qemux86-64",
+            current.clone(),
+            StampOutputs::default(),
+        );
+        assert!(
+            own_stamp_is_current(&batch_for(&new_stamp, &req), &req, &current),
+            "an image stamped with the revision is still reused"
+        );
+
+        // Only the rootfs image changed format; the initramfs keeps its stamps.
+        assert!(data("initramfs").get("initramfs.format_revision").is_none());
     }
 
     /// The standalone-command shape: empty config, no runtime.

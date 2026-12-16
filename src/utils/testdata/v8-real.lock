@@ -1,0 +1,26 @@
+{
+  "targets": {
+    "qemux86-64": {
+      "feeds": [
+        {
+          "name": "avocado",
+          "position": 10,
+          "url": "https://repo.avocadolinux.org/2026/edge/snapshots/234"
+        },
+        {
+          "name": "acme",
+          "position": 20,
+          "url": "connect://0190a0b1-0000-7000-8000-00000000c0de/2026/orgs/0190a0b1-0000-7000-8000-00000000c0de/main/target/qemux86-64"
+        }
+      ],
+      "repo-snapshot": {
+        "channel": "edge",
+        "created": "2026-11-19T01:04:13Z",
+        "release": "2026",
+        "repo_url": "https://repo.avocadolinux.org",
+        "snapshot": "234"
+      }
+    }
+  },
+  "version": 8
+}

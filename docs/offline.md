@@ -40,6 +40,45 @@ feed URL than the config now names, `--offline` behaves as an online run does:
 it warns that the pin does not match and continues on the configured release
 unpinned, rather than failing.
 
+## An org feed's pin
+
+A private `org:` feed is pinned in the lock under `feed-snapshots.<name>`,
+separately from the distro pin above. `--offline` never reads a feed's snapshot
+pointer and never writes that pin; it uses the one the lock holds. A feed with
+no recorded pin is not pinned offline, so run an install online once to record
+it. A feed that needs a token still fails under `--offline`, as the next section
+says.
+
+A feed is pinned by the first command whose stage reads it. A feed scoped with
+`stages: [rootfs]` is not pinned, minted for or asked about by `avocado ext fetch`.
+
+`avocado ext fetch --locked` never records a pin either: an `org:` feed with no
+pin in `avocado.lock` is an error that names the feed and says that
+`avocado install` records one. A feed that has a pin is
+used as it is, with no request for its pointer. A pin that no longer matches
+the feed is an error under `--locked`.
+
+Editing a feed's `release:` or `channel:` in `avocado.yaml` pins that feed again
+from the new channel's pointer and prints a `Re-pinned` line with the old and
+new snapshot; other feeds' pins are untouched. The package versions the lock
+resolved from the old channel stay locked, and the line says so. When the new
+snapshot does not carry a locked version, an install into an empty sysroot,
+such as a new checkout, fails with `No match for argument`. `avocado update`
+drops every package, kernel and feed pin of the target, including the other
+feeds' pins, and moves the distro snapshot; the next install resolves and locks
+the versions again. A changed org or feed host is an error that names the
+field, because a snapshot id from another deployment or tenant is not
+comparable. Run `avocado update`, then `avocado install`: update drops every
+pin of the target, not just that feed's, and re-resolves every package of it,
+and install pins the feed again.
+
+A pinned project sees a newly published extension after the render that
+publishes it moves the channel's pointer and `avocado update` is run. In a
+channel that has a distro build, the publish queues a full bundle render that
+moves the pointer, so the extension appears when that render finishes, not
+instantly. In an extension-only channel the extension render moves the pointer
+itself.
+
 ## Commands that need the network
 
 - `avocado update` looks up the channel's latest snapshot, so it fails under

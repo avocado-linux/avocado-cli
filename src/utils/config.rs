@@ -673,74 +673,6 @@ impl ComposedConfig {
             .map(|s| s.as_str())
             .unwrap_or(&self.config_path)
     }
-
-    /// Resolve a path relative to an extension's source directory.
-    ///
-    /// For extensions from remote/external sources, paths are resolved relative to
-    /// that extension's src_dir (or config directory if src_dir is not specified).
-    /// For extensions from the main config, paths resolve relative to the main src_dir.
-    ///
-    /// # Arguments
-    /// * `ext_name` - The name of the extension
-    /// * `path` - The path to resolve (may be relative or absolute)
-    ///
-    /// # Returns
-    /// The resolved absolute path
-    #[allow(dead_code)]
-    pub fn resolve_path_for_extension(&self, ext_name: &str, path: &str) -> PathBuf {
-        let target_path = Path::new(path);
-
-        // If it's already absolute, return as-is
-        if target_path.is_absolute() {
-            return target_path.to_path_buf();
-        }
-
-        // Get the source config path for this extension
-        let source_config = self.get_extension_source_config(ext_name);
-        let source_config_path = Path::new(source_config);
-
-        // Try to load the source config to get its src_dir
-        // This handles the case where the extension's config has its own src_dir
-        if let Ok(content) = fs::read_to_string(source_config_path) {
-            if let Ok(parsed) = Config::parse_config_value(source_config, &content) {
-                if let Ok(ext_config) = serde_yaml::from_value::<Config>(parsed) {
-                    // Use the extension's resolved src_dir
-                    if let Some(src_dir) = ext_config.get_resolved_src_dir(source_config) {
-                        return src_dir.join(target_path);
-                    }
-                }
-            }
-        }
-
-        // Fallback: resolve relative to the source config's directory
-        let config_dir = config_file_dir(source_config_path);
-        config_dir.join(target_path)
-    }
-
-    /// Get the src_dir for an extension.
-    ///
-    /// Returns the src_dir from the extension's source config, or the directory
-    /// containing that config file if src_dir is not specified.
-    #[allow(dead_code)]
-    pub fn get_extension_src_dir(&self, ext_name: &str) -> PathBuf {
-        let source_config = self.get_extension_source_config(ext_name);
-        let source_config_path = Path::new(source_config);
-        let config_dir = config_file_dir(source_config_path);
-
-        // Try to load the source config to get its src_dir
-        if let Ok(content) = fs::read_to_string(source_config_path) {
-            if let Ok(parsed) = Config::parse_config_value(source_config, &content) {
-                if let Ok(ext_config) = serde_yaml::from_value::<Config>(parsed) {
-                    if let Some(src_dir) = ext_config.get_resolved_src_dir(source_config) {
-                        return src_dir;
-                    }
-                }
-            }
-        }
-
-        // Fallback: use the config directory
-        config_dir.to_path_buf()
-    }
 }
 
 /// Configuration error type
@@ -748,9 +680,6 @@ impl ComposedConfig {
 pub enum ConfigError {
     #[error("Configuration file '{0}' not found")]
     FileNotFound(String),
-    #[error("Failed to parse configuration: {0}")]
-    #[allow(dead_code)]
-    ParseError(String),
     #[error("Validation error: {0}")]
     ValidationError(String),
     #[error("IO error: {0}")]
@@ -1384,7 +1313,7 @@ pub struct ImageConfig {
     ///     type: kab               # "kab" wraps the produced image with
     ///                             # kabtool; absent / "raw" keeps the
     ///                             # raw artifact.
-    ///     args: "-b -t kos.layer.basefs -v <ver> --tag <target>"
+    ///     args: `"-b -t kos.layer.basefs -v <ver> --tag <target>"`
     /// Read dynamically via `get_ext_image_type` / `get_ext_image_args`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<serde_yaml::Value>,
@@ -1482,7 +1411,7 @@ pub struct RubiconConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub analyzer: BTreeMap<String, RubiconBus>,
     /// What this CLI can't read, set aside at load (see
-    /// [`set_aside_unknown_rubicon`]): `rubicon.run.<name>` or
+    /// `set_aside_unknown_rubicon`): `rubicon.run.<name>` or
     /// `provision.<profile>.rubicon` → the step or key it doesn't know.
     /// Using one fails; loading a config that merely has one doesn't.
     #[serde(skip)]
@@ -2598,7 +2527,7 @@ impl Config {
 
     /// Resolve a runtime's `rootfs:` field to a concrete [`ImageConfig`].
     /// See [`Self::resolve_runtime_kernel`] for ref semantics.
-    #[allow(dead_code)] // Consumed by per-runtime layout work (Phase 1+).
+    #[cfg(test)]
     pub fn resolve_runtime_rootfs(&self, runtime_name: &str) -> Option<&ImageConfig> {
         let rt = self.runtimes.as_ref()?.get(runtime_name)?;
         match rt.rootfs.as_ref()? {
@@ -2635,9 +2564,9 @@ impl Config {
     /// Get merged configuration for any section type with target-specific overrides.
     ///
     /// This function implements the hierarchical merging pattern:
-    /// - Base section: [section_name]
-    /// - Target-specific: [section_name.<target>]
-    /// - For named sections: [section_type.name] + [section_type.name.<target>]
+    /// - Base section: `[section_name]`
+    /// - Target-specific: `[section_name.<target>]`
+    /// - For named sections: `[section_type.name]` + `[section_type.name.<target>]`
     ///
     /// # Arguments
     /// * `section_path` - The base section path (e.g., "sdk", "runtimes.prod", "extensions.avocado-dev")
@@ -4216,22 +4145,6 @@ impl Config {
         Some(current)
     }
 
-    /// Filter out target-specific subsections from a YAML value
-    #[allow(dead_code)] // Helper for merging system
-    fn filter_target_subsections(
-        &self,
-        mut value: serde_yaml::Value,
-        supported_targets: &[String],
-    ) -> serde_yaml::Value {
-        if let serde_yaml::Value::Mapping(ref mut map) = value {
-            // Remove any keys that match supported targets
-            for target in supported_targets {
-                map.remove(serde_yaml::Value::String(target.clone()));
-            }
-        }
-        value
-    }
-
     /// Merge two YAML values with the target value taking precedence
     #[allow(dead_code)] // Helper for merging system
     #[allow(clippy::only_used_in_recursion)] // Recursive merge function needs self parameter
@@ -4703,7 +4616,7 @@ impl Config {
     }
 
     /// Get merged provision configuration for a specific profile and target
-    #[allow(dead_code)] // Future API for command integration
+    #[cfg(test)]
     pub fn get_merged_provision_config(
         &self,
         profile_name: &str,
@@ -4792,7 +4705,7 @@ impl Config {
     /// Get merged section for nested paths (e.g., "extensions.name.packages", "runtimes.name.packages")
     /// For target-specific overrides, the target is inserted between base_path and nested_path:
     /// Base: [extensions.name.packages] + Target: [extensions.name.<target>.packages]
-    #[allow(dead_code)] // Future API for command integration
+    #[cfg(test)]
     pub fn get_merged_nested_section(
         &self,
         base_path: &str,
@@ -5364,7 +5277,7 @@ impl Config {
     ///
     /// The typed field above is the base document, so a `target-<name>`
     /// override of `var.hardware` is invisible to it. `var.encrypt` right next
-    /// to it is read through the resolved value (see [`var_encrypt_runtimes`]),
+    /// to it is read through the resolved value (see `var_encrypt_runtimes`),
     /// so reading this one unresolved silently drops a per-target `caam` and
     /// builds an initramfs that degrades to `auto` instead of failing closed.
     pub fn get_runtime_var_hardware_for_target(
@@ -5412,7 +5325,7 @@ impl Config {
 
     /// Load configuration from a YAML string
     /// Used primarily in tests
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn load_from_str(content: &str) -> Result<Self> {
         serde_yaml::from_str::<Config>(content)
             .with_context(|| "Failed to parse YAML configuration")
@@ -5564,7 +5477,8 @@ impl Config {
 /// be different bytes purely because the list was reordered.
 ///
 /// Failures here are reported and not fatal: a build should not stop because a
-/// provenance record could not be written.
+/// provenance record could not be written. A command that must not write the
+/// lock (`ext fetch --locked`) does not call this at all.
 fn record_feed_set_in_lock(
     target: &str,
     set: Option<&crate::utils::feeds::ResolvedFeedSet>,
@@ -5587,23 +5501,35 @@ fn record_feed_set_in_lock(
     };
     let previous = lock.get_feeds(target);
     let recorded = lock.has_feed_record(target);
+    // A pin names a feed of this set. One that left it (removed, renamed, scoped
+    // to another target) is dropped, which is the only place that happens: the
+    // pin step only adds.
+    let live: Vec<&str> = set
+        .map(|s| s.org_feeds().into_iter().map(|f| f.name).collect())
+        .unwrap_or_default();
+    let stale_pins = lock.targets.get(target).is_some_and(|t| {
+        t.feed_snapshots
+            .keys()
+            .any(|feed| !live.contains(&feed.as_str()))
+    });
     // A project with no named feeds and no record should not gain an empty
     // `feeds` key it will never use; there is nothing to clear.
-    if set.is_none() && !recorded {
+    if set.is_none() && !recorded && !stale_pins {
         return;
     }
     // And nothing to write when the lock already says exactly this. Comparing
     // the record's presence against `set.is_some()` was wrong: `set_feeds`
     // always writes `Some(..)`, so on the no-feeds path that test never
     // matched and every invocation re-saved the lock.
-    if recorded && previous == locked.as_slice() {
+    if recorded && previous == locked.as_slice() && !stale_pins {
         return;
     }
     // Reported whenever a record existed before, empty or not. Gating on
     // `!previous.is_empty()` stayed silent when a target that had resolved no
     // feeds started resolving some — which is a change, and the message exists
-    // for exactly the changes a user would not otherwise notice.
-    if recorded {
+    // for exactly the changes a user would not otherwise notice. Not when only a
+    // stale pin is being dropped: the feed set itself did not change then.
+    if recorded && previous != locked.as_slice() {
         // A recorded value nobody reads is only half a record. The reason to write
         // it down is that reordering feeds silently changes which artifact a name
         // and version resolve to, and that is the change a user would not notice.
@@ -5652,7 +5578,10 @@ fn record_feed_set_in_lock(
         }
         crate::utils::output::print_info(&message, crate::utils::output::OutputLevel::Normal);
     }
-    lock.set_feeds(target, locked);
+    lock.retain_feed_snapshots(target, &live);
+    if set.is_some() || recorded {
+        lock.set_feeds(target, locked);
+    }
     if let Err(e) = lock.save(project_root) {
         crate::utils::output::print_info(
             &format!("could not record the feed set in the lock: {e}"),
@@ -5707,6 +5636,48 @@ type FeedCell = std::sync::Arc<tokio::sync::OnceCell<std::sync::Arc<InvocationFe
 
 static INVOCATION_FEEDS: std::sync::OnceLock<tokio::sync::Mutex<HashMap<String, FeedCell>>> =
     std::sync::OnceLock::new();
+
+/// The org feeds already pinned in this invocation, per project and target. The
+/// inner lock is held across a pin pass, so concurrent stages take turns: the
+/// second finds what the first pinned and reads no pointer of its own, and only
+/// one of them rewrites the lock at a time.
+type PinnedFeeds = std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>;
+
+static ORG_PINS: std::sync::OnceLock<tokio::sync::Mutex<HashMap<(PathBuf, String), PinnedFeeds>>> =
+    std::sync::OnceLock::new();
+
+/// Pin the org feeds `stage` reads in the lock, each once per project and
+/// target per invocation. A feed no stage of this command reads is never pinned
+/// (nor minted for) by it. A failure is not recorded, so the next caller tries
+/// again, but a failed pin ends the command anyway.
+async fn pin_org_feeds_once(
+    set: &crate::utils::feeds::ResolvedFeedSet,
+    project_root: &Path,
+    locked: bool,
+    stage: crate::utils::feeds::FeedStage,
+) -> Result<()> {
+    let map = ORG_PINS.get_or_init(Default::default);
+    let pinned = {
+        let mut guard = map.lock().await;
+        guard
+            .entry((project_root.to_path_buf(), set.target.clone()))
+            .or_default()
+            .clone()
+    };
+    let mut pinned = pinned.lock().await;
+    let todo: Vec<String> = set
+        .org_feeds_for(stage)
+        .into_iter()
+        .map(|f| f.name.to_string())
+        .filter(|name| !pinned.contains(name))
+        .collect();
+    if todo.is_empty() {
+        return Ok(());
+    }
+    crate::utils::snapshot::pin_org_feeds(set, project_root, locked, Some(&todo)).await?;
+    pinned.extend(todo);
+    Ok(())
+}
 
 /// Feeds dirs are named `avocado-feeds-<pid>-<random>`, so a later run can tell
 /// which ones a dead process left behind.
@@ -5779,6 +5750,7 @@ async fn invocation_feeds(
     set: crate::utils::feeds::ResolvedFeedSet,
     project_root: &Path,
     client: &reqwest::Client,
+    locked: bool,
 ) -> Result<std::sync::Arc<InvocationFeeds>> {
     // The map lock is released before the mint starts; it is held only long enough
     // to hand out this target's cell. The single-mint guarantee comes from the
@@ -5803,7 +5775,9 @@ async fn invocation_feeds(
         // whichever command is running. Doing it in each install command missed
         // every other path, which is how the first attempt recorded nothing for a
         // `sdk install`.
-        record_feed_set_in_lock(target, Some(&set), project_root);
+        if !locked {
+            record_feed_set_in_lock(target, Some(&set), project_root);
+        }
         // No minting here: it is per stage, and this cell is per target.
         let parent = feeds_dir_parent(crate::utils::container::vm_workspace().as_deref());
         std::fs::create_dir_all(&parent)
@@ -5987,6 +5961,21 @@ impl Config {
         stage: crate::utils::feeds::FeedStage,
         config_path: &str,
     ) -> Result<Option<crate::utils::feeds::FeedMaterialization>> {
+        self.materialize_feeds_for(target, stage, config_path, false)
+            .await
+    }
+
+    /// [`Self::materialize_feeds`] for a command that must not write the lock
+    /// (`ext fetch --locked`). With `locked`, an org feed that has no recorded
+    /// pin is an error and no pointer is read, and nothing is written to the
+    /// lock: not a pin, not the drop of a stale pin, not the feed record.
+    pub async fn materialize_feeds_for(
+        &self,
+        target: &str,
+        stage: crate::utils::feeds::FeedStage,
+        config_path: &str,
+        locked: bool,
+    ) -> Result<Option<crate::utils::feeds::FeedMaterialization>> {
         // `path:` feeds resolve against project_root, like every other relative
         // path in the config; the canonical document goes under <config_dir>/.avocado/.
         // Both the resolved feeds and the canonical document key off project_root,
@@ -5996,7 +5985,7 @@ impl Config {
         // file while the rest of its build state sits somewhere else.
         let project_root = self.project_root(config_path);
         let container_args = self.feed_container_args(target, config_path);
-        let Some(set) = crate::utils::feeds::ResolvedFeedSet::resolve_with_container_args(
+        let Some(mut set) = crate::utils::feeds::ResolvedFeedSet::resolve_with_container_args(
             self,
             target,
             &project_root,
@@ -6007,18 +5996,43 @@ impl Config {
             // No named feeds. Still a fact worth recording, because it is the fact
             // that removes a set the lock may still be carrying from a config that
             // used to declare one.
-            record_empty_feed_set_once(target, &project_root);
+            if !locked {
+                record_empty_feed_set_once(target, &project_root);
+            }
             return Ok(None);
         };
+        // An org feed is read from the snapshot the lock pins for it, so the pin is
+        // recorded before anything below describes or reads the set. Whichever
+        // concurrent stage got here first wrote it; resolving again picks it up in
+        // every one of them, and the first set adopted is then the pinned one.
+        if !set.org_feeds_for(stage).is_empty() {
+            pin_org_feeds_once(&set, &project_root, locked, stage).await?;
+            set = crate::utils::feeds::ResolvedFeedSet::resolve_with_container_args(
+                self,
+                target,
+                &project_root,
+                None,
+                &container_args,
+            )?
+            .ok_or_else(|| {
+                anyhow::anyhow!("internal error: the feed set vanished after pinning its org feeds")
+            })?;
+        }
         // The canonical document and the lock record are both written inside
         // `invocation_feeds`, before the mint, so they record what the build
         // depended on (`connect:<org>`) and never the short-lived token or the
         // host it was served from today.
         let client = crate::utils::snapshot::build_client(self)?;
-        let shared = invocation_feeds(target, set, &project_root, &client).await?;
+        let fresh = set.clone();
+        let shared = invocation_feeds(target, set, &project_root, &client, locked).await?;
         // Mint inside the lock: two stages starting at once must not both mint the
         // same feed, and the second must see the first one's token.
         let mut guard = shared.set.lock().await;
+        // The first stage of the invocation decided the adopted set. A feed it did
+        // not read is still unpinned there, and this stage may have pinned it.
+        if guard.adopt_pins_from(&fresh) {
+            guard.write_canonical(&project_root)?;
+        }
         guard.resolve_connect_credentials(stage).await?;
         Ok(Some(guard.materialize_in(stage, &shared.root)?))
     }
@@ -6141,10 +6155,25 @@ impl Config {
         })
     }
 
+    /// Publish writes an organization UUID into the channel path in lowercase and feed
+    /// paths are case-sensitive, so a UUID written in uppercase would be read from a
+    /// directory nothing was published to. A slug is left as typed.
+    pub fn validate_org_uuid_case(org: &str, subject: &str) -> Result<()> {
+        let lower = org.to_ascii_lowercase();
+        if org.len() == 36 && org != lower && uuid::Uuid::parse_str(org).is_ok() {
+            anyhow::bail!(
+                "{subject}: '{org}' is an organization UUID and must be written in lowercase \
+                 ('{lower}'): the published feed path uses the lowercase form"
+            );
+        }
+        Ok(())
+    }
+
     /// `distro.org` is interpolated into the feed path, the token-mint URL and
     /// the generated dnf configuration, so it must be one URL-safe segment.
     pub fn validate_distro_org(&self) -> Result<()> {
         if let Some(org) = self.get_distro_org() {
+            Self::validate_org_uuid_case(&org, "distro.org")?;
             let ok = org.starts_with(|c: char| c.is_ascii_alphanumeric())
                 && org
                     .chars()
@@ -6380,7 +6409,7 @@ impl Config {
     }
 
     /// Get signing keys mapping (name -> keyid or global name)
-    #[allow(dead_code)] // Public API for future use
+    #[cfg(test)]
     pub fn get_signing_keys(&self) -> Option<&HashMap<String, String>> {
         self.signing_keys.as_ref()
     }
@@ -6396,7 +6425,7 @@ impl Config {
     }
 
     /// Get all signing key names
-    #[allow(dead_code)] // Public API for future use
+    #[cfg(test)]
     pub fn get_signing_key_names(&self) -> Vec<String> {
         self.signing_keys
             .as_ref()
@@ -7090,29 +7119,6 @@ impl Config {
         self.get_extensions_dir(config_path, target).join(ext_name)
     }
 
-    /// Get the container path expression for extensions directory
-    ///
-    /// Returns: `$AVOCADO_PREFIX/includes`
-    #[allow(dead_code)]
-    pub fn get_extensions_container_path() -> &'static str {
-        "$AVOCADO_PREFIX/includes"
-    }
-
-    /// Check if a remote extension is already installed
-    #[allow(dead_code)]
-    pub fn is_remote_extension_installed(
-        &self,
-        config_path: &str,
-        ext_name: &str,
-        target: &str,
-    ) -> bool {
-        let install_path = self.get_extension_install_path(config_path, ext_name, target);
-        // Check if the directory exists and contains an avocado.yaml
-        install_path.exists()
-            && (install_path.join("avocado.yaml").exists()
-                || install_path.join("avocado.yml").exists())
-    }
-
     /// Find an extension in the full dependency tree (local and external)
     /// This is a comprehensive search that looks through all runtime dependencies
     /// and their transitive extension dependencies
@@ -7461,7 +7467,7 @@ impl Config {
     /// Check if there are any compile sections defined (regardless of whether they have dependencies)
     ///
     /// This is used to determine if the target-sysroot should be installed.
-    /// The target-sysroot is needed whenever there's any sdk.compile.<name> section,
+    /// The target-sysroot is needed whenever there's any `sdk.compile.<name>` section,
     /// even if it doesn't define any dependencies.
     pub fn has_compile_sections(&self) -> bool {
         if let Some(sdk) = &self.sdk {
@@ -7810,6 +7816,7 @@ impl Config {
 
     /// Get target from configuration
     /// Returns the target if there's exactly one runtime configuration
+    #[cfg(test)]
     pub fn get_target(&self) -> Option<String> {
         let runtime = self.runtimes.as_ref()?;
 
@@ -7862,7 +7869,7 @@ impl Config {
 
     /// Get merged SDK configuration for a specific target.
     ///
-    /// This merges the base [sdk] section with the target-specific [sdk.<target>] section,
+    /// This merges the base `[sdk]` section with the target-specific `[sdk.<target>]` section,
     /// where target-specific values override base values.
     ///
     /// # Arguments
@@ -7917,7 +7924,7 @@ impl Config {
     ///
     /// # Returns
     /// Merged dependencies map or None if no dependencies are defined
-    #[allow(dead_code)] // Future API for other SDK commands
+    #[cfg(test)]
     pub fn get_merged_sdk_dependencies(
         &self,
         target: &str,
@@ -8176,7 +8183,7 @@ fn scope_contains(targets: Option<Vec<&str>>, target_key: Option<&str>, target: 
     }
 }
 
-/// [`scope_contains`] for the typed runtime config.
+/// `scope_contains` for the typed runtime config.
 pub fn runtime_in_scope(runtime: &RuntimeConfig, target: &str) -> bool {
     scope_contains(
         runtime
@@ -8188,7 +8195,7 @@ pub fn runtime_in_scope(runtime: &RuntimeConfig, target: &str) -> bool {
     )
 }
 
-/// [`scope_contains`] for a runtime node in the composed YAML.
+/// `scope_contains` for a runtime node in the composed YAML.
 pub fn runtime_value_in_scope(runtime: &serde_yaml::Value, target: &str) -> bool {
     scope_contains(
         runtime
@@ -8207,7 +8214,7 @@ pub fn runtime_value_declares_scope(runtime: &serde_yaml::Value) -> bool {
 }
 
 /// The targets a runtime declares, or None when it is unscoped. Same
-/// precedence as [`scope_contains`]; used for messages that name the scope.
+/// precedence as `scope_contains`; used for messages that name the scope.
 pub fn declared_runtime_scope(runtime: &RuntimeConfig) -> Option<Vec<String>> {
     runtime
         .targets
@@ -8223,7 +8230,7 @@ pub fn declared_runtime_scope(runtime: &RuntimeConfig) -> Option<Vec<String>> {
 ///
 /// A runtime whose only `target:` sits inside a `target-<t>:` override block is
 /// relevant just to the targets it names there - see
-/// [`declares_target_only_for_other_targets`], which exists because override
+/// `declares_target_only_for_other_targets`, which exists because override
 /// resolution has already stripped those blocks by the time the merged runtime
 /// is read here.
 ///
@@ -8753,6 +8760,65 @@ mod tests {
             .unwrap();
         assert_eq!(before, after, "a no-op must not rewrite the lock");
     }
+
+    /// A pin names a feed of the resolved set. One that left the set (removed,
+    /// renamed, scoped to another target) has no use: it would keep the lock at
+    /// a version that older CLIs refuse, and be reused if the feed came back
+    /// under the same name.
+    #[test]
+    fn recording_the_feed_set_drops_the_pins_of_feeds_that_left_it() {
+        use crate::utils::lockfile::{LockFile, RepoSnapshot};
+        let pin = |id: &str| RepoSnapshot {
+            release: "2026".to_string(),
+            channel: "main".to_string(),
+            snapshot: id.to_string(),
+            repo_url: Some("https://repos.example".to_string()),
+            created: None,
+            org: Some("acme-org".to_string()),
+        };
+        let config: Config = serde_yaml::from_str(
+            "distro:\n  release: 2026\n  channel: next\n  feeds: [acme]\nrepos:\n  acme:\n    org: acme-org\n    channel: main\n",
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut lock = LockFile::load(root).unwrap();
+        lock.set_feed_snapshot("t", "acme", pin("1"));
+        lock.set_feed_snapshot("t", "vendor", pin("2"));
+        lock.set_feed_snapshot("u", "other", pin("3"));
+        lock.save(root).unwrap();
+
+        // `vendor` is not in the set any more: its pin goes, and nothing else does.
+        let set = crate::utils::feeds::ResolvedFeedSet::resolve(&config, "t", root, None)
+            .unwrap()
+            .unwrap();
+        super::record_feed_set_in_lock("t", Some(&set), root);
+        let lock = LockFile::load(root).unwrap();
+        assert!(lock.get_feed_snapshot("t", "acme").is_some());
+        assert!(lock.get_feed_snapshot("t", "vendor").is_none());
+        assert!(lock.get_feed_snapshot("u", "other").is_some());
+
+        // The last org feed leaves: no pin of the target remains.
+        super::record_feed_set_in_lock("t", None, root);
+        let lock = LockFile::load(root).unwrap();
+        assert!(lock.get_feed_snapshot("t", "acme").is_none());
+        assert!(lock.get_feed_snapshot("u", "other").is_some());
+
+        // With no pin left anywhere the lock is readable by a CLI that predates
+        // the map again, and the target did not gain an empty feeds record.
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = LockFile::load(dir.path()).unwrap();
+        lock.set_feed_snapshot("t", "acme", pin("1"));
+        lock.save(dir.path()).unwrap();
+        super::record_feed_set_in_lock("t", None, dir.path());
+        let raw = std::fs::read_to_string(dir.path().join("avocado.lock")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["version"], 8, "{raw}");
+        assert!(!raw.contains("feed-snapshots"), "{raw}");
+        assert!(!LockFile::load(dir.path()).unwrap().has_feed_record("t"));
+    }
+
     #[test]
     fn fit_signing_reads_key_and_explicit_unsigned_per_runtime() {
         let yaml = r#"
@@ -17568,9 +17634,15 @@ mod invocation_feeds_tests {
             crate::utils::feeds::ResolvedFeedSet::resolve(&c, "feeds-dir-test", dir.path(), None)
                 .unwrap()
                 .unwrap();
-        let feeds = invocation_feeds("feeds-dir-test", set, dir.path(), &reqwest::Client::new())
-            .await
-            .unwrap();
+        let feeds = invocation_feeds(
+            "feeds-dir-test",
+            set,
+            dir.path(),
+            &reqwest::Client::new(),
+            false,
+        )
+        .await
+        .unwrap();
         let path = feeds.root.path();
         let name = path.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with(&format!("avocado-feeds-{}-", std::process::id())));
@@ -17814,6 +17886,514 @@ mod invocation_feeds_tests {
         let flag = std::sync::atomic::AtomicBool::new(false);
         assert!(Config::preflight_skip_with(&flag, "skip"));
         assert!(!Config::preflight_skip_with(&flag, "skip"));
+    }
+
+    /// `materialize_feeds` and the pin step, against one loopback server that
+    /// answers the Connect mint and the snapshot pointer. Each test names its own
+    /// target, because the invocation maps are process-wide and keyed by it.
+    mod org_pins {
+        use super::*;
+        use crate::utils::lockfile::{LockFile, RepoSnapshot};
+        use crate::utils::snapshot::mock_feed::{
+            serve_feed, with_connect, MintUrl, MockFeed, MINTED_TOKEN, ORG, OTHER_ORG,
+        };
+
+        /// `acme` is an org feed on `main`. The loopback URL the mint returns is
+        /// kept as it is, so the materialization can name it.
+        fn acme(extra: &str) -> String {
+            format!(
+                "  acme:\n    org: {ORG}\n    channel: main\n    rewrite_loopback: false\n{extra}"
+            )
+        }
+
+        /// A project in a tempdir whose `distro.feeds` is `feeds`.
+        fn project(feeds: &str, repos: &str) -> (tempfile::TempDir, Config, String) {
+            let dir = tempfile::tempdir().unwrap();
+            let yaml = format!(
+                "distro:\n  release: 2026\n  channel: next\n  feeds: [{feeds}]\nrepos:\n{repos}"
+            );
+            let path = dir.path().join("avocado.yaml");
+            std::fs::write(&path, &yaml).unwrap();
+            let config = serde_yaml::from_str(&yaml).unwrap();
+            (dir, config, path.display().to_string())
+        }
+
+        fn pointer(org: &str, target: &str) -> String {
+            format!("/2026/orgs/{org}/main/target/{target}/snapshots-latest.json")
+        }
+
+        /// A feed whose pointer for `org` at `target` names snapshot `id`.
+        async fn feed_for(org: &'static str, target: &'static str, id: &'static str) -> MockFeed {
+            serve_feed(MintUrl::Own, move |m, p| {
+                if m == "GET" && p == pointer(org, target) {
+                    (200, format!(r#"{{"id":"{id}"}}"#))
+                } else {
+                    (404, String::new())
+                }
+            })
+            .await
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_feed_scoped_to_another_target_is_neither_minted_nor_pinned() {
+            let feed = feed_for(ORG, "pin-scope", "42").await;
+            let other = format!(
+                "  other:\n    org: {OTHER_ORG}\n    channel: main\n    rewrite_loopback: false\n    targets: [elsewhere]\n"
+            );
+            let (dir, config, path) = project("acme, other", &(acme("") + &other));
+
+            let m = with_connect(
+                &feed.url,
+                config.materialize_feeds("pin-scope", FeedStage::Ext, &path),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            // The run that wrote the pin reads from it, and describes it.
+            let base = format!(
+                "{}/2026/orgs/{ORG}/main/snapshots/42/target/pin-scope",
+                feed.url
+            );
+            assert_eq!(
+                m.host_feeds.get("acme").map(|f| f.url.as_str()),
+                Some(base.as_str())
+            );
+            let doc =
+                std::fs::read_to_string(dir.path().join(".avocado/feeds/pin-scope.json")).unwrap();
+            assert!(doc.contains("/snapshots/42/target/pin-scope"), "{doc}");
+            assert_eq!(feed.count(&format!("POST /api/orgs/{ORG}/")), 1);
+            assert_eq!(
+                feed.count(&format!("POST /api/orgs/{OTHER_ORG}/")),
+                0,
+                "the scoped-out feed was minted: {:?}",
+                feed.seen
+            );
+            assert_eq!(feed.count("GET "), 1, "one pointer read: {:?}", feed.seen);
+            let lock = LockFile::load(dir.path()).unwrap();
+            assert!(lock.get_feed_snapshot("pin-scope", "acme").is_some());
+            assert!(lock.get_feed_snapshot("pin-scope", "other").is_none());
+        }
+
+        /// `sdk install` runs the rootfs and initramfs installs at once, and
+        /// each materializes its own stage.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn concurrent_materializations_pin_once() {
+            let feed = feed_for(ORG, "pin-once", "42").await;
+            let (dir, config, path) = project("acme", &acme(""));
+
+            let results = with_connect(
+                &feed.url,
+                futures_util::future::join_all(
+                    FeedStage::ALL
+                        .iter()
+                        .cycle()
+                        .take(8)
+                        .map(|&stage| config.materialize_feeds("pin-once", stage, &path)),
+                ),
+            )
+            .await;
+
+            for r in results {
+                r.unwrap();
+            }
+            assert_eq!(feed.count("POST /api/orgs/"), 1, "{:?}", feed.seen);
+            assert_eq!(feed.count("GET "), 1, "{:?}", feed.seen);
+            let lock = LockFile::load(dir.path()).unwrap();
+            assert_eq!(lock.targets["pin-once"].feed_snapshots.len(), 1);
+        }
+
+        /// A feed is pinned by the first command that reads it. A feed scoped to
+        /// `stages: [rootfs]` is not read by `ext fetch`, so that command neither
+        /// mints for it nor reads its pointer, and with `--locked` it does not
+        /// fail on a pin the feed does not have.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_feed_the_stage_does_not_read_is_neither_pinned_nor_minted() {
+            for locked in [false, true] {
+                let target = if locked { "pin-stage-l" } else { "pin-stage-u" };
+                let feed = feed_for(ORG, target, "42").await;
+                let (dir, config, path) = project("acme", &acme("    stages: [rootfs]\n"));
+
+                with_connect(
+                    &feed.url,
+                    config.materialize_feeds_for(target, FeedStage::Ext, &path, locked),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("locked={locked}: {e:#}"));
+
+                assert_eq!(feed.total(), 0, "locked={locked}: {:?}", feed.seen);
+                let lock = LockFile::load(dir.path()).unwrap();
+                assert!(
+                    lock.get_feed_snapshot(target, "acme").is_none(),
+                    "locked={locked}"
+                );
+            }
+        }
+
+        /// The feed is still pinned when a command that reads it runs, and a
+        /// later stage of the same invocation reads that pin even though an
+        /// earlier stage (which did not read the feed) adopted the feed set
+        /// first: the adopted set takes the pin, and the document describes it.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_feed_is_pinned_when_a_stage_that_reads_it_runs() {
+            let feed = feed_for(ORG, "pin-stage-late", "42").await;
+            let (dir, config, path) = project("acme", &acme("    stages: [rootfs]\n"));
+
+            with_connect(
+                &feed.url,
+                config.materialize_feeds("pin-stage-late", FeedStage::Ext, &path),
+            )
+            .await
+            .unwrap();
+            assert_eq!(feed.total(), 0, "{:?}", feed.seen);
+
+            let m = with_connect(
+                &feed.url,
+                config.materialize_feeds("pin-stage-late", FeedStage::Rootfs, &path),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            let base = format!(
+                "{}/2026/orgs/{ORG}/main/snapshots/42/target/pin-stage-late",
+                feed.url
+            );
+            assert_eq!(
+                m.host_feeds.get("acme").map(|f| f.url.as_str()),
+                Some(base.as_str()),
+                "the rootfs stage reads the live head"
+            );
+            assert_eq!(feed.count("GET "), 1, "{:?}", feed.seen);
+            assert_eq!(feed.count("POST /api/orgs/"), 1, "{:?}", feed.seen);
+            let lock = LockFile::load(dir.path()).unwrap();
+            assert!(lock.get_feed_snapshot("pin-stage-late", "acme").is_some());
+            let doc =
+                std::fs::read_to_string(dir.path().join(".avocado/feeds/pin-stage-late.json"))
+                    .unwrap();
+            assert!(doc.contains("/snapshots/42/target/pin-stage-late"), "{doc}");
+        }
+
+        /// A stage that does not read a feed never needed a login for it, and a
+        /// pin that is already recorded does not change that.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_recorded_pin_for_a_feed_scoped_out_of_the_stage_costs_no_login() {
+            let feed = feed_for(ORG, "pin-nologin", "99").await;
+            let (dir, config, path) = project("acme", &acme("    stages: [rootfs]\n"));
+            let mut lock = LockFile::load(dir.path()).unwrap();
+            lock.set_feed_snapshot(
+                "pin-nologin",
+                "acme",
+                RepoSnapshot {
+                    release: "2026".to_string(),
+                    channel: "main".to_string(),
+                    snapshot: "42".to_string(),
+                    repo_url: Some(feed.url.clone()),
+                    created: None,
+                    org: Some(ORG.to_string()),
+                },
+            );
+            lock.save(dir.path()).unwrap();
+
+            with_connect(
+                &feed.url,
+                config.materialize_feeds("pin-nologin", FeedStage::Ext, &path),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(feed.total(), 0, "a request was made: {:?}", feed.seen);
+        }
+
+        /// `ext fetch --locked` must not write the lock. A feed with no pin is an
+        /// error that asks nothing of the feed and leaves the lock as it was.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_locked_materialization_with_no_pin_fails_and_touches_nothing() {
+            let feed = feed_for(ORG, "pin-locked-none", "42").await;
+            let (dir, config, path) = project("acme", &acme(""));
+            let mut lock = LockFile::load(dir.path()).unwrap();
+            lock.set_locked_version(
+                "pin-locked-none",
+                &crate::utils::lockfile::SysrootType::Rootfs,
+                "curl",
+                "8.0.0-r0",
+            );
+            lock.save(dir.path()).unwrap();
+            let before = std::fs::read(dir.path().join("avocado.lock")).unwrap();
+
+            let err = with_connect(
+                &feed.url,
+                config.materialize_feeds_for("pin-locked-none", FeedStage::Ext, &path, true),
+            )
+            .await
+            .expect_err("a locked run does not record a first pin");
+
+            let msg = format!("{err:#}");
+            assert!(msg.contains("repos.acme"), "{msg}");
+            assert!(msg.contains("no snapshot pin"), "{msg}");
+            assert_eq!(feed.total(), 0, "a request was made: {:?}", feed.seen);
+            assert_eq!(
+                std::fs::read(dir.path().join("avocado.lock")).unwrap(),
+                before,
+                "the lock was written"
+            );
+            assert!(!dir
+                .path()
+                .join(".avocado/feeds/pin-locked-none.json")
+                .exists());
+        }
+
+        /// With the pin recorded and the feed set already on record, a locked run
+        /// has nothing to write, and that includes the pin of a feed that left the
+        /// set, which an unlocked run drops.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_locked_materialization_writes_nothing_not_even_a_stale_pin_drop() {
+            let feed = feed_for(ORG, "pin-locked-ok", "99").await;
+            let (dir, config, path) = project("acme", &acme(""));
+            let pin = |id: &str| RepoSnapshot {
+                release: "2026".to_string(),
+                channel: "main".to_string(),
+                snapshot: id.to_string(),
+                repo_url: Some(feed.url.clone()),
+                created: None,
+                org: Some(ORG.to_string()),
+            };
+            let set = crate::utils::feeds::ResolvedFeedSet::resolve(
+                &config,
+                "pin-locked-ok",
+                dir.path(),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let mut lock = LockFile::load(dir.path()).unwrap();
+            lock.set_feed_snapshot("pin-locked-ok", "acme", pin("42"));
+            lock.set_feed_snapshot("pin-locked-ok", "vendor", pin("7"));
+            lock.set_feeds("pin-locked-ok", set.locked_feeds());
+            lock.save(dir.path()).unwrap();
+            let before = std::fs::read(dir.path().join("avocado.lock")).unwrap();
+
+            with_connect(
+                &feed.url,
+                config.materialize_feeds_for("pin-locked-ok", FeedStage::Ext, &path, true),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                std::fs::read(dir.path().join("avocado.lock")).unwrap(),
+                before,
+                "the lock was written"
+            );
+            assert_eq!(feed.count("GET "), 0, "{:?}", feed.seen);
+        }
+
+        fn matching_pin(url: &str) -> RepoSnapshot {
+            RepoSnapshot {
+                release: "2026".to_string(),
+                channel: "main".to_string(),
+                snapshot: "42".to_string(),
+                repo_url: Some(url.to_string()),
+                created: None,
+                org: Some(ORG.to_string()),
+            }
+        }
+
+        /// A locked run writes nothing: not the pin, and not the feed record a
+        /// run records for provenance either, which a v9 lock written by an
+        /// install that predates it, or by hand, does not have.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_locked_run_does_not_record_a_missing_feeds_record() {
+            let feed = feed_for(ORG, "lock-norec", "99").await;
+            let (dir, config, path) = project("acme", &acme(""));
+            let mut lock = LockFile::load(dir.path()).unwrap();
+            lock.set_feed_snapshot("lock-norec", "acme", matching_pin(&feed.url));
+            lock.save(dir.path()).unwrap();
+            assert!(!LockFile::load(dir.path())
+                .unwrap()
+                .has_feed_record("lock-norec"));
+            let before = std::fs::read(dir.path().join("avocado.lock")).unwrap();
+
+            with_connect(
+                &feed.url,
+                config.materialize_feeds_for("lock-norec", FeedStage::Ext, &path, true),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                std::fs::read(dir.path().join("avocado.lock")).unwrap(),
+                before,
+                "the lock was written"
+            );
+        }
+
+        /// The same with a plain `url:` feed and no lock at all: a locked run
+        /// that goes on to fail later must not leave a new lock behind. An
+        /// unlocked run records the set, as before.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_locked_run_with_a_url_feed_creates_no_lock() {
+            let repos = "  vendor:\n    url: https://v.example/$releasever/$target\n";
+            let (dir, config, path) = project("vendor", repos);
+            config
+                .materialize_feeds_for("lock-url", FeedStage::Ext, &path, true)
+                .await
+                .unwrap();
+            assert!(
+                !dir.path().join("avocado.lock").exists(),
+                "a locked run created a lock"
+            );
+
+            let (dir, config, path) = project("vendor", repos);
+            config
+                .materialize_feeds_for("lock-url-unlocked", FeedStage::Ext, &path, false)
+                .await
+                .unwrap();
+            assert!(
+                LockFile::load(dir.path())
+                    .unwrap()
+                    .has_feed_record("lock-url-unlocked"),
+                "an unlocked run records the feed set"
+            );
+        }
+
+        /// The no-feeds path clears a stale record, which a locked run must not.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_locked_run_with_no_feeds_does_not_clear_the_record() {
+            let dir = tempfile::tempdir().unwrap();
+            let yaml = "distro:\n  release: 2026\n  channel: next\n";
+            let path = dir.path().join("avocado.yaml");
+            std::fs::write(&path, yaml).unwrap();
+            let config: Config = serde_yaml::from_str(yaml).unwrap();
+            let mut lock = LockFile::load(dir.path()).unwrap();
+            lock.set_feeds(
+                "lock-nofeeds",
+                vec![crate::utils::lockfile::LockedFeed {
+                    name: "vendor".into(),
+                    position: 10,
+                    url: "https://v.example".into(),
+                    digest: None,
+                    stages: None,
+                }],
+            );
+            lock.save(dir.path()).unwrap();
+            let before = std::fs::read(dir.path().join("avocado.lock")).unwrap();
+
+            let got = config
+                .materialize_feeds_for(
+                    "lock-nofeeds",
+                    FeedStage::Ext,
+                    &path.display().to_string(),
+                    true,
+                )
+                .await
+                .unwrap();
+
+            assert!(got.is_none());
+            assert_eq!(
+                std::fs::read(dir.path().join("avocado.lock")).unwrap(),
+                before,
+                "the lock was written"
+            );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_later_materialization_reads_the_recorded_snapshot() {
+            let feed = feed_for(ORG, "pin-later", "99").await;
+            let (dir, config, path) = project("acme", &acme(""));
+            let mut lock = LockFile::load(dir.path()).unwrap();
+            lock.set_feed_snapshot(
+                "pin-later",
+                "acme",
+                RepoSnapshot {
+                    release: "2026".to_string(),
+                    channel: "main".to_string(),
+                    snapshot: "42".to_string(),
+                    repo_url: Some(feed.url.clone()),
+                    created: None,
+                    org: Some(ORG.to_string()),
+                },
+            );
+            lock.save(dir.path()).unwrap();
+
+            let m = with_connect(
+                &feed.url,
+                config.materialize_feeds("pin-later", FeedStage::Ext, &path),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            assert_eq!(feed.count("GET "), 0, "a pointer was read: {:?}", feed.seen);
+            let base = format!(
+                "{}/2026/orgs/{ORG}/main/snapshots/42/target/pin-later",
+                feed.url
+            );
+            assert_eq!(
+                m.host_feeds.get("acme").map(|f| f.url.as_str()),
+                Some(base.as_str())
+            );
+            assert_eq!(
+                m.host_feeds.get("acme-ext").map(|f| f.url.clone()),
+                Some(format!("{base}-ext"))
+            );
+            let doc =
+                std::fs::read_to_string(dir.path().join(".avocado/feeds/pin-later.json")).unwrap();
+            assert!(
+                doc.contains(&format!(
+                    "connect://{ORG}/2026/orgs/{ORG}/main/snapshots/42/target/pin-later"
+                )),
+                "{doc}"
+            );
+            assert!(!doc.contains(MINTED_TOKEN), "the document carries a token");
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_channel_without_a_pointer_fails_materialization_before_any_repo_is_written() {
+            let feed = serve_feed(MintUrl::Own, |_, _| (404, String::new())).await;
+            let (dir, config, path) = project("acme", &acme(""));
+
+            let err = with_connect(
+                &feed.url,
+                config.materialize_feeds("pin-nopointer", FeedStage::Ext, &path),
+            )
+            .await
+            .expect_err("an unpinnable feed stops the run");
+
+            let msg = format!("{err:#}");
+            assert!(msg.contains("serves no snapshot pointer"), "{msg}");
+            assert!(msg.contains("repos.acme"), "{msg}");
+            assert!(
+                !dir.path()
+                    .join(".avocado/feeds/pin-nopointer.json")
+                    .exists(),
+                "the canonical document describes a set that was never used"
+            );
+        }
     }
 }
 

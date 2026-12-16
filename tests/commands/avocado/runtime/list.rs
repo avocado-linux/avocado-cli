@@ -13,8 +13,21 @@ fn test_short_help() {
 }
 
 #[test]
-fn test_runtime_list() {
+fn test_runtime_list_reports_configured_runtime() {
     let result = common::run_cli_in_temp_with_config(&["runtime", "list"]);
-    // Should complete regardless of whether runtimes exist
-    common::assert_command_completes(&result);
+    assert_eq!(
+        result.exit_code, 0,
+        "stdout: {}\nstderr: {}",
+        result.stdout, result.stderr
+    );
+    assert!(
+        result.stdout.contains("default\n"),
+        "stdout: {}",
+        result.stdout
+    );
+    assert!(
+        result.stdout.contains("Listed 1 runtime(s)."),
+        "stdout: {}",
+        result.stdout
+    );
 }

@@ -1,0 +1,623 @@
+//! `avocado connect ext publish` target selection: which organization and
+//! channel a publish names, and which combinations it refuses before any
+//! request. Each test runs the real binary against a local stand-in for
+//! Connect and asserts on what that server received.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+const ORG: &str = "11111111-1111-1111-1111-111111111111";
+const OTHER_ORG: &str = "22222222-2222-2222-2222-222222222222";
+const PUBLISH_PATH: &str = "/api/admin/extensions/publish";
+
+/// A project config: release 2026, `channel` as the distro channel, one target,
+/// plus whatever extra top-level YAML the test needs (`distro.org`, `connect`).
+fn config(channel: &str, distro_org: Option<&str>, connect_org: Option<&str>) -> String {
+    let mut yaml = format!("distro:\n  release: \"2026\"\n  channel: {channel}\n");
+    if let Some(org) = distro_org {
+        yaml.push_str(&format!("  org: {org}\n"));
+    }
+    if let Some(org) = connect_org {
+        yaml.push_str(&format!("connect:\n  org: {org}\n"));
+    }
+    yaml.push_str("supported_targets:\n  - qemux86-64\n");
+    yaml
+}
+
+/// A temp project directory holding the fake RPM and, when given, avocado.yaml.
+fn project(yaml: Option<&str>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("acme-ext-1.0.0-r0.noarch.rpm"),
+        b"not an rpm\n",
+    )
+    .unwrap();
+    if let Some(yaml) = yaml {
+        fs::write(dir.path().join("avocado.yaml"), yaml).unwrap();
+    }
+    dir
+}
+
+struct Request {
+    method: String,
+    path: String,
+    body: String,
+}
+
+/// Stands in for Connect: records every request and answers the publish,
+/// staging upload and confirm routes the way a healthy server does.
+struct FakeConnect {
+    url: String,
+    seen: Arc<Mutex<Vec<Request>>>,
+}
+
+impl FakeConnect {
+    fn start() -> FakeConnect {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let base = url.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                serve(stream, &base, &log);
+            }
+        });
+        FakeConnect { url, seen }
+    }
+
+    fn total(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    /// The JSON bodies of every request to the publish endpoint.
+    fn publishes(&self) -> Vec<serde_json::Value> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == PUBLISH_PATH)
+            .map(|r| serde_json::from_str(&r.body).expect("publish body is JSON"))
+            .collect()
+    }
+}
+
+fn serve(mut stream: TcpStream, base: &str, log: &Mutex<Vec<Request>>) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut lines = head.lines();
+    let mut request_line = lines.next().unwrap_or_default().split_whitespace();
+    let method = request_line.next().unwrap_or_default().to_string();
+    let path = request_line.next().unwrap_or_default().to_string();
+    let length = lines
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while buf.len() < head_end + length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+    let reply = match (method.as_str(), path.as_str()) {
+        ("POST", PUBLISH_PATH) => {
+            format!(r#"{{"data":{{"id":"v1","upload_url":"{base}/staging/v1"}}}}"#)
+        }
+        _ => r#"{"data":{}}"#.to_string(),
+    };
+    log.lock().unwrap().push(Request { method, path, body });
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+}
+
+/// Runs `avocado connect ext publish` in `dir` with an emptied environment:
+/// HOME and XDG_CONFIG_HOME point at the project so a stored login on the
+/// machine is never read, and credentials exist only when `connect` is given.
+fn publish(
+    dir: &Path,
+    connect: Option<&FakeConnect>,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_avocado"));
+    cmd.args(["connect", "ext", "publish", "acme-ext-1.0.0-r0.noarch.rpm"])
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .envs(env.iter().copied());
+    if let Some(server) = connect {
+        cmd.env("AVOCADO_CONNECT_TOKEN", "test-token")
+            .env("AVOCADO_CONNECT_URL", &server.url);
+    }
+    cmd.output()
+        .expect("failed to run `avocado connect ext publish`")
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).to_string()
+}
+
+#[test]
+fn distro_org_with_plain_channel_is_refused_before_any_request() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&config("next", Some(ORG), Some(ORG))));
+
+    let out = publish(dir.path(), Some(&server), &[], &[]);
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("distro.org"), "{err}");
+    assert!(err.contains("--private-channel"), "{err}");
+    assert_eq!(server.total(), 0, "a refused publish must send nothing");
+}
+
+#[test]
+fn publish_org_differing_from_distro_org_is_refused_naming_both() {
+    // distro.org in the config, a different --org, credentials present.
+    let server = FakeConnect::start();
+    let dir = project(Some(&config("next", Some(ORG), None)));
+    let out = publish(dir.path(), Some(&server), &["--org", OTHER_ORG], &[]);
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains(ORG) && err.contains(OTHER_ORG), "{err}");
+    assert_eq!(server.total(), 0);
+
+    // AVOCADO_DISTRO_ORG with no config key, and no credentials at all: the
+    // refusal is decided before login, so it is the error the user sees.
+    let dir = project(Some(&config("next", None, None)));
+    let out = publish(
+        dir.path(),
+        None,
+        &["--org", OTHER_ORG],
+        &[("AVOCADO_DISTRO_ORG", ORG)],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains(ORG) && err.contains(OTHER_ORG), "{err}");
+    assert!(!err.contains("Not logged in"), "{err}");
+}
+
+#[test]
+fn public_publish_without_org_context_is_unchanged() {
+    // No organization and no distro.org: the first-party flow.
+    let server = FakeConnect::start();
+    let dir = project(Some(&config("edge", None, None)));
+    let out = publish(dir.path(), Some(&server), &[], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["organization_id"], serde_json::Value::Null);
+    assert_eq!(sent[0]["target_channel"], "edge");
+    assert_eq!(sent[0]["target_release"], "2026");
+    assert_eq!(
+        sent[0]["target_machines"],
+        serde_json::json!(["qemux86-64"])
+    );
+    let text = stdout(&out);
+    assert!(text.contains("to public channel 2026/edge via"), "{text}");
+    assert!(
+        text.contains("Published acme-ext-1.0.0 to public channel 2026/edge; ingest queued."),
+        "{text}"
+    );
+
+    // An organization with a plain channel and no distro.org is not refused
+    // (the server owns that guard); the body is as before and the output says
+    // the channel is public.
+    let server = FakeConnect::start();
+    let dir = project(Some(&config("edge", None, None)));
+    let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["organization_id"], ORG);
+    assert_eq!(sent[0]["target_channel"], "edge");
+    assert!(stdout(&out).contains("public channel 2026/edge"));
+}
+
+#[test]
+fn private_channel_in_the_env_still_publishes() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&config("edge", None, None)));
+    let channel = format!("orgs/{ORG}/main");
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG],
+        &[("AVOCADO_DISTRO_CHANNEL", &channel)],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["target_channel"], channel.as_str());
+    assert_eq!(sent[0]["organization_id"], ORG);
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!("private channel 2026/orgs/{ORG}/main")),
+        "{text}"
+    );
+}
+
+#[test]
+fn private_channel_flag_sends_the_org_channel() {
+    let server = FakeConnect::start();
+    // distro.channel is a plain channel the flag must not use.
+    let dir = project(Some(&config("edge", None, None)));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["target_channel"],
+        format!("orgs/{ORG}/main").as_str()
+    );
+    assert_eq!(sent[0]["organization_id"], ORG);
+    assert_eq!(sent[0]["target_release"], "2026");
+    assert_eq!(
+        sent[0]["target_machines"],
+        serde_json::json!(["qemux86-64"])
+    );
+    let label = format!("private channel 2026/orgs/{ORG}/main");
+    let text = stdout(&out);
+    assert!(text.contains(&format!("to {label} via")), "{text}");
+    assert!(
+        text.contains(&format!(
+            "Published acme-ext-1.0.0 to {label}; ingest queued."
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn private_channel_flag_takes_the_org_from_connect_org() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&config("edge", None, Some(ORG))));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--private-channel", "dev"],
+        &[],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["target_channel"],
+        format!("orgs/{ORG}/dev").as_str()
+    );
+    assert_eq!(sent[0]["organization_id"], ORG);
+}
+
+#[test]
+fn private_channel_flag_needs_no_plain_channel() {
+    let server = FakeConnect::start();
+    let dir = project(Some(
+        "distro:\n  release: \"2026\"\nsupported_targets:\n  - qemux86-64\n",
+    ));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["target_channel"],
+        format!("orgs/{ORG}/main").as_str()
+    );
+}
+
+#[test]
+fn private_channel_without_an_org_is_refused() {
+    let dir = project(Some(&config("edge", None, None)));
+
+    // With credentials, so a request would be sent if the refusal did not fire.
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--private-channel", "main"],
+        &[],
+    );
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("--org") && err.contains("connect.org"),
+        "{err}"
+    );
+    assert_eq!(server.total(), 0);
+
+    // Without credentials: the refusal is decided before login.
+    let out = publish(dir.path(), None, &["--private-channel", "main"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("--org") && err.contains("connect.org"),
+        "{err}"
+    );
+    assert!(!err.contains("Not logged in"), "{err}");
+}
+
+/// YAML that does not parse, so loading avocado.yaml fails.
+const GARBAGE_YAML: &str = "distro: {release: [\n";
+
+#[test]
+fn unreadable_config_error_comes_before_the_distro_org_refusal() {
+    let dir = project(Some(GARBAGE_YAML));
+
+    // The config error blocks every publish, so it is what the user sees first,
+    // not advice to add flags that cannot fix it. It needs no login.
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG],
+        &[("AVOCADO_DISTRO_ORG", ORG)],
+    );
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("Failed to parse"), "{err}");
+    assert!(!err.contains("--private-channel"), "{err}");
+    assert!(!err.contains("distro.org"), "{err}");
+    assert_eq!(server.total(), 0);
+    let out = publish(
+        dir.path(),
+        None,
+        &["--org", ORG],
+        &[("AVOCADO_DISTRO_ORG", ORG)],
+    );
+    assert!(!stderr(&out).contains("Not logged in"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("Failed to parse"), "{}", stderr(&out));
+
+    // With a private target named the guard passes and the config error is
+    // what the user sees.
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[("AVOCADO_DISTRO_ORG", ORG)],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("Failed to parse"), "{}", stderr(&out));
+    assert_eq!(server.total(), 0);
+
+    // With no --org the flag has no organization to check against (connect.org is
+    // inside the broken file), and the config error must not be replaced by advice
+    // to set a key the file may already hold.
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--private-channel", "main"],
+        &[("AVOCADO_DISTRO_ORG", ORG)],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("Failed to parse"), "{err}");
+    assert!(!err.contains("needs an organization"), "{err}");
+    assert_eq!(server.total(), 0);
+}
+
+#[test]
+fn unreadable_config_is_an_error_naming_the_file() {
+    let dir = project(Some(GARBAGE_YAML));
+    let server = FakeConnect::start();
+
+    let out = publish(dir.path(), Some(&server), &[], &[]);
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("avocado.yaml"), "{err}");
+    assert!(err.contains("Failed to parse"), "{err}");
+    assert_eq!(server.total(), 0);
+
+    // An empty AVOCADO_DISTRO_ORG counts as none: the parse error alone.
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &[],
+        &[("AVOCADO_DISTRO_ORG", "")],
+    );
+    let err = stderr(&out);
+    assert!(err.contains("Failed to parse"), "{err}");
+    assert!(!err.contains("distro.org"), "{err}");
+    assert_eq!(server.total(), 0);
+}
+
+#[test]
+fn absent_config_stays_silent() {
+    let server = FakeConnect::start();
+    let dir = project(None);
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &[],
+        &[
+            ("AVOCADO_DISTRO_RELEASE", "2026"),
+            ("AVOCADO_DISTRO_CHANNEL", "edge"),
+        ],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["target_channel"], "edge");
+    assert_eq!(sent[0]["organization_id"], serde_json::Value::Null);
+    assert!(!stderr(&out).contains("config"), "{}", stderr(&out));
+}
+
+#[test]
+fn distro_org_from_env_applies_without_a_config_file() {
+    let server = FakeConnect::start();
+    let dir = project(None);
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG],
+        &[
+            ("AVOCADO_DISTRO_RELEASE", "2026"),
+            ("AVOCADO_DISTRO_CHANNEL", "next"),
+            ("AVOCADO_DISTRO_ORG", ORG),
+        ],
+    );
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!("distro.org (or AVOCADO_DISTRO_ORG) is {ORG}")),
+        "{err}"
+    );
+    assert!(
+        err.contains("or clear distro.org / AVOCADO_DISTRO_ORG"),
+        "{err}"
+    );
+    assert_eq!(server.total(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_that_cannot_be_checked_is_an_error_not_an_absent_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = FakeConnect::start();
+    let dir = project(None);
+    let locked = dir.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("avocado.yaml"), config("next", Some(ORG), None)).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // As root the directory stays readable and there is nothing to test.
+    let enforced = fs::read_dir(&locked).is_err();
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["-C", "locked/avocado.yaml"],
+        &[
+            ("AVOCADO_DISTRO_RELEASE", "2026"),
+            ("AVOCADO_DISTRO_CHANNEL", "next"),
+        ],
+    );
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    if enforced {
+        assert!(!out.status.success(), "stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("locked/avocado.yaml"), "{err}");
+        // The real cause, not the loader's "not found" for a file that exists.
+        assert!(err.contains("Permission denied"), "{err}");
+        assert!(!err.contains("not found"), "{err}");
+        assert_eq!(server.total(), 0, "an unreadable config must not publish");
+    }
+}
+
+#[test]
+fn distro_org_with_its_own_orgs_channel_is_published_as_given() {
+    // The hand-written private form is not the leak the distro.org guard refuses.
+    let server = FakeConnect::start();
+    let channel = format!("orgs/{ORG}/main");
+    let dir = project(Some(&config(&channel, Some(ORG), None)));
+
+    let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["target_channel"], channel.as_str());
+    assert!(
+        stdout(&out).contains(&format!("private channel 2026/{channel}")),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// Stored profiles carry the lowercase organization id and the lookup is an
+/// exact match, so the same UUID typed in uppercase must still reach the
+/// organization's profile (its token and server), not the default one.
+#[cfg(target_os = "linux")]
+#[test]
+fn private_channel_flag_picks_the_profile_of_the_normalized_org() {
+    let lower = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
+    let tenant = FakeConnect::start();
+    let other = FakeConnect::start();
+    let dir = project(Some(&config("edge", None, None)));
+    let profile = |url: &str, name: &str, org: Option<&str>| {
+        serde_json::json!({
+            "api_url": url,
+            "token": format!("token-{name}"),
+            "user": {"email": "", "name": name},
+            "created_at": "",
+            "organization_id": org,
+        })
+    };
+    let stored = serde_json::json!({
+        "default_profile": "other",
+        "profiles": {
+            "other": profile(&other.url, "other", None),
+            "tenant": profile(&tenant.url, "tenant", Some(lower)),
+        },
+    });
+    let store = dir.path().join("avocado-connect");
+    fs::create_dir(&store).unwrap();
+    fs::write(store.join("credentials.json"), stored.to_string()).unwrap();
+
+    let out = publish(
+        dir.path(),
+        None,
+        &["--org", &lower.to_uppercase(), "--private-channel", "main"],
+        &[],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        tenant.publishes().len(),
+        1,
+        "the organization's profile publishes"
+    );
+    assert_eq!(other.total(), 0, "the default profile must not be used");
+}

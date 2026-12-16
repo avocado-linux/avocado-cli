@@ -11,6 +11,9 @@
 # REFS     references checkout (required)
 # WORK     scratch directory on ext4, xfs or btrfs (default /var/tmp/avocado-stacks-e2e)
 # HELPER   helper image (default avocado-stacks:dev, built from crates/avocado-stacks/Dockerfile.helper)
+# check evaluates single-quoted assertions later, so ShellCheck cannot see their
+# variable reads. MANIFEST and peek commands expand inside the SDK container.
+# shellcheck disable=SC2016,SC2034
 set -uo pipefail
 AVO=$(realpath "${AVOCADO:?set AVOCADO to the avocado binary under test}")
 REFS=$(realpath "${REFS:?set REFS to a references checkout}")

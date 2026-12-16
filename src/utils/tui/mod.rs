@@ -7,7 +7,6 @@
 //! `print_success` / etc. calls throughout the codebase automatically route
 //! through `renderer.print_above()` instead of writing directly to stderr.
 
-pub mod input_detect;
 pub mod renderer;
 pub mod task_state;
 
@@ -31,7 +30,6 @@ pub fn set_active_renderer(renderer: &Arc<TaskRenderer>) {
 }
 
 /// Unregister whichever renderer is active.
-#[cfg(test)]
 pub fn clear_active_renderer() {
     let mut guard = ACTIVE_RENDERER.lock().unwrap();
     *guard = None;

@@ -94,7 +94,7 @@ pub const MAX_BLOB_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 /// Rooted at `<avocado_dir>/container-dev/<project>/registry/` with a
 /// `blobs/<algorithm>/<hex>` layout for content and
 /// `manifests/tags/<name>/<tag>` pointers holding the digest of the tagged
-/// manifest. See [`BlobStore::tag_path`] for why the name is escaped into a
+/// manifest. See `BlobStore::tag_path` for why the name is escaped into a
 /// single segment.
 ///
 /// # Upgrading over an existing store
@@ -102,7 +102,7 @@ pub const MAX_BLOB_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 /// Tags used to live flat at `manifests/tags/<tag>`, with no repository name.
 /// There is no migration and none is possible: the name is exactly the
 /// information the old layout did not record, so a flat `dev` cannot be placed
-/// under the repository it belonged to. [`Self::list_tags`] skips non-directory
+/// under the repository it belonged to. `Self::list_tags` skips non-directory
 /// entries, so pre-existing flat tags are invisible to it - which means the
 /// first `prune`/`down` after upgrading sweeps their manifests and layers as
 /// unreferenced.
