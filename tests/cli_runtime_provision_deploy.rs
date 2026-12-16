@@ -1128,7 +1128,7 @@ fn deploy_warns_that_a_local_signature_may_not_satisfy_a_connect_server_key() {
     let out = p.avocado(&deploy_args("10.0.0.9", &[]));
     let said = succeeded(&out);
     assert!(
-        said.contains("A locally-signed deploy may be rejected by a device that has received a Connect OTA update"),
+        said.contains("A locally-signed deploy may be rejected by a device that is claimed by Connect or has received a Connect OTA update"),
         "output: {said}"
     );
     assert!(
@@ -2244,7 +2244,7 @@ fn a_local_signature_with_a_different_server_key_warns_about_connect() {
     let out = p.avocado(&deploy_args("10.0.0.9", &[]));
     let said = succeeded(&out);
     assert!(
-        said.contains("A locally-signed deploy may be rejected by a device that has received a Connect OTA update"),
+        said.contains("A locally-signed deploy may be rejected by a device that is claimed by Connect or has received a Connect OTA update"),
         "output: {said}"
     );
 }

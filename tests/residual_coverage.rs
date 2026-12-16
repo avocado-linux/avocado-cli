@@ -1912,7 +1912,7 @@ mod lockfile {
         let err = LockFile::load(dir.path()).unwrap_err().to_string();
         assert_eq!(
             err,
-            "Lock file version 99 is newer than supported version 8. Please upgrade avocado-cli."
+            "Lock file version 99 is newer than supported version 9. Please upgrade avocado-cli."
         );
     }
 

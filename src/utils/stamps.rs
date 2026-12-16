@@ -2384,6 +2384,9 @@ fn default_post_install(section: &str) -> Option<&'static [&'static str]> {
 ///   invalidates (over-invalidation is the safe side).
 /// - `<section>.post_install` — by content, so an in-place edit invalidates.
 ///   Absent folds nothing, as the install hash does.
+/// - `rootfs.format_revision` — rootfs only: what the build script writes
+///   into the image, which no config input shows. Bumped when the script
+///   changes the image bytes, so a cached older image is rebuilt once.
 /// - `permissions` — the bodies behind `<section>.permissions: <name>` refs.
 /// - `source_date_epoch` — `mkfs.erofs -T` and the cpio mtime normalization.
 /// - `sdk.image` — the container whose mkfs/cpio/zstd produce the bytes.
@@ -2462,6 +2465,14 @@ fn sysroot_image_hash_data(
                     .iter()
                     .map(|s| serde_yaml::Value::String(s.to_string()))
                     .collect(),
+            ),
+        );
+    }
+    if section == "rootfs" {
+        hash_data.insert(
+            serde_yaml::Value::String("rootfs.format_revision".to_string()),
+            serde_yaml::Value::Number(
+                crate::commands::rootfs::image::ROOTFS_IMAGE_FORMAT_REVISION.into(),
             ),
         );
     }
@@ -9039,6 +9050,58 @@ rootfs:
         std::fs::write(tmp.path().join("post.sh"), "true\n").unwrap();
         let scripted = data("rootfs", "post_install: post.sh\n", tmp.path());
         assert!(folded(&scripted, "rootfs.default_post_install").is_none());
+    }
+
+    /// A rootfs image built before the format revision joined the inputs
+    /// still holds the per-build `AVOCADO_RUNTIME_VERSION` line. Its stamp was
+    /// written over inputs without the revision, so a build on a volume that
+    /// holds it must rebuild the image once instead of reusing it.
+    #[test]
+    fn rootfs_image_stamped_before_format_revision_is_rebuilt() {
+        let cfg = serde_yaml::Value::Mapping(Default::default());
+        let node: serde_yaml::Value = serde_yaml::from_str("filesystem: erofs\n").unwrap();
+        let root = Path::new(".");
+        let data = |section: &str| {
+            sysroot_image_hash_data(section, &node, "sha256:aa", &cfg, Some("dev"), root).unwrap()
+        };
+        let inputs_of = |m: serde_yaml::Mapping| {
+            StampInputs::new(compute_config_hash(&serde_yaml::Value::Mapping(m)).unwrap())
+        };
+        let batch_for = |stamp: &Stamp, req: &StampRequirement| {
+            format!(
+                "{}:::{}\n",
+                req.relative_path(),
+                serde_json::to_string(stamp).unwrap()
+            )
+        };
+
+        let mut old = data("rootfs");
+        assert!(
+            old.remove("rootfs.format_revision").is_some(),
+            "the rootfs inputs carry a format revision"
+        );
+        let req = StampRequirement::rootfs_image("dev");
+        let old_stamp =
+            Stamp::rootfs_image("dev", "qemux86-64", inputs_of(old), StampOutputs::default());
+        let current = inputs_of(data("rootfs"));
+        assert!(
+            !own_stamp_is_current(&batch_for(&old_stamp, &req), &req, &current),
+            "an image stamped before the revision must not be reused"
+        );
+
+        let new_stamp = Stamp::rootfs_image(
+            "dev",
+            "qemux86-64",
+            current.clone(),
+            StampOutputs::default(),
+        );
+        assert!(
+            own_stamp_is_current(&batch_for(&new_stamp, &req), &req, &current),
+            "an image stamped with the revision is still reused"
+        );
+
+        // Only the rootfs image changed format; the initramfs keeps its stamps.
+        assert!(data("initramfs").get("initramfs.format_revision").is_none());
     }
 
     /// The standalone-command shape: empty config, no runtime.

@@ -8,6 +8,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **An `org:` feed is pinned in `avocado.lock`.** The first time a command uses
+  an `org:` feed, the CLI reads `snapshots-latest.json` from the feed's channel
+  (`<release>/orgs/<org>/<channel>/target/<target>/`) with the feed token and
+  records the snapshot under `feed-snapshots.<name>`: release, channel,
+  snapshot id, the feed URL, the snapshot's creation time and the org. Every
+  later run reads both repositories of the feed, `<name>` and `<name>-ext`, from
+  `snapshots/<id>` and not from the channel head, so a clean and a rebuild
+  install the same packages. The pin is kept apart from the distro's
+  `repo-snapshot`, so each one drifts, and is reported, on its own, and one pin
+  covers both repositories because they are published in one snapshot. A feed
+  scoped with `stages:` is pinned by the first command whose stage reads it, so
+  an `ext fetch` of a project whose org feed is `stages: [rootfs]` neither logs
+  in for it nor reads its pointer, and `ext fetch --locked` does not fail on
+  its missing pin.
+  `avocado update` and `avocado unlock` drop it, and the next install pins the
+  latest snapshot. The lock is written as version 9 only while it holds such a
+  pin, and as version 8 otherwise.
+- **An `org:` feed also reads the organization's extension repository.** A
+  `repos:` entry with `org: <org-id>` now resolves to two repositories under the
+  entry's release and channel: `<name>` at `target/<target>` and `<name>-ext`
+  at `target/<target>-ext`. Both carry the entry's `stages`, `targets` and
+  priority, and share the one feed token. The target repository is optional
+  (`skip_if_unavailable=1`): dnf skips it when the organization publishes only
+  extensions. The extension repository is required (`skip_if_unavailable=0`).
+  Both hold whatever default the SDK image's dnf.conf sets. A `repos:` entry
+  cannot define `<name>-ext` next to an `org:` feed `<name>`. An `org:` feed
+  name cannot end in `-target`, because its `-ext` half would match the
+  built-in `*-target-ext` glob, and with `distro.org` set it cannot equal the
+  target name. The lock still records one feed per `repos:` entry.
+  An extension that must come from the extension repository alone sets
+  `source.repo_name: <name>-ext`. A project with an `org:` feed rebuilds its
+  sysroots once after upgrading, because the resolved feed set the build is
+  keyed on gained a feed.
 - **`source_date_epoch` also pins SDK package RPMs.** With the key set,
   `avocado sdk package` exports `SOURCE_DATE_EPOCH` to the packaging step and
   builds each RPM with its build time and file times fixed to that value, so the
@@ -30,6 +63,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   public feed, which is unchanged.
 
 ### Changed
+- **An `org:` feed must have a snapshot to pin, and a pinned project needs this
+  CLI.** A channel that serves no snapshot pointer (404, or the 403 a CDN
+  answers for a missing object) now stops the install with an error that names
+  the feed, the channel and the pointer URL. There is no unpinned fallback:
+  publish a snapshot to the channel, or remove the feed from `avocado.yaml`. A
+  5xx is reported as an unavailable feed, with the feed, channel and status and
+  no advice to change the config. Changing a feed's `release:` or
+  `channel:` in `avocado.yaml` pins that feed again from the new channel's
+  pointer and prints `Re-pinned repos.<name>: ...` with the old and new
+  snapshot; other feeds' pins are untouched. A pin whose host or org no longer
+  matches the feed is an error that names the field, says only a change of
+  release or channel re-pins by itself, and says to run `avocado update` and
+  then `avocado install` (update drops every pin of the target and re-resolves
+  its packages; install pins the feed again). The CLI will not read the snapshot pointer with `tls_verify: false`,
+  because it sends the feed token with that request, so an `org:` feed that sets
+  it cannot be pinned (a feed already pinned is read as before). A project that
+  holds a pin is written as lock version 9, which the released 1.2.0 refuses
+  with `Lock file version 9 is newer than supported version 8` on the commands
+  that load the lock: `install`, `build`, `fetch`, `update`, `unlock`,
+  `sdk install`, `rootfs install`, `ext install`, `runtime install` and
+  `runtime build`. Not every command loads it. 1.2.0's `sdk dnf` and `sdk run`
+  load the lock only to record the feed set, print that error as an info line
+  and carry on, reading the org feed from its live channel head, so a teammate
+  on 1.2.0 can run them against the head of a channel the project pins.
+  `sbom`, `ext list` and `runtime list` did not read the lock in the check. That
+  is not a regression, since 1.2.0 never pinned an org feed. A project that
+  pins an org feed should set `cli_requirement` to a release that has pinning,
+  so every older CLI stops at load. A project with no pin is still written as
+  version 8 and is read as before. A pin of a feed that leaves the
+  config is dropped, and so is the reason for version 9. `ext fetch --locked`
+  never records a pin: an `org:` feed with no pin in the lock is an error that
+  names the feed and says `avocado install` records one,
+  and the command asks the feed for nothing and writes nothing for it, and a
+  pin that no longer matches the feed is an error there instead of a re-pin. A
+  project with an `org:` feed rebuilds its sysroots once after upgrading,
+  because the feed's paths move into its snapshot. A project that builds more
+  than one target must scope each `org:` feed with `targets:`. An unscoped feed
+  applies to every target, and a channel has `target/<machine>-ext` and a
+  snapshot pointer only for the machines it was rendered for, so for any other
+  target dnf fails on the missing extension repository, or the install stops
+  because no pointer is served, with an error that names `targets:`. A pinned
+  project sees an extension published later only after the render that
+  publishes it moves the channel's pointer and `avocado update` is run.
+- **The runtime version is no longer stamped into the rootfs image's
+  `os-release`.** `avocado build` wrote `AVOCADO_RUNTIME_VERSION` into the
+  image, and the version changes on every build. A freshly built rootfs image
+  (a clean checkout or CI cache, `avocado clean`, or a changed rootfs input)
+  therefore differed from the last one even when the OS was the same, and so
+  did its OS bundle. avocadoctl compares the bundle hash, so a device took such
+  a runtime as a new OS, wrote the other slot and rebooted for an update that
+  only changed an extension. `AVOCADO_OS_BUILD_ID` and `AVOCADO_RUNTIME_NAME`
+  are still stamped, and `avocadoctl runtime list` still reports the active
+  runtime's version. The first update from an image built before this change
+  to one built after it still applies an OS bundle once, because the two
+  differ by that line.
+  An existing rootfs image is rebuilt once after upgrading, so a builder with
+  a warm cache and a clean one produce the same OS bundle.
+- **`--connect-sign` help and the local-deploy warning name a claimed device.**
+  They said the flag is for a device that has received a Connect OTA update. A
+  device claimed in Connect holds the Connect server key as its trust anchor
+  before any OTA, so a deploy signed with the local key is rejected by it too.
+  Both texts now say so.
 - **TUF signing treats the keytype as data.** Root, targets, snapshot,
   timestamp and delegation metadata can now carry key lists and thresholds
   above 1, and each key is written with its own `keytype` and `scheme`. The
