@@ -466,18 +466,6 @@ impl ExtPublishCommand {
                 .and_then(|c| c.org.clone())
         });
         if let Some(config_error) = config_error {
-            // With the config unreadable only the environment can name a distro
-            // organization, and its refusals still come before the config error. Only the
-            // distro organization checks run: connect.org, the release and the channel are
-            // unknown, so any other refusal would hide the config error.
-            if let Some(distro_org) = env_distro_org() {
-                distro_org_guard(
-                    org.as_deref(),
-                    Some(&distro_org),
-                    self.private_channel.is_some(),
-                    std::env::var("AVOCADO_DISTRO_CHANNEL").ok().as_deref(),
-                )?;
-            }
             return Err(config_error);
         }
 
@@ -1414,8 +1402,8 @@ mod tests {
 
     #[test]
     fn distro_org_guard_without_an_org_only_asks_for_one_when_no_flag_is_given() {
-        // The unreadable-config path runs the guard alone: connect.org is unknown
-        // there, so a flag with no --org must not be refused.
+        // With no --org, the flag has no organization to check yet: it must not be
+        // refused here.
         assert!(distro_org_guard(None, Some(ORG), true, None).is_ok());
         let msg = distro_org_guard(None, Some(ORG), false, None)
             .unwrap_err()

@@ -386,11 +386,11 @@ fn private_channel_without_an_org_is_refused() {
 const GARBAGE_YAML: &str = "distro: {release: [\n";
 
 #[test]
-fn unreadable_config_does_not_hide_distro_org_from_env() {
+fn unreadable_config_error_comes_before_the_distro_org_refusal() {
     let dir = project(Some(GARBAGE_YAML));
 
-    // AVOCADO_DISTRO_ORG still names the feed, so its refusal comes first, and
-    // it needs no login.
+    // The config error blocks every publish, so it is what the user sees first,
+    // not advice to add flags that cannot fix it. It needs no login.
     let server = FakeConnect::start();
     let out = publish(
         dir.path(),
@@ -400,11 +400,9 @@ fn unreadable_config_does_not_hide_distro_org_from_env() {
     );
     assert!(!out.status.success(), "stdout: {}", stdout(&out));
     let err = stderr(&out);
-    assert!(
-        err.contains(&format!("distro.org (or AVOCADO_DISTRO_ORG) is {ORG}")),
-        "{err}"
-    );
-    assert!(err.contains("--private-channel"), "{err}");
+    assert!(err.contains("Failed to parse"), "{err}");
+    assert!(!err.contains("--private-channel"), "{err}");
+    assert!(!err.contains("distro.org"), "{err}");
     assert_eq!(server.total(), 0);
     let out = publish(
         dir.path(),
@@ -413,11 +411,7 @@ fn unreadable_config_does_not_hide_distro_org_from_env() {
         &[("AVOCADO_DISTRO_ORG", ORG)],
     );
     assert!(!stderr(&out).contains("Not logged in"), "{}", stderr(&out));
-    assert!(
-        stderr(&out).contains("distro.org (or AVOCADO_DISTRO_ORG) is"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(stderr(&out).contains("Failed to parse"), "{}", stderr(&out));
 
     // With a private target named the guard passes and the config error is
     // what the user sees.
