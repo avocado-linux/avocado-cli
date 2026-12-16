@@ -385,21 +385,25 @@ fn machines_distro_org(
     Ok(Some(first_org.to_string()))
 }
 
-/// The machines whose `distro.target-<machine>` block has an `org` key, read from the raw
-/// config. A publish that names no machine covers all of them, and the loader folds the
-/// blocks away for any one target, so this is the only view that sees a block of a machine
-/// other than the default. Only the names are taken: the organization is what the loader
-/// resolves for each, templates and `AVOCADO_DISTRO_ORG` included. Pure.
+/// Collect target blocks that can change the resolved organization. Overrides
+/// are folded before interpolation, so a templated base org can depend on any
+/// field in the block, even if the block has no org key.
 fn target_block_machines(config_yaml: &str) -> Result<Vec<String>> {
     let root: serde_yaml::Value = serde_yaml::from_str(config_yaml)?;
     let Some(serde_yaml::Value::Mapping(distro)) = root.get("distro") else {
         return Ok(Vec::new());
     };
+    let templated_org = distro
+        .get("org")
+        .and_then(serde_yaml::Value::as_str)
+        .is_some_and(|org| org.contains("{{"));
     Ok(distro
         .iter()
         .filter_map(|(key, block)| {
             let machine = key.as_str()?.strip_prefix("target-")?;
-            block.get("org")?;
+            if !templated_org {
+                block.get("org")?;
+            }
             Some(machine.to_string())
         })
         .collect())
@@ -616,7 +620,7 @@ impl ExtPublishCommand {
         {
             let blocks = target_block_machines(content)
                 .with_context(|| format!("cannot parse {}", self.config))?;
-            // RPM targets can change the decision only when a target overrides org.
+            // Include RPM targets when a block can change the resolved org.
             // Inspect the same bytes that will be hashed and uploaded.
             let guarded = if machines.is_empty() || blocks.is_empty() {
                 machines.clone()

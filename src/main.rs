@@ -1041,8 +1041,8 @@ enum ConnectExtCommands {
         /// Needed, unless the channel already names `orgs/<org>/...`, when a
         /// published machine resolves a distro.org. Checks requested machines
         /// and the RPM's avocado-target provides. For all targets, checks the
-        /// default target, inherited distro.org and every target block with
-        /// an org. An org under repos describes a read-only source and does
+        /// default target, inherited distro.org and every target block that can
+        /// change it. An org under repos describes a read-only source and does
         /// not affect this check.
         #[arg(long, value_name = "BRANCH")]
         private_channel: Option<String>,

@@ -1671,3 +1671,25 @@ fn a_default_target_block_org_over_a_different_base_is_refused() {
         assert_eq!(server.total(), 0, "{env:?}");
     }
 }
+
+#[test]
+fn a_target_can_change_an_inherited_org_through_interpolation() {
+    let yaml = format!(
+        "distro:\n  release: '2026'\n  channel: {ORG}\n  org: '{{{{ config.distro.channel }}}}'\n  target-imx93:\n    channel: {OTHER_ORG}\n"
+    );
+    let dir = project(Some(&yaml));
+    write_rpm(dir.path(), &MACHINES);
+    for extra in [&[][..], &["--targets", "qemux86-64"]] {
+        let server = FakeConnect::start();
+        let mut args = vec!["--org", ORG, "--private-channel", "main"];
+        args.extend_from_slice(extra);
+        let out = publish(dir.path(), Some(&server), &args, &[]);
+        assert!(!out.status.success(), "{args:?}: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("imx93") && err.contains(OTHER_ORG) && err.contains(ORG),
+            "{err}"
+        );
+        assert_eq!(server.total(), 0);
+    }
+}

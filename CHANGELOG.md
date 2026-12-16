@@ -71,7 +71,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   determine where Connect distributes the package. A narrower request cannot
   hide a private machine. If the RPM declares a wildcard or no targets, or the
   request covers all targets, the guard checks the default target, every
-  `distro.target-<machine>` block with an organization, and the base
+  `distro.target-<machine>` block that can change the organization (including
+  overrides used by a templated `org`), and the base
   `distro.org` inherited by machines without a block. A `supported_targets`
   list containing `*`, including `[imx93, '*']`, sends `target_machines: []`.
   The config is read once, so `-C /dev/stdin` works for multiple machines.
