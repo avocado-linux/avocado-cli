@@ -274,13 +274,19 @@ struct PublishTarget {
 }
 
 /// One channel segment as the server accepts it for a branch:
-/// `[a-z0-9][a-z0-9._-]{0,62}`.
+/// `[a-z0-9][a-z0-9._-]{0,62}`, without `..` and without a `-target`, `-sdk` or `-snap`
+/// token.
 fn is_channel_segment(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
         && s.len() <= 63
         && chars
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+        && !s.contains("..")
+        && !s
+            .split('-')
+            .skip(1)
+            .any(|token| matches!(token, "target" | "sdk" | "snap"))
 }
 
 /// A plain channel value that already starts with `orgs/` names a private channel by
@@ -352,7 +358,7 @@ fn resolve_publish_target(
         )?;
         anyhow::ensure!(
             is_channel_segment(branch),
-            "--private-channel takes one branch name such as main, not a channel path; the organization comes from --org or connect.org"
+            "--private-channel takes one branch name such as main: lowercase letters, digits, '.', '_' or '-', starting with a letter or digit, at most 63 characters, without '..' or a -target, -sdk or -snap token; the organization comes from --org or connect.org"
         );
         // Connect falls back to the caller's own organization for an id it does
         // not know, and the server spells a private channel with the lowercase
@@ -1304,7 +1310,7 @@ mod tests {
 
     #[test]
     fn publish_target_flag_takes_one_branch_segment() {
-        let branch_refusal = "--private-channel takes one branch name such as main, not a channel path; the organization comes from --org or connect.org";
+        let branch_refusal = "--private-channel takes one branch name such as main: lowercase letters, digits, '.', '_' or '-', starting with a letter or digit, at most 63 characters, without '..' or a -target, -sdk or -snap token; the organization comes from --org or connect.org";
         let too_long = "a".repeat(64);
         for bad in [
             "",
@@ -1315,6 +1321,10 @@ mod tests {
             "-x",
             "a b",
             "ä",
+            "a..b",
+            "x-sdk",
+            "x-target",
+            "edge-snap-1",
             too_long.as_str(),
         ] {
             assert_eq!(
@@ -1324,7 +1334,16 @@ mod tests {
             );
         }
         let longest = "a".repeat(63);
-        for good in ["main", "dev", "a", "0x", "release-1.2_x", longest.as_str()] {
+        for good in [
+            "main",
+            "dev",
+            "a",
+            "0x",
+            "release-1.2_x",
+            "sdkish",
+            "snapshot",
+            longest.as_str(),
+        ] {
             assert!(flagged(Some(ORG), good, None).is_ok(), "{good:?}");
         }
     }
