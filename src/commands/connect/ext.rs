@@ -333,7 +333,10 @@ fn resolve_publish_target(
             channel,
         });
     }
-    if let Some(distro_org) = distro_org {
+    // A channel value that already starts with `orgs/` names a private channel by itself
+    // (the hand-written form this flag replaces), so it is not the leak refused below.
+    let names_private = plain_channel.is_some_and(|c| c.starts_with("orgs/"));
+    if let Some(distro_org) = distro_org.filter(|_| !names_private) {
         let channel = match plain_channel {
             Some(c) => format!("channel '{c}'"),
             None => "the plain channel".to_string(),
@@ -350,11 +353,7 @@ fn resolve_publish_target(
     let channel = plain_channel.context(
         "no target feed channel - set distro.channel in avocado.yaml (or AVOCADO_DISTRO_CHANNEL)",
     )?;
-    let kind = if channel.starts_with("orgs/") {
-        "private"
-    } else {
-        "public"
-    };
+    let kind = if names_private { "private" } else { "public" };
     Ok(PublishTarget {
         organization_id: org.map(str::to_string),
         channel: channel.to_string(),
@@ -1142,6 +1141,15 @@ mod tests {
     fn publish_target_labels_an_orgs_channel_value_private() {
         let channel = format!("orgs/{ORG}/main");
         let t = target(Some(ORG), None, Some(&channel)).unwrap();
+        assert_eq!(t.channel, channel);
+        assert_eq!(t.label, format!("private channel 2026/{channel}"));
+    }
+
+    #[test]
+    fn publish_target_distro_org_with_an_orgs_channel_value_is_not_the_leak() {
+        // The refusal says the channel would be public; an orgs/ value is not.
+        let channel = format!("orgs/{ORG}/main");
+        let t = target(Some(ORG), Some(ORG), Some(&channel)).unwrap();
         assert_eq!(t.channel, channel);
         assert_eq!(t.label, format!("private channel 2026/{channel}"));
     }

@@ -137,8 +137,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`avocado connect ext publish` refuses a publish that would reach the public
   feed from a project on a private feed.** With `distro.org` (or
   `AVOCADO_DISTRO_ORG`) set, publish now stops unless `--private-channel
-  <branch>` names a private target, and it refuses a publish organization that
-  differs from `distro.org`. Before, the organization plus a plain
+  <branch>` names a private target (a channel value that already starts with
+  `orgs/` counts as one), and it refuses a publish organization that differs
+  from `distro.org`. Before, the organization plus a plain
   `distro.channel` filed the package in the public feed, because the server
   reads a channel without an `orgs/<org>/` prefix as public and publish never
   looked at `distro.org`. A publish with no `distro.org` is unchanged. The
