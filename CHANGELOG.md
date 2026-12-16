@@ -75,7 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   organization takes no part in that comparison. A publish that lists no
   machines keeps using the default target's `distro.org`. A `repos:` entry with
   `org:` is not read: it names a feed the project reads, not where it
-  publishes.
+  publishes. Config warnings can repeat once per published machine.
 
 ### Changed
 - **An `org:` feed must have a snapshot to pin, and a pinned project needs this
@@ -202,17 +202,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AVOCADO_DISTRO_ORG`) set, a script must add `--private-channel <branch>`, or
   clear `distro.org` for a public publish.
 - **`avocado connect ext publish` fails on an `avocado.yaml` that exists but
-  cannot be loaded.** A missing file is still fine.
+  cannot be loaded.** A missing default `avocado.yaml` is still fine (an
+  explicit `-C` path must exist, see below).
 - **An uppercase organization UUID in `distro.org` or an `org:` feed is
   refused.** Write it in lowercase, the form publish uses in the feed path.
 - **`avocado connect ext publish` fails on a `-C` path that does not exist.**
-  An explicit `-C`/`--config` path that does not exist, a dangling symlink
-  included, used to read as an absent config, so a typo hid a `distro.org` that
-  lives only in that file and the publish went to the public channel. It is now
-  an error that names the path. The default `avocado.yaml` may still be absent,
-  so CI that publishes with environment variables alone is unaffected. A job
-  that passes `-C` to a file present only on some runners drops `-C` or creates
-  the file.
+  An explicit `-C`/`--config` path that does not exist, a dangling symlink, a
+  symlink loop or a path under a regular file included, used to read as an
+  absent config, so a typo hid a `distro.org` that lives only in that file and
+  the publish went to the public channel. It is now an error that names the
+  path. The default `avocado.yaml` may still be absent, so CI that publishes
+  with environment variables alone is unaffected. A job that passes `-C` to a
+  file present only on some runners drops `-C` or creates the file.
+- **`avocado connect ext publish` refuses machines that disagree on
+  `distro.org`, an empty `--targets`, and a config it cannot read again.** A
+  publish whose machines resolve different `distro.org` values used to go
+  through; it is now refused naming both machines, and the fix is one
+  `--targets` run per machine. A `--targets` value that names no machine (an
+  unset variable in `--targets "$TARGETS"`) used to publish for all targets
+  past the per-machine check; it is now an error, and omitting the flag uses
+  `supported_targets`. When machines are listed the config is read once per
+  machine, so `-C` must be a regular file, not a pipe. A config that loads for
+  the default target but not for a listed machine stops the publish, naming the
+  machine.
 
 ### Fixed
 - **Signing out of the default Connect profile no longer leaves you signed

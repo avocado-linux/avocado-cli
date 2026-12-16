@@ -552,6 +552,8 @@ fn config_that_cannot_be_checked_is_an_error_not_an_absent_file() {
         // The real cause, not the loader's "not found" for a file that exists.
         assert!(err.contains("Permission denied"), "{err}");
         assert!(!err.contains("not found"), "{err}");
+        // Not the explicit-path error either: the file may exist.
+        assert!(!err.contains("must exist"), "{err}");
         assert_eq!(server.total(), 0, "an unreadable config must not publish");
     }
 }
@@ -1057,4 +1059,106 @@ fn repos_entry_with_org_is_not_a_private_feed_signal() {
         "{}",
         stdout(&out)
     );
+}
+
+/// An explicit `--targets` that names no machine used to discard `supported_targets`
+/// and publish for all targets, skipping the per-machine guard (an unset CI variable
+/// in `--targets "$TARGETS"` reaches it).
+#[test]
+fn targets_that_name_no_machine_are_refused() {
+    let dir = project(Some(&machine_config(None, &[("imx93", ORG)], &MACHINES)));
+    let cases: [&[&str]; 3] = [&["--targets", ""], &["--targets", ","], &["--targets="]];
+    for extra in cases {
+        let server = FakeConnect::start();
+        let mut args = vec!["--org", ORG];
+        args.extend_from_slice(extra);
+
+        let out = publish(dir.path(), Some(&server), &args, &[]);
+
+        assert!(
+            !out.status.success(),
+            "{extra:?} must fail, stdout: {}",
+            stdout(&out)
+        );
+        let err = stderr(&out);
+        assert!(err.contains("--targets"), "{extra:?}: {err}");
+        assert_eq!(
+            server.total(),
+            0,
+            "{extra:?}: a refused publish sends nothing"
+        );
+    }
+}
+
+/// An explicit path that cannot exist for a reason other than a missing entry (a
+/// parent that is a regular file, a symlink loop) is the same mistake as a missing
+/// path: the error names it instead of the distro.org refusal from the environment.
+#[cfg(unix)]
+#[test]
+fn explicit_config_path_that_cannot_exist_is_an_error_naming_it() {
+    let dir = project(None);
+    fs::write(dir.path().join("notadir"), "x").unwrap();
+    std::os::unix::fs::symlink("loop.yaml", dir.path().join("loop.yaml")).unwrap();
+    for path in ["notadir/avocado.yaml", "loop.yaml"] {
+        let server = FakeConnect::start();
+
+        let out = publish(
+            dir.path(),
+            Some(&server),
+            &["--org", ORG, "-C", path],
+            &[
+                ("AVOCADO_DISTRO_RELEASE", "2026"),
+                ("AVOCADO_DISTRO_CHANNEL", "edge"),
+                ("AVOCADO_DISTRO_ORG", ORG),
+            ],
+        );
+
+        assert!(!out.status.success(), "{path}: stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains(path), "{path}: {err}");
+        assert!(
+            !err.contains("no private target was named"),
+            "{path}: the path error must come first: {err}"
+        );
+        assert_eq!(server.total(), 0, "{path}");
+    }
+}
+
+/// Publishing for several machines reads the config once per machine, so a config
+/// that can be read only once (a pipe) would give every machine after the first read
+/// an empty config and no distro.org.
+#[cfg(target_os = "linux")]
+#[test]
+fn piped_config_is_refused_when_machines_are_listed() {
+    let server = FakeConnect::start();
+    let dir = project(None);
+    let yaml = machine_config(Some(ORG), &[], &MACHINES);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_avocado"))
+        .args(["connect", "ext", "publish", "acme-ext-1.0.0-r0.noarch.rpm"])
+        .args(["--org", ORG, "-C", "/dev/stdin"])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("AVOCADO_CONNECT_TOKEN", "test-token")
+        .env("AVOCADO_CONNECT_URL", &server.url)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(yaml.as_bytes())
+        .unwrap();
+
+    let out = child.wait_with_output().unwrap();
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("/dev/stdin"), "{err}");
+    assert!(err.contains("regular file"), "{err}");
+    assert_eq!(server.total(), 0);
 }

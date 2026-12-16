@@ -479,6 +479,18 @@ impl ExtPublishCommand {
                     self.config
                 ),
                 Ok(false) => (None, None),
+                // A typed path that cannot exist for another reason (a parent that is a
+                // regular file, a symlink loop) is the same mistake as a missing one. Only
+                // PermissionDenied means the file may exist and cannot be checked.
+                Err(io)
+                    if self.config_explicit
+                        && io.kind() != std::io::ErrorKind::PermissionDenied =>
+                {
+                    anyhow::bail!(
+                        "config file {} cannot exist: a path given with -C/--config must exist ({io})",
+                        self.config
+                    )
+                }
                 Ok(true) => (None, Some(e)),
                 Err(io) => (
                     None,
@@ -505,11 +517,21 @@ impl ExtPublishCommand {
         // carries an `avocado-target(*)` provide, and the feed server expands it to every
         // known target feed on ingest.
         let machines: Vec<String> = match &self.targets {
-            Some(t) => t
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            Some(t) => {
+                let listed: Vec<String> = t
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                // An empty override (an unset CI variable in `--targets "$TARGETS"`) would
+                // discard supported_targets and publish for all targets, past the
+                // per-machine guard below.
+                anyhow::ensure!(
+                    !listed.is_empty(),
+                    "--targets names no machine: omit it to publish for supported_targets"
+                );
+                listed
+            }
             None => project_cfg
                 .as_ref()
                 .and_then(|c| c.get_supported_targets())
@@ -537,6 +559,13 @@ impl ExtPublishCommand {
         // publish for all targets), the single resolution stands. Loading a machine can fail
         // where the default target loads, and that is an error, never a skipped machine.
         let distro_org = if project_cfg.is_some() && !machines.is_empty() {
+            // The config is read once per machine, so it has to be readable more than once:
+            // a pipe would give every machine after the first read an empty config.
+            anyhow::ensure!(
+                std::fs::metadata(&self.config).is_ok_and(|m| m.is_file()),
+                "config file {} is not a regular file: publishing for several machines reads it once per machine",
+                self.config
+            );
             let machine_orgs = machines
                 .iter()
                 .map(|machine| -> Result<(String, Option<String>)> {

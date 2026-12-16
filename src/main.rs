@@ -1040,7 +1040,9 @@ enum ConnectExtCommands {
         /// instead of the distro channel. The organization comes from --org or
         /// connect.org; the release still comes from distro.release. Command
         /// line only: no environment variable or avocado.yaml key sets it.
-        /// Required when any published machine resolves a distro.org. A
+        /// Needed, unless the channel already names orgs/<org>/..., when a
+        /// published machine (with none listed, the default target) resolves a
+        /// distro.org. A
         /// repos: entry with org: does not count, because it names a feed the
         /// project reads, not where it publishes
         #[arg(long, value_name = "BRANCH")]
