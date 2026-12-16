@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::commands::connect::client;
+use crate::utils::config::Config;
 use crate::utils::output::{print_info, print_success, OutputLevel};
 
 fn http_client() -> Result<reqwest::Client> {
@@ -371,7 +372,7 @@ fn machines_distro_org(
         .find(|(_, distro_org)| !distro_org.eq_ignore_ascii_case(first_org))
     {
         anyhow::bail!(
-            "machines {first_machine} and {other_machine} resolve different distro.org values ({first_org} and {other_org}): all machines of one publish go into one channel, so publish them in separate runs with --targets"
+            "machines {first_machine} and {other_machine} resolve different distro.org values ({first_org} and {other_org}): all machines of one publish go into one channel, so package and publish separate RPMs for each organization"
         );
     }
     let names = with_org
@@ -462,16 +463,33 @@ fn env_distro_org() -> Option<String> {
         .filter(|o| !o.is_empty())
 }
 
-/// The config is read again after it was loaded, so it has to be readable more than once:
-/// a pipe is empty the second time.
-fn ensure_regular_config(path: &str, reason: &str) -> Result<()> {
-    let meta =
-        std::fs::metadata(path).with_context(|| format!("cannot read config file {path}"))?;
-    anyhow::ensure!(
-        meta.is_file(),
-        "config file {path} is not a regular file: {reason}"
-    );
-    Ok(())
+/// Ingest routes by the RPM's provides. The request's target_machines is only
+/// a record of the request, so it cannot narrow the set checked here.
+/// An empty result denotes all targets, including legacy RPMs with no target.
+fn guarded_machines(listed: &[String], mut bytes: &[u8]) -> Result<Vec<String>> {
+    let metadata = rpm::PackageMetadata::parse(&mut bytes).context("cannot read RPM header")?;
+    let mut machines = listed.to_vec();
+    let mut found = false;
+    for provide in metadata
+        .get_provides()
+        .context("cannot read RPM provides")?
+    {
+        let Some(rest) = provide.name.strip_prefix("avocado-target(") else {
+            continue;
+        };
+        let machine = rest
+            .strip_suffix(')')
+            .filter(|s| !s.is_empty())
+            .context("invalid avocado-target provide in RPM")?;
+        if machine.contains('*') {
+            return Ok(Vec::new());
+        }
+        found = true;
+        if !machines.iter().any(|m| m == machine) {
+            machines.push(machine.to_string());
+        }
+    }
+    Ok(if found { machines } else { Vec::new() })
 }
 
 pub struct ExtPublishCommand {
@@ -498,40 +516,36 @@ impl ExtPublishCommand {
         // platform (Peridio) org, which connect fills in server-side for super-admins.
         // When given (flag or connect.org), it publishes into that tenant org and
         // selects a matching auth profile.
-        // A config that exists but fails to load is an error, since it may hold distro.org;
-        // an absent file is fine, since CI publishes with environment variables alone.
-        let (project_cfg, config_error) = match crate::utils::config::load_config(&self.config) {
-            Ok(cfg) => (Some(cfg), None),
-            // `try_exists`, not `exists`: a permission error reads as "absent" there.
-            Err(e) => match Path::new(&self.config).try_exists() {
-                // The default path may be absent (CI publishes with environment variables
-                // alone), but a path typed with -C names a file the user expects to hold
-                // distro.org, so a typo or a dangling symlink must not read as no config.
-                Ok(false) if self.config_explicit => anyhow::bail!(
+        // Read once: reopening /dev/fd/N can share the first read's EOF offset,
+        // even when the descriptor points at a regular file.
+        let yaml = match std::fs::read_to_string(&self.config) {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                anyhow::ensure!(
+                    !self.config_explicit,
                     "config file {} not found: a path given with -C/--config must exist",
                     self.config
-                ),
-                Ok(false) => (None, None),
-                Ok(true) => (None, Some(e)),
-                Err(io) => (
-                    None,
-                    Some(
-                        anyhow::Error::new(io)
-                            .context(format!("cannot read config file {}", self.config)),
-                    ),
-                ),
-            },
+                );
+                None
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot read config file {}", self.config))
+            }
         };
+        let project_cfg = yaml
+            .as_deref()
+            .map(|content| {
+                crate::utils::config_lint::warn_ignored_keys_once(Path::new(&self.config), content);
+                Config::load_from_yaml_str(content)
+                    .with_context(|| format!("Failed to parse YAML config file: {}", self.config))
+            })
+            .transpose()?;
         let org = self.org.clone().or_else(|| {
             project_cfg
                 .as_ref()
                 .and_then(|c| c.connect.as_ref())
                 .and_then(|c| c.org.clone())
         });
-        if let Some(config_error) = config_error {
-            return Err(config_error);
-        }
-
         // Target machines: an explicit --targets overrides; otherwise derive from the
         // project's avocado.yaml `supported_targets` (never a hardcoded list). A wildcard or
         // unset `supported_targets` ("all targets") yields an empty list here - the RPM still
@@ -596,78 +610,49 @@ impl ExtPublishCommand {
             .as_ref()
             .and_then(|c| c.get_distro_channel())
             .or_else(|| std::env::var("AVOCADO_DISTRO_CHANNEL").ok());
-        // The distro organization is resolved for each machine this publish covers: a
-        // `distro.target-<machine>` block can set it for one machine only, and the single load
-        // above sees just the default target. With no config, the environment variable alone
-        // stands. A publish that names no machine covers all targets and is resolved in the
-        // branch below, from the default target, the base org and every block. Loading a
-        // machine can fail where the default target loads, and that is an error, never a
-        // skipped machine.
-        let distro_org = if project_cfg.is_some() && !machines.is_empty() {
-            // A pipe would give every machine after the first read an empty config.
-            ensure_regular_config(
-                &self.config,
-                "publishing for several machines reads it once per machine",
-            )?;
-            let machine_orgs = machines
-                .iter()
-                .map(|machine| -> Result<(String, Option<String>)> {
-                    let cfg =
-                        crate::utils::config::Config::load_for_target(&self.config, Some(machine))
-                            .with_context(|| {
-                                format!("cannot load {} for machine {machine}", self.config)
-                            })?;
-                    Ok((machine.clone(), cfg.get_distro_org()))
-                })
-                .collect::<Result<Vec<_>>>()?;
+        let path = Path::new(&self.rpm);
+        let bytes = std::fs::read(path).with_context(|| format!("Failed to read {}", self.rpm))?;
+        let distro_org = if let (Some(content), Some(cfg)) = (yaml.as_deref(), project_cfg.as_ref())
+        {
+            let blocks = target_block_machines(content)
+                .with_context(|| format!("cannot parse {}", self.config))?;
+            // RPM targets can change the decision only when a target overrides org.
+            // Inspect the same bytes that will be hashed and uploaded.
+            let guarded = if machines.is_empty() || blocks.is_empty() {
+                machines.clone()
+            } else {
+                guarded_machines(&machines, &bytes)?
+            };
+            let load_org = |machine: &str, label: &str| -> Result<Option<String>> {
+                Ok(
+                    Config::load_from_yaml_str_for_target(content, Some(machine))
+                        .with_context(|| format!("cannot load {} for {label}", self.config))?
+                        .get_distro_org(),
+                )
+            };
+            let mut machine_orgs = Vec::new();
+            if guarded.is_empty() {
+                machine_orgs.push(("the default target".to_string(), cfg.get_distro_org()));
+                if !blocks.is_empty() {
+                    // Resolve the inherited org even if the default target clears it.
+                    let mut other = "no-target-block".to_string();
+                    while blocks.contains(&other) {
+                        other.push('_');
+                    }
+                    let label = "machines without a block";
+                    machine_orgs.push((label.to_string(), load_org(&other, label)?));
+                }
+            }
+            for machine in if guarded.is_empty() { blocks } else { guarded } {
+                let resolved = load_org(&machine, &format!("machine {machine}"))?;
+                machine_orgs.push((machine, resolved));
+            }
             machines_distro_org(
                 &machine_orgs,
                 org.as_deref(),
                 self.private_channel.is_some(),
                 plain_channel.as_deref(),
             )?
-        } else if let Some(cfg) = project_cfg.as_ref() {
-            // No machine is named, so the publish covers every target: the default target's
-            // organization, the base organization that each machine without a block inherits,
-            // and that of each machine with its own block all govern it. AVOCADO_DISTRO_ORG
-            // wins for every machine, as in the per-machine load, an empty value clearing it.
-            ensure_regular_config(
-                &self.config,
-                "publishing for all targets reads it again to check every target's block",
-            )?;
-            let content = std::fs::read_to_string(&self.config)
-                .with_context(|| format!("cannot read config file {}", self.config))?;
-            let blocks = target_block_machines(&content)
-                .with_context(|| format!("cannot parse {}", self.config))?;
-            if blocks.is_empty() {
-                cfg.get_distro_org()
-            } else {
-                // Each machine is loaded as the target, as on the per-machine path, so a
-                // templated org and AVOCADO_DISTRO_ORG resolve the same way. A machine
-                // without a block is one whose name no block carries.
-                let mut other = "no-target-block".to_string();
-                while blocks.contains(&other) {
-                    other.push('_');
-                }
-                let mut machine_orgs =
-                    vec![("the default target".to_string(), cfg.get_distro_org())];
-                let machines = std::iter::once(("machines without a block".to_string(), other))
-                    .chain(blocks.into_iter().map(|b| (b.clone(), b)));
-                for (label, machine) in machines {
-                    let cfg =
-                        crate::utils::config::Config::load_for_target(&self.config, Some(&machine))
-                            .with_context(|| {
-                                format!("cannot load {} for machine {machine}", self.config)
-                            })?;
-                    machine_orgs.push((label, cfg.get_distro_org()));
-                }
-                machines_distro_org(
-                    &machine_orgs,
-                    org.as_deref(),
-                    self.private_channel.is_some(),
-                    plain_channel.as_deref(),
-                )?
-            }
         } else {
             env_distro_org()
         };
@@ -693,8 +678,6 @@ impl ExtPublishCommand {
         let api = profile.api_url.trim_end_matches('/').to_string();
         let token = profile.token.clone();
 
-        let path = Path::new(&self.rpm);
-        let bytes = std::fs::read(path).with_context(|| format!("Failed to read {}", self.rpm))?;
         let size = bytes.len() as u64;
         let sha = sha256_hex(&bytes);
 
@@ -1674,7 +1657,7 @@ mod tests {
         // The disagreement wins over the guard, with the flag or without it.
         let pairs = [("imx93", Some(ORG)), ("rpi4", Some(OTHER_ORG))];
         let expected = format!(
-            "machines imx93 and rpi4 resolve different distro.org values ({ORG} and {OTHER_ORG}): all machines of one publish go into one channel, so publish them in separate runs with --targets"
+            "machines imx93 and rpi4 resolve different distro.org values ({ORG} and {OTHER_ORG}): all machines of one publish go into one channel, so package and publish separate RPMs for each organization"
         );
         assert_eq!(machines_refusal(&pairs, Some(ORG), true), expected);
         assert_eq!(machines_refusal(&pairs, Some(ORG), false), expected);

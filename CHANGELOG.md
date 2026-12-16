@@ -66,26 +66,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   publish organization (`--org`, else `connect.org`, a lowercase hyphenated
   UUID) and takes the release from `distro.release`.
 - **`avocado connect ext publish` resolves `distro.org` for each machine it
-  publishes.** The machines are those of `--targets`, else `supported_targets`,
-  and each is loaded as the target, so an organization set only in a
-  `distro.target-<machine>` block now requires `--private-channel`, and the
-  refusal names the machines that carry it. Machines that resolve different
-  organizations are refused with both machines and both values named, because
-  all machines of one publish go into one channel. A machine with no
-  organization takes no part in that comparison. A publish that lists no
-  machines (no `--targets`, `supported_targets` unset or `*`) covers every
-  target, so each `distro.target-<machine>` block that sets an organization is
-  checked together with the default target's and with the base `distro.org`
-  that every machine without a block inherits, even when the default target's
-  block clears it. A `supported_targets` list holding an entry of exactly `*`
-  counts as all targets; any other entry, `imx*` included, is a machine name
-  matched literally. A config that cannot be read twice (a pipe such as
-  `-C /dev/stdin`) is refused, as it is when machines are listed.
-  `AVOCADO_DISTRO_ORG` overrides every machine's organization on that path as
-  on the per-machine one, an empty value clearing it, and a templated block
-  `org` resolves as it does there. A `repos:` entry with
-  `org:` is not read: it names a feed the project reads, not where it
-  publishes. Config warnings can repeat once per published machine.
+  publishes.** The guard checks the requested machines (`--targets` or
+  `supported_targets`) and the RPM's `avocado-target(...)` provides, which
+  determine where Connect distributes the package. A narrower request cannot
+  hide a private machine. If the RPM declares a wildcard or no targets, or the
+  request covers all targets, the guard checks the default target, every
+  `distro.target-<machine>` block with an organization, and the base
+  `distro.org` inherited by machines without a block. A `supported_targets`
+  list containing `*`, including `[imx93, '*']`, sends `target_machines: []`.
+  The config is read once, so `-C /dev/stdin` works for multiple machines.
+  `AVOCADO_DISTRO_ORG` overrides every machine's organization. An empty
+  value clears it. An `org` in `repos` describes a feed the project reads
+  and does not affect publishing.
 
 ### Changed
 - **An `org:` feed must have a snapshot to pin, and a pinned project needs this
@@ -229,14 +221,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with environment variables alone is unaffected. A job that passes `-C` to a
   file present only on some runners drops `-C` or creates the file.
 - **`avocado connect ext publish` refuses machines that disagree on
-  `distro.org`, an empty `--targets`, and a config it cannot read again.** A
-  publish whose machines resolve different `distro.org` values used to go
-  through; it is now refused naming both machines, and the fix is one
-  `--targets` run per machine. A `--targets` value that names no machine (an
-  unset variable in `--targets "$TARGETS"`) used to publish for all targets
-  past the per-machine check; it is now an error, and omitting the flag uses
-  `supported_targets`. When machines are listed the config is read once per
-  machine, so `-C` must be a regular file, not a pipe. A config that loads for
+  `distro.org` and an empty `--targets`.** Package machines for different
+  organizations in separate RPMs. An empty variable in `--targets "$TARGETS"`
+  now fails. Omit the flag to use `supported_targets`. A config that loads for
   the default target but not for a listed machine stops the publish, naming the
   machine. A `supported_targets` that is an empty list or a string other than
   `*`, and a `--targets` wildcard, name no machine and are errors too: all

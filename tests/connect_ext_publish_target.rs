@@ -30,14 +30,21 @@ fn config(channel: &str, distro_org: Option<&str>, connect_org: Option<&str>) ->
     yaml
 }
 
-/// A temp project directory holding the fake RPM and, when given, avocado.yaml.
+fn write_rpm(dir: &Path, machines: &[&str]) {
+    let mut package = rpm::PackageBuilder::new("acme-ext", "1.0.0", "MIT", "noarch", "test");
+    for machine in machines {
+        package.provides(rpm::Dependency::any(format!("avocado-target({machine})")));
+    }
+    package
+        .build()
+        .unwrap()
+        .write_file(dir.join("acme-ext-1.0.0-r0.noarch.rpm"))
+        .unwrap();
+}
+
 fn project(yaml: Option<&str>) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("acme-ext-1.0.0-r0.noarch.rpm"),
-        b"not an rpm\n",
-    )
-    .unwrap();
+    write_rpm(dir.path(), &["qemux86-64"]);
     if let Some(yaml) = yaml {
         fs::write(dir.path().join("avocado.yaml"), yaml).unwrap();
     }
@@ -1252,15 +1259,18 @@ fn explicit_config_path_that_cannot_exist_is_an_error_naming_it() {
     }
 }
 
-/// Publishing for several machines reads the config once per machine, so a config
-/// that can be read only once (a pipe) would give every machine after the first read
-/// an empty config and no distro.org.
-#[cfg(target_os = "linux")]
+/// The second machine must see the same YAML even when the input is exhausted.
+#[cfg(unix)]
 #[test]
-fn piped_config_is_refused_when_machines_are_listed() {
+fn piped_config_checks_both_machines_from_one_read() {
+    let yaml = machine_config(None, &[("imx93", ORG)], &MACHINES);
+    assert_piped_refusal(&yaml, "imx93");
+}
+
+#[cfg(unix)]
+fn assert_piped_refusal(yaml: &str, expected: &str) {
     let server = FakeConnect::start();
     let dir = project(None);
-    let yaml = machine_config(Some(ORG), &[], &MACHINES);
     let mut child = Command::new(env!("CARGO_BIN_EXE_avocado"))
         .args(["connect", "ext", "publish", "acme-ext-1.0.0-r0.noarch.rpm"])
         .args(["--org", ORG, "-C", "/dev/stdin"])
@@ -1286,8 +1296,10 @@ fn piped_config_is_refused_when_machines_are_listed() {
 
     assert!(!out.status.success(), "stdout: {}", stdout(&out));
     let err = stderr(&out);
-    assert!(err.contains("/dev/stdin"), "{err}");
-    assert!(err.contains("regular file"), "{err}");
+    assert!(
+        err.contains(expected) && err.contains("--private-channel"),
+        "{err}"
+    );
     assert_eq!(server.total(), 0);
 }
 
@@ -1458,7 +1470,7 @@ fn an_all_targets_publish_compares_the_avocado_target_block_with_the_others() {
 
 /// Only a `supported_targets` entry that is exactly `*` means all targets. The rest of
 /// the CLI matches entries literally (`Config::is_target_supported`), so `imx*` is one
-/// machine name that matches no block, and the per-machine guard sees only it.
+/// literal request entry. The RPM in this test provides only qemux86-64.
 #[test]
 fn a_supported_targets_glob_entry_is_a_machine_name_not_all_targets() {
     let server = FakeConnect::start();
@@ -1490,6 +1502,18 @@ fn a_supported_targets_list_holding_a_bare_wildcard_is_all_targets() {
     assert!(!out.status.success(), "stdout: {}", stdout(&out));
     assert!(stderr(&out).contains("rpi5"), "{}", stderr(&out));
     assert_eq!(server.total(), 0);
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        server.publishes()[0]["target_machines"],
+        serde_json::json!([])
+    );
 }
 
 /// Machine names match `distro.target-<machine>` exactly, as the config loader does: a
@@ -1498,6 +1522,7 @@ fn a_supported_targets_list_holding_a_bare_wildcard_is_all_targets() {
 #[test]
 fn a_machine_name_matches_its_block_in_the_same_case_only() {
     let dir = project(Some(&base_org_config("''", None)));
+    write_rpm(dir.path(), &["imx93"]);
 
     let server = FakeConnect::start();
     let out = publish(
@@ -1521,50 +1546,46 @@ fn a_machine_name_matches_its_block_in_the_same_case_only() {
     assert_eq!(server.publishes().len(), 1);
 }
 
-/// An all-targets publish reads the config a second time to scan its blocks, so a
-/// config that cannot be read twice is refused, as it is per machine.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
-fn piped_config_is_refused_on_an_all_targets_publish() {
-    let server = FakeConnect::start();
-    let dir = project(None);
-    let yaml = base_org_config("''", None);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_avocado"))
-        .args(["connect", "ext", "publish", "acme-ext-1.0.0-r0.noarch.rpm"])
-        .args([
-            "--org",
-            ORG,
-            "--private-channel",
-            "main",
-            "-C",
-            "/dev/stdin",
-        ])
-        .current_dir(dir.path())
-        .env_clear()
-        .env("HOME", dir.path())
-        .env("XDG_CONFIG_HOME", dir.path())
-        .env("AVOCADO_CONNECT_TOKEN", "test-token")
-        .env("AVOCADO_CONNECT_URL", &server.url)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(yaml.as_bytes())
-        .unwrap();
-
-    let out = child.wait_with_output().unwrap();
-
-    assert!(!out.status.success(), "stdout: {}", stdout(&out));
-    let err = stderr(&out);
-    assert!(
-        err.contains("/dev/stdin") && err.contains("regular file"),
-        "{err}"
+fn piped_config_checks_the_inherited_org_on_an_all_targets_publish() {
+    assert_piped_refusal(
+        &base_org_config("''", Some("imx93")),
+        "machines without a block",
     );
+}
+
+#[test]
+fn request_cannot_hide_a_private_rpm_target() {
+    let dir = project(Some(&machine_config(
+        None,
+        &[("imx93", ORG)],
+        &["qemux86-64"],
+    )));
+    for targets in [&MACHINES[..], &["*"], &["imx*"], &[]] {
+        write_rpm(dir.path(), targets);
+        for args in [&["--org", ORG][..], &["--org", ORG, "--targets", "IMX93"]] {
+            let server = FakeConnect::start();
+            let out = publish(dir.path(), Some(&server), args, &[]);
+            assert!(!out.status.success(), "{targets:?} {args:?}");
+            assert!(stderr(&out).contains("imx93"), "{}", stderr(&out));
+            assert_eq!(server.total(), 0);
+        }
+    }
+}
+
+#[test]
+fn unreadable_rpm_header_cannot_skip_a_private_target() {
+    let dir = project(Some(&machine_config(
+        None,
+        &[("imx93", ORG)],
+        &["qemux86-64"],
+    )));
+    fs::write(dir.path().join("acme-ext-1.0.0-r0.noarch.rpm"), b"broken").unwrap();
+    let server = FakeConnect::start();
+    let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("RPM header"), "{}", stderr(&out));
     assert_eq!(server.total(), 0);
 }
 

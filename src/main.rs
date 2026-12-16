@@ -1039,12 +1039,11 @@ enum ConnectExtCommands {
         /// connect.org; the release still comes from distro.release. Command
         /// line only: no environment variable or avocado.yaml key sets it.
         /// Needed, unless the channel already names `orgs/<org>/...`, when a
-        /// published machine resolves a distro.org. With --targets that is each
-        /// machine listed; without it, the default target, the base distro.org
-        /// that every machine without a block inherits, and every
-        /// `distro.target-<machine>` block that sets an org. A
-        /// repos: entry with org: does not count, because it names a feed the
-        /// project reads, not where it publishes
+        /// published machine resolves a distro.org. Checks requested machines
+        /// and the RPM's avocado-target provides. For all targets, checks the
+        /// default target, inherited distro.org and every target block with
+        /// an org. An org under repos describes a read-only source and does
+        /// not affect this check.
         #[arg(long, value_name = "BRANCH")]
         private_channel: Option<String>,
         /// Extension name (default: parsed from the RPM filename)
@@ -1059,8 +1058,8 @@ enum ConnectExtCommands {
         /// Extension arch (default: parsed, else noarch)
         #[arg(long)]
         arch: Option<String>,
-        /// Override the target machines (comma-separated). Defaults to the project's
-        /// `supported_targets` from avocado.yaml; only pass this to override that.
+        /// Override the requested machines (comma-separated, default: supported_targets).
+        /// This cannot restrict distribution to fewer machines than the RPM provides.
         #[arg(long)]
         targets: Option<String>,
         /// Path to avocado.yaml configuration file. A path given here must exist;
