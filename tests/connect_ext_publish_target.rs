@@ -1441,3 +1441,50 @@ fn a_supported_targets_list_holding_a_bare_wildcard_is_all_targets() {
     assert!(stderr(&out).contains("rpi5"), "{}", stderr(&out));
     assert_eq!(server.total(), 0);
 }
+
+/// An all-targets publish reads the config a second time to scan its blocks, so a
+/// config that cannot be read twice is refused, as it is per machine.
+#[cfg(target_os = "linux")]
+#[test]
+fn piped_config_is_refused_on_an_all_targets_publish() {
+    let server = FakeConnect::start();
+    let dir = project(None);
+    let yaml = base_org_config("''", None);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_avocado"))
+        .args(["connect", "ext", "publish", "acme-ext-1.0.0-r0.noarch.rpm"])
+        .args([
+            "--org",
+            ORG,
+            "--private-channel",
+            "main",
+            "-C",
+            "/dev/stdin",
+        ])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("AVOCADO_CONNECT_TOKEN", "test-token")
+        .env("AVOCADO_CONNECT_URL", &server.url)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(yaml.as_bytes())
+        .unwrap();
+
+    let out = child.wait_with_output().unwrap();
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("/dev/stdin") && err.contains("regular file"),
+        "{err}"
+    );
+    assert_eq!(server.total(), 0);
+}

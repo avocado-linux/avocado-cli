@@ -472,6 +472,18 @@ fn env_distro_org() -> Option<String> {
         .filter(|o| !o.is_empty())
 }
 
+/// The config is read again after it was loaded, so it has to be readable more than once:
+/// a pipe is empty the second time.
+fn ensure_regular_config(path: &str, reason: &str) -> Result<()> {
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("cannot read config file {path}"))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "config file {path} is not a regular file: {reason}"
+    );
+    Ok(())
+}
+
 pub struct ExtPublishCommand {
     pub config: String,
     /// `-C`/`--config` was typed on the command line, not filled in by the default.
@@ -600,15 +612,11 @@ impl ExtPublishCommand {
         // publish for all targets), the single resolution stands. Loading a machine can fail
         // where the default target loads, and that is an error, never a skipped machine.
         let distro_org = if project_cfg.is_some() && !machines.is_empty() {
-            // The config is read once per machine, so it has to be readable more than once:
-            // a pipe would give every machine after the first read an empty config.
-            let meta = std::fs::metadata(&self.config)
-                .with_context(|| format!("cannot read config file {}", self.config))?;
-            anyhow::ensure!(
-                meta.is_file(),
-                "config file {} is not a regular file: publishing for several machines reads it once per machine",
-                self.config
-            );
+            // A pipe would give every machine after the first read an empty config.
+            ensure_regular_config(
+                &self.config,
+                "publishing for several machines reads it once per machine",
+            )?;
             let machine_orgs = machines
                 .iter()
                 .map(|machine| -> Result<(String, Option<String>)> {
@@ -631,16 +639,14 @@ impl ExtPublishCommand {
             // organization, the base organization that each machine without a block inherits,
             // and that of each machine with its own block all govern it.
             // AVOCADO_DISTRO_ORG wins for every machine, as in the per-machine load.
-            // A pipe was consumed by the load above and reads back empty, so only a regular
-            // file is scanned for blocks; a piped config keeps the default target's answer.
-            let (base_org, blocks) = if std::fs::metadata(&self.config).is_ok_and(|m| m.is_file()) {
-                let content = std::fs::read_to_string(&self.config)
-                    .with_context(|| format!("cannot read config file {}", self.config))?;
-                raw_distro_orgs(&content)
-                    .with_context(|| format!("cannot parse {}", self.config))?
-            } else {
-                (None, Vec::new())
-            };
+            ensure_regular_config(
+                &self.config,
+                "publishing for all targets reads it again to check every target's block",
+            )?;
+            let content = std::fs::read_to_string(&self.config)
+                .with_context(|| format!("cannot read config file {}", self.config))?;
+            let (base_org, blocks) = raw_distro_orgs(&content)
+                .with_context(|| format!("cannot parse {}", self.config))?;
             if blocks.is_empty() {
                 cfg.get_distro_org()
             } else {
