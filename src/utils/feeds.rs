@@ -1054,6 +1054,7 @@ impl ResolvedFeedSet {
                 }
             }
             if let Some(org) = &def.org {
+                Config::validate_org_uuid_case(org, &format!("repos.{name}.org"))?;
                 if !is_valid_feed_name(org) {
                     bail!(
                         "repos.{name}: `org: {org}` must be a single path segment matching \
@@ -5070,6 +5071,34 @@ distro:
         assert_eq!(c.get_distro_org(), None);
         assert_eq!(c.get_releasever().as_deref(), Some("2026/next"));
         std::env::remove_var("AVOCADO_DISTRO_ORG");
+    }
+
+    /// Publish writes an organization UUID into the channel in lowercase, and feed
+    /// paths are case-sensitive, so a feed that reads the same UUID in uppercase would
+    /// look in a directory nothing was published to.
+    #[test]
+    fn an_uppercase_org_uuid_is_refused_for_distro_org_and_for_an_org_feed() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let upper = ORG.to_uppercase();
+        let c = load(&format!(
+            "distro:\n  release: 2026\n  channel: next\n  org: {upper}\n"
+        ));
+        let err = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("distro.org") && err.contains(ORG), "{err}");
+        let c = load(&format!(
+            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: {upper}\n"
+        ));
+        let err = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("repos.acme") && err.contains(ORG), "{err}");
+        // A slug is not a UUID and stays as typed.
+        let c = load(&format!(
+            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: Acme\n"
+        ));
+        assert!(ResolvedFeedSet::resolve(&c, "t", Path::new("."), None).is_ok());
     }
 
     #[test]

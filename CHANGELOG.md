@@ -61,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the lock's `repo-snapshot` and the SBOM's feed provenance record the `org`. `AVOCADO_DISTRO_ORG`
   overrides the key; an empty value clears it. Omit `org` for Avocado's
   public feed, which is unchanged.
+- **`avocado connect ext publish --private-channel <BRANCH>` publishes into an
+  organization's private channel.** It targets `orgs/<org>/<BRANCH>` of the
+  publish organization (`--org`, else `connect.org`, a lowercase hyphenated
+  UUID) and takes the release from `distro.release`.
 
 ### Changed
 - **An `org:` feed must have a snapshot to pin, and a pinned project needs this
@@ -182,6 +186,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing so the field cannot be written. avocadoctl refuses to stream a
   runtime without that field, so until a release carries this change, a runtime
   built by an earlier CLI cannot stream to a device running that avocadoctl.
+- **`avocado connect ext publish` refuses a publish that would reach the public
+  feed from a project on a private feed.** With `distro.org` (or
+  `AVOCADO_DISTRO_ORG`) set, a script must add `--private-channel <branch>`, or
+  clear `distro.org` for a public publish.
+- **`avocado connect ext publish` fails on an `avocado.yaml` that exists but
+  cannot be loaded.** A missing file is still fine.
+- **An uppercase organization UUID in `distro.org` or an `org:` feed is
+  refused.** Write it in lowercase, the form publish uses in the feed path.
 
 ### Fixed
 - **Signing out of the default Connect profile no longer leaves you signed

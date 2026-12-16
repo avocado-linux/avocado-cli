@@ -1031,9 +1031,17 @@ enum ConnectExtCommands {
     Publish {
         /// Path to the extension RPM (from `avocado ext package`)
         rpm: String,
-        /// Organization ID (or set connect.org in avocado.yaml)
+        /// Organization ID (or set connect.org in avocado.yaml). With
+        /// --private-channel it is the organization whose channel is published
+        /// into, and must be its hyphenated UUID
         #[arg(long)]
         org: Option<String>,
+        /// Publish into the organization's private channel orgs/<org>/<BRANCH>
+        /// instead of the distro channel. The organization comes from --org or
+        /// connect.org; the release still comes from distro.release. Command
+        /// line only: no environment variable or avocado.yaml key sets it
+        #[arg(long, value_name = "BRANCH")]
+        private_channel: Option<String>,
         /// Extension name (default: parsed from the RPM filename)
         #[arg(long)]
         name: Option<String>,
@@ -4235,6 +4243,7 @@ async fn main() -> Result<()> {
                 ConnectExtCommands::Publish {
                     rpm,
                     org,
+                    private_channel,
                     name,
                     version,
                     release,
@@ -4249,6 +4258,7 @@ async fn main() -> Result<()> {
                     let cmd = commands::connect::ext::ExtPublishCommand {
                         config,
                         org,
+                        private_channel,
                         profile,
                         rpm,
                         name,
@@ -6580,5 +6590,36 @@ mod tests {
         };
         assert!(!args("0"));
         assert!(args("1"));
+    }
+
+    /// The value source of `--private-channel` for a publish command line, or
+    /// None when the line does not parse.
+    fn private_channel_source(
+        extra: &'static [&'static str],
+    ) -> Option<Option<clap::parser::ValueSource>> {
+        use clap::CommandFactory;
+        on_big_stack(move || {
+            let mut argv = vec!["avocado", "connect", "ext", "publish", "x.rpm"];
+            argv.extend_from_slice(extra);
+            let matches = Cli::command().try_get_matches_from(argv).ok()?;
+            let publish = matches
+                .subcommand_matches("connect")?
+                .subcommand_matches("ext")?
+                .subcommand_matches("publish")?;
+            Some(publish.value_source("private_channel"))
+        })
+    }
+
+    #[test]
+    fn ext_publish_private_channel_comes_from_the_command_line_only() {
+        use clap::parser::ValueSource;
+        // clap's `env` feature is off, so an `env =` attribute would not even
+        // compile; what is left to pin is that there is no default either.
+        assert_eq!(
+            private_channel_source(&["--private-channel", "main"]),
+            Some(Some(ValueSource::CommandLine))
+        );
+        assert_eq!(private_channel_source(&[]), Some(None));
+        assert_eq!(private_channel_source(&["--private-channel"]), None);
     }
 }

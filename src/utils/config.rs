@@ -6242,10 +6242,25 @@ impl Config {
         })
     }
 
+    /// Publish writes an organization UUID into the channel path in lowercase and feed
+    /// paths are case-sensitive, so a UUID written in uppercase would be read from a
+    /// directory nothing was published to. A slug is left as typed.
+    pub fn validate_org_uuid_case(org: &str, subject: &str) -> Result<()> {
+        let lower = org.to_ascii_lowercase();
+        if org.len() == 36 && org != lower && uuid::Uuid::parse_str(org).is_ok() {
+            anyhow::bail!(
+                "{subject}: '{org}' is an organization UUID and must be written in lowercase \
+                 ('{lower}'): the published feed path uses the lowercase form"
+            );
+        }
+        Ok(())
+    }
+
     /// `distro.org` is interpolated into the feed path, the token-mint URL and
     /// the generated dnf configuration, so it must be one URL-safe segment.
     pub fn validate_distro_org(&self) -> Result<()> {
         if let Some(org) = self.get_distro_org() {
+            Self::validate_org_uuid_case(&org, "distro.org")?;
             let ok = org.starts_with(|c: char| c.is_ascii_alphanumeric())
                 && org
                     .chars()
