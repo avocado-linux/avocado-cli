@@ -344,6 +344,46 @@ fn distro_org_guard(
     )
 }
 
+/// The distro organization that governs a publish covering `machines`, each paired with the
+/// organization its config resolves to (`distro.target-<machine>` blocks included).
+///
+/// All machines of one publish go into one channel, so one organization has to govern it: two
+/// machines that resolve different ones (ASCII case-insensitive, as the guard compares) are
+/// refused with both named, before the guard runs. A machine that resolves none takes no part
+/// in the comparison, since publishing it into the organization's private channel cannot leak
+/// it. The guard then runs on the one organization and its refusal names the machines that
+/// carry it. Pure, so every refusal is decided with no credentials and no network.
+fn machines_distro_org(
+    machines: &[(String, Option<String>)],
+    org: Option<&str>,
+    flag_given: bool,
+    plain_channel: Option<&str>,
+) -> Result<Option<String>> {
+    let with_org: Vec<(&str, &str)> = machines
+        .iter()
+        .filter_map(|(machine, distro_org)| Some((machine.as_str(), distro_org.as_deref()?)))
+        .collect();
+    let Some(&(first_machine, first_org)) = with_org.first() else {
+        return Ok(None);
+    };
+    if let Some(&(other_machine, other_org)) = with_org
+        .iter()
+        .find(|(_, distro_org)| !distro_org.eq_ignore_ascii_case(first_org))
+    {
+        anyhow::bail!(
+            "machines {first_machine} and {other_machine} resolve different distro.org values ({first_org} and {other_org}): all machines of one publish go into one channel, so publish them in separate runs with --targets"
+        );
+    }
+    let names = with_org
+        .iter()
+        .map(|(machine, _)| *machine)
+        .collect::<Vec<_>>()
+        .join(", ");
+    distro_org_guard(org, Some(first_org), flag_given, plain_channel)
+        .map_err(|e| anyhow::anyhow!("{e} (distro.org resolved for machines: {names})"))?;
+    Ok(Some(first_org.to_string()))
+}
+
 /// Pure so every refusal is decided with no credentials and no network.
 fn resolve_publish_target(
     org: Option<&str>,
@@ -491,10 +531,35 @@ impl ExtPublishCommand {
             .as_ref()
             .and_then(|c| c.get_distro_channel())
             .or_else(|| std::env::var("AVOCADO_DISTRO_CHANNEL").ok());
-        let distro_org = project_cfg
-            .as_ref()
-            .and_then(|c| c.get_distro_org())
-            .or_else(env_distro_org);
+        // The distro organization is resolved for each machine this publish covers: a
+        // `distro.target-<machine>` block can set it for one machine only, and the single load
+        // above sees just the default target. With no config, or no machines to resolve (a
+        // publish for all targets), the single resolution stands. Loading a machine can fail
+        // where the default target loads, and that is an error, never a skipped machine.
+        let distro_org = if project_cfg.is_some() && !machines.is_empty() {
+            let machine_orgs = machines
+                .iter()
+                .map(|machine| -> Result<(String, Option<String>)> {
+                    let cfg =
+                        crate::utils::config::Config::load_for_target(&self.config, Some(machine))
+                            .with_context(|| {
+                                format!("cannot load {} for machine {machine}", self.config)
+                            })?;
+                    Ok((machine.clone(), cfg.get_distro_org()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            machines_distro_org(
+                &machine_orgs,
+                org.as_deref(),
+                self.private_channel.is_some(),
+                plain_channel.as_deref(),
+            )?
+        } else {
+            project_cfg
+                .as_ref()
+                .and_then(|c| c.get_distro_org())
+                .or_else(env_distro_org)
+        };
         let PublishTarget {
             organization_id,
             channel: target_channel,
@@ -1417,5 +1482,110 @@ mod tests {
     fn publish_target_flag_checks_the_branch_before_the_org_uuid() {
         let msg = refusal(flagged(Some("acme"), "a/b", None));
         assert!(msg.contains("takes one branch name"), "{msg}");
+    }
+
+    const HEX_ORG: &str = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
+
+    /// `(machine, resolved distro.org)` pairs as the command builds them.
+    fn machines(pairs: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+        pairs
+            .iter()
+            .map(|(m, o)| (m.to_string(), o.map(str::to_string)))
+            .collect()
+    }
+
+    fn machines_refusal(
+        pairs: &[(&str, Option<&str>)],
+        org: Option<&str>,
+        flag_given: bool,
+    ) -> String {
+        machines_distro_org(&machines(pairs), org, flag_given, Some("next"))
+            .expect_err("expected a refusal")
+            .to_string()
+    }
+
+    #[test]
+    fn machines_distro_org_is_none_when_no_machine_sets_one() {
+        let none = machines(&[("a", None), ("b", None)]);
+        assert_eq!(
+            machines_distro_org(&none, Some(ORG), false, Some("next")).unwrap(),
+            None
+        );
+        assert_eq!(machines_distro_org(&[], None, false, None).unwrap(), None);
+    }
+
+    #[test]
+    fn machines_distro_org_refuses_an_org_on_the_second_machine_naming_only_it() {
+        // The guard's own sentence, then the machine that carries the organization.
+        let guard = distro_org_guard(Some(ORG), Some(ORG), false, Some("next"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            machines_refusal(&[("qemu", None), ("imx93", Some(ORG))], Some(ORG), false),
+            format!("{guard} (distro.org resolved for machines: imx93)")
+        );
+    }
+
+    #[test]
+    fn machines_distro_org_names_every_machine_that_carries_the_org() {
+        let msg = machines_refusal(
+            &[("a", Some(ORG)), ("b", None), ("c", Some(ORG))],
+            Some(ORG),
+            false,
+        );
+        assert!(
+            msg.ends_with("(distro.org resolved for machines: a, c)"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn machines_distro_org_returns_the_org_when_a_private_target_is_named() {
+        let pairs = machines(&[("qemu", None), ("imx93", Some(ORG))]);
+        assert_eq!(
+            machines_distro_org(&pairs, Some(ORG), true, Some("next")).unwrap(),
+            Some(ORG.to_string())
+        );
+    }
+
+    #[test]
+    fn machines_distro_org_refuses_machines_that_disagree_naming_both() {
+        // The disagreement wins over the guard, with the flag or without it.
+        let pairs = [("imx93", Some(ORG)), ("rpi4", Some(OTHER_ORG))];
+        let expected = format!(
+            "machines imx93 and rpi4 resolve different distro.org values ({ORG} and {OTHER_ORG}): all machines of one publish go into one channel, so publish them in separate runs with --targets"
+        );
+        assert_eq!(machines_refusal(&pairs, Some(ORG), true), expected);
+        assert_eq!(machines_refusal(&pairs, Some(ORG), false), expected);
+        assert_eq!(machines_refusal(&pairs, None, false), expected);
+    }
+
+    #[test]
+    fn machines_distro_org_compares_orgs_ignoring_ascii_case() {
+        let upper = HEX_ORG.to_uppercase();
+        let pairs = machines(&[("a", Some(HEX_ORG)), ("b", Some(upper.as_str()))]);
+        assert_eq!(
+            machines_distro_org(&pairs, Some(HEX_ORG), true, Some("next")).unwrap(),
+            Some(HEX_ORG.to_string())
+        );
+    }
+
+    #[test]
+    fn machines_distro_org_ignores_a_machine_with_no_org_in_the_comparison() {
+        let pairs = machines(&[("a", Some(ORG)), ("b", None), ("c", Some(ORG))]);
+        assert_eq!(
+            machines_distro_org(&pairs, Some(ORG), true, Some("next")).unwrap(),
+            Some(ORG.to_string())
+        );
+    }
+
+    #[test]
+    fn machines_distro_org_refuses_a_publish_org_that_differs_naming_the_machine() {
+        assert_eq!(
+            machines_refusal(&[("imx93", Some(ORG))], Some(OTHER_ORG), true),
+            format!(
+                "publish organization {OTHER_ORG} differs from distro.org {ORG}: pass --org {ORG}, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed (distro.org resolved for machines: imx93)"
+            )
+        );
     }
 }

@@ -729,3 +729,308 @@ fn default_config_path_may_be_absent_with_the_guard_env() {
     );
     assert!(!stderr(&out).contains("config"), "{}", stderr(&out));
 }
+
+/// A project config for a multi-machine publish: release 2026, channel next, an
+/// optional base `distro.org`, a `distro.target-<machine>` block per
+/// `(machine, org)` pair, and `machines` as `supported_targets`.
+fn machine_config(base_org: Option<&str>, blocks: &[(&str, &str)], machines: &[&str]) -> String {
+    let mut yaml = String::from("distro:\n  release: \"2026\"\n  channel: next\n");
+    if let Some(org) = base_org {
+        yaml.push_str(&format!("  org: {org}\n"));
+    }
+    for (machine, org) in blocks {
+        yaml.push_str(&format!("  target-{machine}:\n    org: {org}\n"));
+    }
+    yaml.push_str("supported_targets:\n");
+    for machine in machines {
+        yaml.push_str(&format!("  - {machine}\n"));
+    }
+    yaml
+}
+
+/// The machine carrying a block is listed second, so a check that only looks at
+/// the first machine would miss it.
+const MACHINES: [&str; 2] = ["qemux86-64", "imx93"];
+
+/// Another UUID in both cases, for the case-insensitive comparisons.
+const HEX_ORG: &str = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
+
+#[test]
+fn distro_org_set_for_one_machine_is_refused_before_any_request() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&machine_config(None, &[("imx93", ORG)], &MACHINES)));
+
+    let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("imx93"), "{err}");
+    assert!(err.contains("distro.org"), "{err}");
+    assert!(err.contains("--private-channel"), "{err}");
+    assert_eq!(server.total(), 0, "a refused publish must send nothing");
+}
+
+#[test]
+fn a_per_machine_org_differing_from_the_publish_org_is_refused() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&machine_config(
+        None,
+        &[("imx93", OTHER_ORG)],
+        &MACHINES,
+    )));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("imx93"), "{err}");
+    assert!(err.contains(ORG) && err.contains(OTHER_ORG), "{err}");
+    assert_eq!(server.total(), 0);
+}
+
+#[test]
+fn only_the_published_machines_count() {
+    let yaml = machine_config(None, &[("imx93", ORG)], &MACHINES);
+
+    // A machine that resolves no org publishes as before, alone.
+    let server = FakeConnect::start();
+    let dir = project(Some(&yaml));
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--targets", "qemux86-64", "--org", ORG],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["organization_id"], ORG);
+    assert_eq!(
+        sent[0]["target_machines"],
+        serde_json::json!(["qemux86-64"])
+    );
+
+    // The machine with the block, named by --targets, is refused.
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--targets", "imx93", "--org", ORG],
+        &[],
+    );
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    assert!(stderr(&out).contains("imx93"), "{}", stderr(&out));
+    assert_eq!(server.total(), 0);
+}
+
+#[test]
+fn machines_with_different_orgs_are_refused_naming_both() {
+    let yaml = machine_config(
+        None,
+        &[("imx93", ORG), ("rpi4", OTHER_ORG)],
+        &["imx93", "rpi4"],
+    );
+    let dir = project(Some(&yaml));
+
+    // With the flag, and without it (and without --org): the disagreement is the
+    // refusal either way, not only a missing private target.
+    for args in [&["--org", ORG, "--private-channel", "main"][..], &[][..]] {
+        let server = FakeConnect::start();
+        let out = publish(dir.path(), Some(&server), args, &[]);
+        assert!(!out.status.success(), "{args:?}: stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("imx93") && err.contains("rpi4"),
+            "{args:?}: {err}"
+        );
+        assert!(
+            err.contains(ORG) && err.contains(OTHER_ORG),
+            "{args:?}: {err}"
+        );
+        assert_eq!(server.total(), 0, "{args:?}");
+    }
+}
+
+/// Characterization: the same organization in another case agrees, so the whole
+/// publish goes into that organization's channel.
+#[test]
+fn machines_that_agree_publish_together_under_the_flag() {
+    let server = FakeConnect::start();
+    let upper = HEX_ORG.to_uppercase();
+    let dir = project(Some(&machine_config(
+        Some(HEX_ORG),
+        &[("imx93", upper.as_str())],
+        &MACHINES,
+    )));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", HEX_ORG, "--private-channel", "main"],
+        &[],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["target_channel"],
+        format!("orgs/{HEX_ORG}/main").as_str()
+    );
+    assert_eq!(sent[0]["organization_id"], HEX_ORG);
+    assert_eq!(
+        sent[0]["target_machines"],
+        serde_json::json!(["qemux86-64", "imx93"])
+    );
+}
+
+#[test]
+fn a_machine_without_an_org_does_not_block_one_with_one() {
+    let dir = project(Some(&machine_config(None, &[("imx93", ORG)], &MACHINES)));
+
+    // Without the flag the refusal names the machine that carries the org only.
+    let server = FakeConnect::start();
+    let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("imx93"), "{err}");
+    assert!(!err.contains("qemux86-64"), "{err}");
+    assert_eq!(server.total(), 0);
+
+    // With the flag, both machines go into the organization's channel.
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["target_channel"],
+        format!("orgs/{ORG}/main").as_str()
+    );
+    assert_eq!(
+        sent[0]["target_machines"],
+        serde_json::json!(["qemux86-64", "imx93"])
+    );
+}
+
+/// Characterization: with a `distro.org` at the base only and no per-machine
+/// block, the refusal and the private publish are what they were.
+#[test]
+fn a_project_without_per_machine_blocks_is_unchanged() {
+    let dir = project(Some(&machine_config(Some(ORG), &[], &MACHINES)));
+
+    let server = FakeConnect::start();
+    let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "distro.org (or AVOCADO_DISTRO_ORG) is {ORG} but no private target was named"
+        )),
+        "{err}"
+    );
+    assert_eq!(server.total(), 0);
+
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["target_machines"],
+        serde_json::json!(["qemux86-64", "imx93"])
+    );
+}
+
+/// Characterization: a publish that lists no machines has none to resolve, so
+/// the organization is the one the default target gives, as before.
+#[test]
+fn a_publish_that_lists_no_machines_uses_the_default_target() {
+    let yaml = format!("distro:\n  release: \"2026\"\n  channel: next\n  org: {ORG}\n");
+    let dir = project(Some(&yaml));
+
+    let server = FakeConnect::start();
+    let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    assert!(
+        stderr(&out).contains(&format!("distro.org (or AVOCADO_DISTRO_ORG) is {ORG}")),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(server.total(), 0);
+
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["target_machines"], serde_json::json!([]));
+}
+
+/// Characterization: AVOCADO_DISTRO_ORG is read first for every machine, so it
+/// wins over a machine's own block and the machines agree.
+#[test]
+fn avocado_distro_org_wins_over_a_machine_block() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&machine_config(
+        None,
+        &[("imx93", OTHER_ORG)],
+        &MACHINES,
+    )));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[("AVOCADO_DISTRO_ORG", ORG)],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["target_channel"],
+        format!("orgs/{ORG}/main").as_str()
+    );
+}
+
+#[test]
+fn a_config_that_fails_for_one_machine_is_an_error_naming_it() {
+    // The block loads for the default target (which never reads it) and fails
+    // for the machine it names; the machine must be listed to be loaded.
+    let yaml = "distro:\n  release: \"2026\"\n  channel: next\n  target-bad:\n    org: [1, 2]\nsupported_targets:\n  - qemux86-64\n  - bad\n";
+    let server = FakeConnect::start();
+    let dir = project(Some(yaml));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("bad"), "{err}");
+    assert_eq!(server.total(), 0, "no machine may be skipped");
+}
