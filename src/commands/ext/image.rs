@@ -81,7 +81,7 @@ impl ExtImageCommand {
         self
     }
 
-    /// Set the runtime context. See [`ExtBuildCommand::with_runtime`] for
+    /// Set the runtime context. See `ExtBuildCommand::with_runtime` for
     /// shared semantics.
     pub fn with_runtime(mut self, runtime: Option<String>) -> Self {
         self.runtime = runtime;

@@ -97,11 +97,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no advice to change the config. Changing a feed's `release:` or
   `channel:` in `avocado.yaml` pins that feed again from the new channel's
   pointer and prints `Re-pinned repos.<name>: ...` with the old and new
-  snapshot; other feeds' pins are untouched. A pin whose host or org no longer
-  matches the feed is an error that names the field, says only a change of
-  release or channel re-pins by itself, and says to run `avocado update` and
-  then `avocado install` (update drops every pin of the target and re-resolves
-  its packages; install pins the feed again). The CLI will not read the snapshot pointer with `tls_verify: false`,
+  snapshot; other feeds' pins are untouched. The line also says package
+  versions stay locked, that `avocado update` drops every pin and that the next
+  install re-resolves them. It and the `Pinned` line go to stderr, show under
+  the progress display and stay quiet under `--output json`. A pin whose host
+  or org no longer matches the feed is an error that names the field, says
+  only a change of release or channel re-pins by itself, and says to run
+  `avocado update` and then `avocado install` (update drops every pin of the
+  target and re-resolves its packages; install pins the feed again).
+  The CLI will not read the snapshot pointer with `tls_verify: false`,
   because it sends the feed token with that request, so an `org:` feed that sets
   it cannot be pinned (a feed already pinned is read as before). A project that
   holds a pin is written as lock version 9, which the released 1.2.0 refuses
@@ -240,6 +244,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that lists machines publishes an all-targets package.
 
 ### Fixed
+- **`avocado upgrade` fails with a non-zero exit and says why.** A lookup,
+  download, checksum or apply failure now exits 1 with the cause. A release
+  with no pre-built binary for the target or no `.sha256` asset, or a tag that
+  does not exist, is an error too; it used to print a message and exit 0. The
+  archive's sha256 is checked against the published `.sha256` before the
+  executable is replaced, a rollback copy is kept and restored if the new
+  binary fails `--version`, and a stalled download times out.
+- **`ext ... --runtime` rejects an undefined runtime.** `avocado ext install`,
+  `build`, `checkout`, `dnf`, `clean`, `image` and `package` with `--runtime X`
+  exit non-zero naming `X` and the available runtimes, instead of silently
+  using the legacy layout.
+- **`avocado connect upload` refuses a deploy option without a cohort.**
+  `--deploy-name`, `--deploy-tag` or `--deploy-activate` without
+  `--deploy-cohort` is refused before any request: it exits non-zero and names
+  `--deploy-cohort`.
+- **`avocado sign` honors `--no-stamps` and `--sdk-arch`.** The shortcut now
+  forwards both flags like `avocado runtime sign`.
+- **`avocado load` refuses archive entries that escape the extraction root.**
+  Symlinked ancestors, `../` components and hardlinks that climb out fail with
+  the entry named, and symlinks are recreated instead of followed.
+- **SDK containers mount only the signing key a step uses.** The whole
+  signing-keys directory is no longer mounted; a signing step gets its own
+  key's files, read-only.
+- **A panicking scheduler task fails `build` and `install`.** The run exits
+  with an error instead of hanging.
 - **Signing out of the default Connect profile no longer leaves you signed
   out after signing in again.** `connect auth logout` of the default profile
   makes the first remaining profile by name the default, and says which

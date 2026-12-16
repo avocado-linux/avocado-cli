@@ -1980,7 +1980,7 @@ impl ExtInstallCommand {
                 let offline_env =
                     crate::commands::sdk::install::offline_scriptlet_env(&installroot);
                 let dnf_args_str = if let Some(args) = &self.dnf_args {
-                    format!(" {} ", args.join(" "))
+                    format!(" {} ", crate::utils::shell::join_argv(args))
                 } else {
                     String::new()
                 };

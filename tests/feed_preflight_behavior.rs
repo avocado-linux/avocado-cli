@@ -5,7 +5,10 @@
 //! a closed loopback port, beside a Connect feed (`org:`) with no credentials.
 //! The probe names the unreachable feed. If the command minted first, the
 //! Connect feed would fail instead with a feed-token error naming `repos.conn`.
-//! `PATH` is an empty directory, so a regression cannot reach docker either.
+//! `AVOCADO_DOCKER_CLI=1` switches the built-in Engine API client off, and it
+//! would otherwise talk to the host's default socket whatever `PATH` holds; the
+//! engine then runs `docker` from `PATH`, an empty directory, so a regression
+//! cannot reach a container engine either.
 //!
 //! `feed_preflight_wiring.rs` keeps the source-order table for the commands this
 //! file does not run.
@@ -41,6 +44,8 @@ fn run(args: &[&str], project: &Path, empty_path: &Path) -> String {
         .env_clear()
         .env("PATH", empty_path)
         .env("HOME", project)
+        .env("AVOCADO_DOCKER_CLI", "1")
+        .env("DOCKER_HOST", "unix:///nonexistent/avocado-test.sock")
         .output()
         .expect("failed to run avocado");
     let text = format!(

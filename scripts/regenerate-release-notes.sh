@@ -9,6 +9,8 @@
 #   --dry-run    Show what would be done without making changes
 
 set -euo pipefail
+# Needed for the *([a-f0-9]) pattern that strips the commit hash prefix.
+shopt -s extglob
 
 REPO_URL="https://github.com/avocado-linux/avocado-cli"
 DRY_RUN=false
@@ -42,7 +44,7 @@ should_skip_commit() {
 
 # Capitalize first letter
 capitalize() {
-    echo "$1" | sed 's/^./\U&/'
+    printf '%s\n' "${1^}"
 }
 
 # Generate release notes from commits
@@ -59,7 +61,7 @@ generate_notes() {
         
         # Extract commit message (remove hash prefix)
         local msg
-        msg=$(echo "$line" | sed 's/^[a-f0-9]* //')
+        msg=${line#*([a-f0-9]) }
         
         # Skip trivial commits
         if should_skip_commit "$msg"; then

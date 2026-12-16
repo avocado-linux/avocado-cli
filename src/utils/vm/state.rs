@@ -83,7 +83,7 @@ impl VmPaths {
     ///      the user last chose: a bare restart after
     ///      `vm start --vm-source <dir>` boots that dir again, not an
     ///      older managed install.
-    ///   2. [`install_dir`] if it has a manifest (`avocado vm update`
+    ///   2. `install_dir` if it has a manifest (`avocado vm update`
     ///      ran, and the pointer is gone or stale).
     ///   3. `None` — the caller surfaces an error pointing the user
     ///      at `avocado vm update`.

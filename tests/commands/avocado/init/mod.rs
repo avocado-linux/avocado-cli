@@ -31,33 +31,85 @@ fn test_short_help() {
     });
 }
 
+fn read_yaml(path: &std::path::Path) -> serde_yaml::Value {
+    let text = std::fs::read_to_string(path).expect("avocado.yaml was not written");
+    serde_yaml::from_str(&text).expect("avocado.yaml is not valid YAML")
+}
+
 #[test]
-fn test_init_with_target() {
+fn test_init_with_target_writes_config_with_that_default_target() {
     with_rust_cli(|| {
-        let result = common::run_cli_in_temp(&["init", "--target", "x86_64-unknown-linux-gnu"]);
-        // May fail if config already exists, but should complete
-        common::assert_command_completes(&result);
+        let dir = tempfile::tempdir().unwrap();
+        let result = common::run_cli_in_dir(
+            &["init", "--target", "x86_64-unknown-linux-gnu"],
+            dir.path(),
+        );
+        assert_eq!(
+            result.exit_code, 0,
+            "stdout: {}\nstderr: {}",
+            result.stdout, result.stderr
+        );
+        assert!(
+            result.stdout.contains("Created config at"),
+            "stdout: {}",
+            result.stdout
+        );
+        let config = read_yaml(&dir.path().join("avocado.yaml"));
+        assert_eq!(
+            config["default_target"].as_str(),
+            Some("x86_64-unknown-linux-gnu")
+        );
     });
 }
 
 #[test]
-fn test_init_current_directory() {
+fn test_init_current_directory_writes_config_and_gitignore() {
     with_rust_cli(|| {
-        // Run the init command in a temporary directory
-        let result = common::run_cli_in_temp(&["init"]);
-
-        // May fail if config already exists, but should complete
-        common::assert_command_completes(&result);
+        let dir = tempfile::tempdir().unwrap();
+        let result = common::run_cli_in_dir(&["init"], dir.path());
+        assert_eq!(
+            result.exit_code, 0,
+            "stdout: {}\nstderr: {}",
+            result.stdout, result.stderr
+        );
+        assert!(
+            result.stdout.contains("Created .gitignore file."),
+            "stdout: {}",
+            result.stdout
+        );
+        let config = read_yaml(&dir.path().join("avocado.yaml"));
+        assert!(
+            config["default_target"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()),
+            "default_target missing: {config:?}"
+        );
+        let gitignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert_eq!(
+            gitignore.lines().filter(|l| *l == ".avocado-state").count(),
+            1,
+            "{gitignore}"
+        );
+        assert!(gitignore.lines().any(|l| l == ".avocado/"), "{gitignore}");
     });
 }
 
 #[test]
-fn test_init_with_directory() {
+fn test_init_with_directory_creates_project_in_that_directory() {
     with_rust_cli(|| {
-        // Run the init command to create the project directory in a temp directory
-        let result = common::run_cli_in_temp(&["init", "test-project"]);
-
-        // May fail if config already exists, but should complete
-        common::assert_command_completes(&result);
+        let dir = tempfile::tempdir().unwrap();
+        let result = common::run_cli_in_dir(&["init", "test-project"], dir.path());
+        assert_eq!(
+            result.exit_code, 0,
+            "stdout: {}\nstderr: {}",
+            result.stdout, result.stderr
+        );
+        let project = dir.path().join("test-project");
+        assert!(project.join("avocado.yaml").is_file());
+        assert!(project.join(".gitignore").is_file());
+        assert!(
+            !dir.path().join("avocado.yaml").exists(),
+            "config must not be written to the working directory"
+        );
     });
 }

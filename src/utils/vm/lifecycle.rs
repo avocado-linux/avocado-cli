@@ -1,7 +1,7 @@
 //! High-level `start` / `stop` / `status` orchestration.
 //!
-//! Glue layer above [`manifest`], [`qemu`], [`qmp`], [`qga`], [`boot_sync`],
-//! [`ssh`] and [`state`]. Knows nothing about clap; the `commands/vm/`
+//! Glue layer above `manifest`, [`qemu`], `qmp`, `qga`, `boot_sync`,
+//! `ssh` and [`state`]. Knows nothing about clap; the `commands/vm/`
 //! subcommands call into these functions.
 
 use anyhow::{bail, Context, Result};
@@ -44,7 +44,7 @@ pub struct StartOptions {
     /// When `Some(_)`, the value is also persisted back to the config so
     /// the next flag-less `vm start` (and Avocado.app) sees it.
     pub memory_mib: Option<u32>,
-    /// vCPU count. Same resolution / persistence rules as [`memory_mib`].
+    /// vCPU count. Same resolution / persistence rules as `memory_mib`.
     pub cpus: Option<u32>,
     /// Host port for ssh-into-VM. `None` → pick a free port.
     pub ssh_port: Option<u16>,

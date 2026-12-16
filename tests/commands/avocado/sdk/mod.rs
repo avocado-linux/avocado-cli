@@ -11,7 +11,18 @@ use crate::common;
 #[test]
 fn test_no_args_shows_help() {
     let result = common::run_cli(&["sdk"]);
-    common::assert_command_completes(&result);
+    assert_eq!(
+        result.exit_code, 2,
+        "stdout: {}\nstderr: {}",
+        result.stdout, result.stderr
+    );
+    assert!(
+        result
+            .stderr
+            .contains("Usage: avocado sdk [OPTIONS] <COMMAND>"),
+        "stderr: {}",
+        result.stderr
+    );
 }
 
 #[test]

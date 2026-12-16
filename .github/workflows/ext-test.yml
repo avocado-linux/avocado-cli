@@ -27,17 +27,18 @@ jobs:
   cli:
     name: Build the CLI under test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # Built once and shared, rather than per leg: this is a host tool that drives the
       # build, so it is identical for every (target, feed) combination below.
       # --locked matches avocado-cli-compile.sh -- fail on a stale Cargo.lock instead of
       # silently re-resolving.
       - name: cargo build --release
         run: cargo build --release --locked --bin avocado
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avocado-cli-under-test
           path: target/release/avocado
@@ -48,6 +49,7 @@ jobs:
     needs: cli
     name: Build ${{ matrix.target }} @ ${{ matrix.distro-release }}/${{ matrix.distro-channel }}
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -66,11 +68,11 @@ jobs:
       AVOCADO_DISTRO_RELEASE: ${{ matrix.distro-release }}
       AVOCADO_DISTRO_CHANNEL: ${{ matrix.distro-channel }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # Into the runner temp dir, never the checkout: the checkout is the project root
       # that `package_files` globs walk, and `ext build` stages what it finds there.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: avocado-cli-under-test
           path: ${{ runner.temp }}/cli

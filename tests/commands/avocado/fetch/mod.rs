@@ -12,81 +12,85 @@ fn test_short_help() {
     common::assert_cmd(&["fetch", "-h"], None, None);
 }
 
-#[test]
-fn test_fetch_with_external_extensions() {
-    let config_path = std::env::current_dir()
-        .expect("Failed to get current directory")
-        .join("tests")
-        .join("fixtures")
-        .join("configs")
-        .join("with-external-extensions.yaml");
-
-    // This test verifies that the fetch command can discover and process
-    // external extensions with nested configs without crashing
-    let result = common::cli_with_config(
-        &["fetch", "--verbose", "--target", "x86_64"],
-        None,
-        Some(&config_path),
-    );
-
-    // The command should complete (may fail due to container access, but should not crash)
-    common::assert_command_completes(&result);
-
-    // Check that the output contains information about external extensions
-    let output = format!("{}{}", result.stdout, result.stderr);
-
-    // The test should either:
-    // 1. Successfully discover external extensions, OR
-    // 2. Fail gracefully due to container/setup issues (which is expected in test environment)
-    // 3. Show discovery messages in verbose output
-    let has_discovery_info = output.contains("external-extension")
-        || output.contains("nested-extension")
-        || output.contains("Skipping already processed extension")
-        || output.contains("Found nested external extension");
-
-    let has_expected_failure = output.contains("Failed to fetch")
-        || output.contains("No such file or directory")
-        || output.contains("container")
-        || output.contains("Error:");
-
-    assert!(
-        has_discovery_info || has_expected_failure,
-        "Expected output to contain external extension discovery info or expected failure, but got: {output}"
-    );
+/// Writes a main config whose extension depends on an external extension,
+/// which in turn depends on a nested external extension, and returns the
+/// directory holding them.
+fn external_extension_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        dir.path().join("avocado.yaml"),
+        "default_target: qemux86-64\n\
+         sdk:\n  image: registry.fedoraproject.org/fedora-toolbox:40\n\
+         extensions:\n  main-extension:\n    types:\n    - sysext\n    packages:\n      external-dep:\n        extensions: external-extension\n        config: external-config.yaml\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("external-config.yaml"),
+        "src_dir: .\n\
+         extensions:\n  external-extension:\n    types:\n    - sysext\n    packages:\n      nested-dep:\n        extensions: nested-extension\n        config: nested-config.yaml\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("nested-config.yaml"),
+        "src_dir: .\nextensions:\n  nested-extension:\n    types:\n    - sysext\n    packages:\n      wget: '*'\n",
+    )
+    .unwrap();
+    dir
 }
 
 #[test]
-fn test_fetch_discovers_nested_extensions() {
-    let config_path = std::env::current_dir()
-        .expect("Failed to get current directory")
-        .join("tests")
-        .join("fixtures")
-        .join("configs")
-        .join("with-external-extensions.yaml");
-
+fn test_fetch_with_external_extensions_fetches_metadata_for_each() {
+    let dir = external_extension_project();
+    let config = dir.path().join("avocado.yaml");
     let result = common::cli_with_config(
         &["fetch", "--verbose", "--target", "x86_64"],
-        None,
-        Some(&config_path),
+        Some(dir.path()),
+        Some(&config),
     );
 
-    common::assert_command_completes(&result);
-
-    // Check that the discovery process works by looking for specific log messages
-    let output = format!("{}{}", result.stdout, result.stderr);
-
-    // Should either find the extensions or skip them (if sysroots don't exist)
-    let found_external = output.contains("external-extension");
-    let found_nested = output.contains("nested-extension");
-    let skipped_processing = output.contains("Skipping already processed extension");
-    let no_sysroot = output.contains("does not exist, skipping metadata fetch");
-    let has_expected_failure = output.contains("Failed to fetch")
-        || output.contains("No such file or directory")
-        || output.contains("container")
-        || output.contains("Error:");
-
+    assert_eq!(
+        result.exit_code, 0,
+        "stdout: {}\nstderr: {}",
+        result.stdout, result.stderr
+    );
+    for ext in ["main-extension", "external-extension"] {
+        assert!(
+            result.stdout.contains(&format!(
+                "Successfully fetched metadata for extension '{ext}'"
+            )),
+            "stdout: {}",
+            result.stdout
+        );
+    }
     assert!(
-        found_external || found_nested || skipped_processing || no_sysroot || has_expected_failure,
-        "Expected to find external extension processing information or expected failure, but got: {output}"
+        result
+            .stdout
+            .contains("Repository metadata fetch completed."),
+        "stdout: {}",
+        result.stdout
+    );
+}
+
+/// A `config:` reference is followed one level: the nested reference inside
+/// the external config is not merged, so `nested-extension` is not fetched.
+#[test]
+fn test_fetch_does_not_follow_nested_config_references() {
+    let dir = external_extension_project();
+    let config = dir.path().join("avocado.yaml");
+    let result = common::cli_with_config(
+        &["fetch", "--verbose", "--target", "x86_64"],
+        Some(dir.path()),
+        Some(&config),
+    );
+
+    assert_eq!(
+        result.exit_code, 0,
+        "stdout: {}\nstderr: {}",
+        result.stdout, result.stderr
+    );
+    assert!(
+        !result.stdout.contains("nested-extension"),
+        "stdout: {}",
+        result.stdout
     );
 }

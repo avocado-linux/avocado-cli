@@ -57,6 +57,16 @@ fn localhost_ssh_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Fail with the missing prerequisite named. These tests are ignored with a reason, so a
+/// default run never reaches this; running them with `--ignored` means the
+/// prerequisite is expected, and a missing one is a failure, not a skip.
+fn require_localhost_ssh() {
+    assert!(
+        localhost_ssh_available(),
+        "prerequisite missing: key-based `ssh localhost true` failed. Run: ssh-keygen && cat ~/.ssh/id_*.pub >> ~/.ssh/authorized_keys"
+    );
+}
+
 // =============================================================================
 // Unit Tests (run without network)
 // =============================================================================
@@ -411,10 +421,7 @@ mod cli_flag_tests {
 #[test]
 #[ignore = "Requires localhost SSH key-based auth"]
 fn test_localhost_ssh_connectivity() {
-    if !localhost_ssh_available() {
-        eprintln!("Skipping: localhost SSH not configured. Run: ssh-keygen && cat ~/.ssh/id_*.pub >> ~/.ssh/authorized_keys");
-        return;
-    }
+    require_localhost_ssh();
 
     let host = get_test_host();
 
@@ -446,10 +453,7 @@ fn test_localhost_ssh_connectivity() {
 #[test]
 #[ignore = "Requires localhost SSH and avocado installed"]
 fn test_localhost_cli_version_check() {
-    if !localhost_ssh_available() {
-        eprintln!("Skipping: localhost SSH not configured");
-        return;
-    }
+    require_localhost_ssh();
 
     let host = get_test_host();
 
@@ -459,10 +463,11 @@ fn test_localhost_cli_version_check() {
         .output()
         .expect("Failed to execute ssh");
 
-    if !result.status.success() {
-        eprintln!("Skipping: avocado CLI not installed on localhost");
-        return;
-    }
+    assert!(
+        result.status.success(),
+        "avocado CLI is not installed on localhost (needs `avocado --version` over ssh): {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 
     let version_output = String::from_utf8_lossy(&result.stdout);
     assert!(
@@ -486,10 +491,7 @@ fn test_localhost_cli_version_check() {
 #[test]
 #[ignore = "Requires localhost SSH and Docker"]
 fn test_localhost_docker_via_ssh() {
-    if !localhost_ssh_available() {
-        eprintln!("Skipping: localhost SSH not configured");
-        return;
-    }
+    require_localhost_ssh();
 
     let host = get_test_host();
 
@@ -517,10 +519,7 @@ fn test_localhost_docker_via_ssh() {
 #[test]
 #[ignore = "Requires localhost SSH"]
 fn test_localhost_file_transfer_via_ssh() {
-    if !localhost_ssh_available() {
-        eprintln!("Skipping: localhost SSH not configured");
-        return;
-    }
+    require_localhost_ssh();
 
     let host = get_test_host();
     let temp_dir = common::create_temp_dir();
@@ -553,10 +552,7 @@ fn test_localhost_file_transfer_via_ssh() {
 #[test]
 #[ignore = "Requires localhost SSH"]
 fn test_localhost_write_file_via_ssh() {
-    if !localhost_ssh_available() {
-        eprintln!("Skipping: localhost SSH not configured");
-        return;
-    }
+    require_localhost_ssh();
 
     let host = get_test_host();
     let temp_dir = common::create_temp_dir();
@@ -584,12 +580,6 @@ fn test_localhost_write_file_via_ssh() {
 
     if !result.status.success() {
         let stderr = String::from_utf8_lossy(&result.stderr);
-        // Connection closed errors are often transient - skip rather than fail
-        if stderr.contains("Connection closed") || stderr.contains("connection reset") {
-            eprintln!("Skipping due to transient SSH error: {stderr}");
-            fs::remove_dir_all(&temp_dir).ok();
-            return;
-        }
         panic!("Failed to write file via SSH: {stderr}");
     }
 
@@ -615,10 +605,7 @@ fn test_localhost_write_file_via_ssh() {
 #[ignore = "Requires localhost SSH"]
 #[cfg(unix)]
 fn test_localhost_permission_preservation() {
-    if !localhost_ssh_available() {
-        eprintln!("Skipping: localhost SSH not configured");
-        return;
-    }
+    require_localhost_ssh();
 
     let host = get_test_host();
     let temp_dir = common::create_temp_dir();
@@ -651,10 +638,7 @@ fn test_localhost_permission_preservation() {
 #[ignore = "Requires localhost SSH"]
 #[cfg(unix)]
 fn test_localhost_ownership_preservation() {
-    if !localhost_ssh_available() {
-        eprintln!("Skipping: localhost SSH not configured");
-        return;
-    }
+    require_localhost_ssh();
 
     let host = get_test_host();
     let temp_dir = common::create_temp_dir();
@@ -705,10 +689,7 @@ fn test_ganesha_available() {
 #[test]
 #[ignore = "Requires localhost SSH and Docker"]
 fn test_localhost_docker_volume_create() {
-    if !localhost_ssh_available() {
-        eprintln!("Skipping: localhost SSH not configured");
-        return;
-    }
+    require_localhost_ssh();
 
     let host = get_test_host();
     let volume_name = format!("avocado-test-{}", &uuid::Uuid::new_v4().to_string()[..8]);
@@ -751,10 +732,7 @@ fn test_localhost_docker_volume_create() {
 #[test]
 #[ignore = "Requires localhost SSH and Docker"]
 fn test_localhost_container_run_with_volume() {
-    if !localhost_ssh_available() {
-        eprintln!("Skipping: localhost SSH not configured");
-        return;
-    }
+    require_localhost_ssh();
 
     let host = get_test_host();
     let temp_dir = common::create_temp_dir();
@@ -793,10 +771,7 @@ fn test_localhost_container_run_with_volume() {
 fn test_localhost_signing_socket_tunnel() {
     use std::os::unix::net::UnixListener;
 
-    if !localhost_ssh_available() {
-        eprintln!("Skipping: localhost SSH not configured");
-        return;
-    }
+    require_localhost_ssh();
 
     let host = get_test_host();
     let temp_dir = common::create_temp_dir();
@@ -869,10 +844,7 @@ fn test_localhost_signing_socket_tunnel() {
 #[test]
 #[ignore = "Requires localhost SSH and Docker"]
 fn test_localhost_container_reads_local_file() {
-    if !localhost_ssh_available() {
-        eprintln!("Skipping: localhost SSH not configured");
-        return;
-    }
+    require_localhost_ssh();
 
     let host = get_test_host();
     let temp_dir = common::create_temp_dir();
@@ -948,10 +920,7 @@ fn test_concurrent_port_allocation() {
 fn test_full_localhost_workflow() {
     // This is a comprehensive test simulating the runs-on workflow using localhost
 
-    if !localhost_ssh_available() {
-        eprintln!("Skipping: localhost SSH not configured");
-        return;
-    }
+    require_localhost_ssh();
 
     let host = get_test_host();
     let temp_dir = common::create_temp_dir();

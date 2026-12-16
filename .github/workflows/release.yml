@@ -1,18 +1,43 @@
 name: Release
 
+# The release is a draft from creation until every target has built, passed its
+# smoke test and uploaded, and the checksum manifest has verified. Only the
+# publish job then flips it. A failure anywhere earlier leaves a draft, which
+# the updater, the install scripts and the Homebrew tap cannot see.
 on:
   push:
     tags:
       - "[0-9]+.[0-9]+.[0-9]+"
       - "[0-9]+.[0-9]+.[0-9]+-*"
 
+permissions:
+  contents: read
+
 jobs:
+  check-version:
+    name: Check tag matches crate version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Self-test the version check
+        run: scripts/release-check-version.sh --self-test
+
+      - name: Self-test the release smoke matcher
+        run: scripts/release-smoke.sh --self-test
+
+      - name: Compare the tag with Cargo.toml
+        run: scripts/release-check-version.sh "$GITHUB_REF_NAME"
+
   test:
     name: Run Tests
+    needs: [check-version]
     uses: ./.github/workflows/test-reusable.yml
 
   security:
     name: Security Audit
+    needs: [check-version]
     uses: ./.github/workflows/security-reusable.yml
 
   create-release:
@@ -20,16 +45,18 @@ jobs:
       contents: write
     name: Create Release
     runs-on: ubuntu-latest
-    needs: [test, security]
+    timeout-minutes: 10
+    needs: [check-version, test, security]
     steps:
-      - uses: actions/checkout@v5
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
+      - name: Create draft release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
+          draft: true
           generate_release_notes: true
           # RCs ship as full "latest" releases so the update tooling and Homebrew
           # present them to users. Every other prerelease label (alpha, beta,
-          # preview, ...) stays an internal-only prerelease.
+          # preview, ...) stays an internal-only prerelease. The publish job
+          # applies the same rule when it flips the draft.
           prerelease: ${{ contains(github.ref_name, '-') && !contains(github.ref_name, '-rc') }}
 
   release:
@@ -37,7 +64,11 @@ jobs:
       contents: write
     name: Build and Upload Release Assets
     runs-on: ${{ matrix.os }}
-    needs: [test, security, create-release]
+    needs: [check-version, test, security, create-release]
+    # Longest leg in the run history is Windows at about 12 minutes (rc.3, 1.2.0),
+    # so 25 minutes is about twice that. The macOS legs add the notarization wait,
+    # bounded at 30 minutes below, so their job limit sits above it.
+    timeout-minutes: ${{ contains(matrix.target, 'apple-darwin') && 50 || 25 }}
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: true
     strategy:
@@ -66,6 +97,7 @@ jobs:
     steps:
       - name: Install build pre-reqs (Windows)
         if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
         run: |
           choco install nasm cmake -y
           echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
@@ -78,13 +110,14 @@ jobs:
         if: ${{ runner.os == 'Linux' }}
         run: sudo apt-get update && sudo apt-get install -y cmake
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          target: ${{ matrix.target }}
+          toolchain: stable
+          targets: ${{ matrix.target }}
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         if: ${{ contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
         with:
           tool: cross
@@ -92,66 +125,87 @@ jobs:
       # Keyed per target, as in dev-build.yml: the legs otherwise share one
       # cache, and build scripts compiled in the x86_64 musl cross image
       # (glibc 2.31) cannot run in the aarch64 one (glibc 2.27).
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
       - name: cargo build release
         if: ${{ !contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: cross build release
         if: ${{ contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
-        run: cross build --release --target ${{ matrix.target }}
+        run: cross build --locked --release --target ${{ matrix.target }}
 
+      # The certificate secrets reach this step only; the notarization
+      # credentials stay out of it.
       - name: Codesign executable
         if: ${{ contains(matrix.target, 'apple-darwin') }}
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_CODESIGNING_IDENTITY: ${{ secrets.APPLE_CODESIGNING_IDENTITY }}
+        timeout-minutes: 10
         run: |
           # create variables
           CERTIFICATE_PATH=$RUNNER_TEMP/build_certificate.p12
           KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
 
           # import certificate
-          echo -n "$MACOS_CERTIFICATE" | base64 --decode --output $CERTIFICATE_PATH
+          echo -n "$MACOS_CERTIFICATE" | base64 --decode --output "$CERTIFICATE_PATH"
 
           # create temporary keychain
-          security -q create-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
-          security -q default-keychain -s $KEYCHAIN_PATH
-          security -q unlock-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
+          security -q create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security -q default-keychain -s "$KEYCHAIN_PATH"
+          security -q unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
           # make cert accessible by codesign
-          security -q import $CERTIFICATE_PATH -P "$MACOS_CERTIFICATE_PWD" -k $KEYCHAIN_PATH -T /usr/bin/codesign
+          security -q import "$CERTIFICATE_PATH" -P "$MACOS_CERTIFICATE_PWD" -k "$KEYCHAIN_PATH" -T /usr/bin/codesign
 
           # avoid password prompt
-          security -q set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
+          security -q set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
           # give permissions
           chmod +x ./target/${{ matrix.target }}/release/avocado
 
           # code sign
-          /usr/bin/codesign -s $APPLE_CODESIGNING_IDENTITY --deep -f --timestamp -o runtime ./target/${{ matrix.target }}/release/avocado
+          /usr/bin/codesign -s "$APPLE_CODESIGNING_IDENTITY" --deep -f --timestamp -o runtime ./target/${{ matrix.target }}/release/avocado
 
           # verify signing
           /usr/bin/codesign --verify --strict ./target/${{ matrix.target }}/release/avocado
 
+      # The notarization credentials reach this step only. `--timeout 30m` bounds
+      # the wait inside notarytool; the step limit sits above it, so a request
+      # that never returns ends this step as a failure instead of hanging.
+      - name: Notarize executable
+        if: ${{ contains(matrix.target, 'apple-darwin') }}
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        timeout-minutes: 35
+        run: |
           # zip file, notarize tool only works with zip files
           ditto -c -k --sequesterRsrc --keepParent "./target/${{ matrix.target }}/release/avocado" "./target/${{ matrix.target }}/release/avocado.zip"
 
           # notarize app
           xcrun notarytool submit \
             --wait \
+            --timeout 30m \
             --apple-id "$APPLE_ID" \
             --team-id "$APPLE_TEAM_ID" \
             --password "$APP_PASSWORD" \
             "./target/${{ matrix.target }}/release/avocado.zip"
+
+      # Run the binary that gets packaged, after signing so a signed binary is
+      # what runs. The aarch64 musl binary is cross-compiled on an x86_64 runner
+      # and cannot run here; smoke-aarch64-musl runs it on an arm64 runner
+      # before it is uploaded.
+      - name: Smoke test
+        if: ${{ matrix.target != 'aarch64-unknown-linux-musl' }}
+        shell: bash
+        run: scripts/release-smoke.sh ./target/${{ matrix.target }}/release/avocado${{ matrix.suffix }} "$GITHUB_REF_NAME"
 
       - name: Package release
         run: |
@@ -171,48 +225,154 @@ jobs:
         run: |
           $file = "avocado-${{ github.ref_name }}_${{ matrix.target }}.tar.gz"
           $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
-          "$hash  $file" | Out-File -FilePath "$file.sha256" -Encoding ascii -NoNewline
+          # Explicit LF and no BOM: Out-File would end the line with CRLF, which
+          # sha256sum rejects, and -NoNewline leaves no newline at all.
+          [System.IO.File]::WriteAllText((Join-Path $PWD "$file.sha256"), "$hash  $file`n", [System.Text.UTF8Encoding]::new($false))
 
       - name: Upload Release
-        uses: softprops/action-gh-release@v2
+        if: ${{ matrix.target != 'aarch64-unknown-linux-musl' }}
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
+          # Keep the release a draft: the publish job is the only place it flips.
+          draft: true
           files: |
             avocado-${{ github.ref_name }}_${{ matrix.target }}.tar.gz
             avocado-${{ github.ref_name }}_${{ matrix.target }}.tar.gz.sha256
 
+      # Held back as a workflow artifact until smoke-aarch64-musl has run the
+      # binary; that job uploads it to the release.
+      - name: Hold aarch64 musl archive for its smoke test
+        if: ${{ matrix.target == 'aarch64-unknown-linux-musl' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-aarch64-unknown-linux-musl
+          path: |
+            avocado-${{ github.ref_name }}_${{ matrix.target }}.tar.gz
+            avocado-${{ github.ref_name }}_${{ matrix.target }}.tar.gz.sha256
+          retention-days: 1
+          if-no-files-found: error
+
+  smoke-aarch64-musl:
+    permissions:
+      contents: write
+    name: Smoke aarch64-unknown-linux-musl (arm64 runner)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    needs: [release]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-aarch64-unknown-linux-musl
+
+      - name: Smoke test
+        run: |
+          tar -xzf "avocado-${GITHUB_REF_NAME}_aarch64-unknown-linux-musl.tar.gz"
+          scripts/release-smoke.sh ./avocado "$GITHUB_REF_NAME"
+
+      - name: Upload Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          draft: true
+          files: |
+            avocado-${{ github.ref_name }}_aarch64-unknown-linux-musl.tar.gz
+            avocado-${{ github.ref_name }}_aarch64-unknown-linux-musl.tar.gz.sha256
+
   sha256sums:
     permissions:
       contents: write
-    name: Aggregate SHA256SUMS
+    name: Aggregate and verify SHA256SUMS
     runs-on: ubuntu-latest
-    needs: [release]
+    timeout-minutes: 10
+    needs: [release, smoke-aarch64-musl]
+    env:
+      TAG: ${{ github.ref_name }}
+      # One archive per entry in the release matrix.
+      EXPECTED_ARCHIVES: 6
     steps:
-      - name: Download per-tarball SHA256 files
+      - name: Download every archive and its checksum file
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p sums
-          cd sums
-          gh release download ${{ github.ref_name }} \
-            --repo ${{ github.repository }} \
-            --pattern '*.sha256'
+          mkdir -p dist
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir dist \
+            --pattern '*.tar.gz' \
+            --pattern '*.tar.gz.sha256'
 
-      - name: Concatenate into SHA256SUMS
-        # `awk 1`, not `cat`: the Windows leg writes its .sha256 without a trailing newline,
-        # and `cat` ran that line into the next one, so `sha256sum -c` failed for both.
+      # Each manifest line is built from an archive actually downloaded, with a
+      # trailing newline. Every .sha256 must end in a newline and match its
+      # archive, then the aggregate is checked: a missing newline, a missing or
+      # misnamed file, or a wrong hash fails here and the release stays a draft.
+      - name: Build and verify SHA256SUMS
+        working-directory: dist
         run: |
-          awk 1 sums/*.sha256 > SHA256SUMS
+          shopt -s nullglob
+          archives=(avocado-*.tar.gz)
+          if [ "${#archives[@]}" -ne "$EXPECTED_ARCHIVES" ]; then
+            echo "Expected $EXPECTED_ARCHIVES archives, found ${#archives[@]}: ${archives[*]}" >&2
+            exit 1
+          fi
+          : > SHA256SUMS
+          for archive in "${archives[@]}"; do
+            if [ ! -f "$archive.sha256" ]; then
+              echo "Missing checksum file for $archive" >&2
+              exit 1
+            fi
+            if [ "$(tail -c1 "$archive.sha256" | od -An -tx1 | tr -d ' ')" != "0a" ]; then
+              echo "$archive.sha256 does not end in a newline" >&2
+              exit 1
+            fi
+            sha256sum -c "$archive.sha256"
+            printf '%s  %s\n' "$(awk '{print $1}' "$archive.sha256")" "$archive" >> SHA256SUMS
+          done
           cat SHA256SUMS
+          sha256sum -c SHA256SUMS
 
       - name: Upload SHA256SUMS to release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          files: SHA256SUMS
+          draft: true
+          files: dist/SHA256SUMS
 
+  publish:
+    permissions:
+      contents: write
+    name: Publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # No `if: always()`: a failed or skipped need keeps the release a draft.
+    needs: [create-release, release, smoke-aarch64-musl, sha256sums]
+    steps:
+      - name: Flip the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # Same rule as create-release: only non-RC prerelease labels stay
+          # prereleases; everything else, RCs included, becomes latest.
+          if [[ "$TAG" == *-* && "$TAG" != *-rc* ]]; then
+            flags=(--prerelease)
+          else
+            flags=(--prerelease=false --latest)
+          fi
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
+          draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+          if [ "$draft" != "false" ]; then
+            echo "Release $TAG is still a draft after the edit" >&2
+            exit 1
+          fi
+
+  # Runs after publish so a tap failure cannot unpublish anything; the summary
+  # job reports it separately from the release.
   bump-homebrew-tap:
     name: Bump Homebrew tap formula
     runs-on: ubuntu-latest
-    needs: [sha256sums]
+    timeout-minutes: 10
+    continue-on-error: false
+    needs: [publish]
     # Bump the tap for stable releases and RCs, but not alpha/beta.
     if: ${{ !contains(github.ref_name, '-') || contains(github.ref_name, '-rc') }}
     steps:
@@ -246,7 +406,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Check out homebrew tap
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: avocado-linux/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -316,3 +476,103 @@ jobs:
               --title "avocado-cli ${TAG}" \
               --body "Formula bump for avocado-cli ${TAG}: version and the four sha256 values from the release's per-archive .sha256 assets."
           fi
+
+  # Reports the release and the Homebrew bump as separate outcomes, so a failed
+  # bump never reads as a failed release and a failed target is named.
+  summary:
+    permissions:
+      actions: read
+    name: Release summary
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - check-version
+      - test
+      - security
+      - create-release
+      - release
+      - smoke-aarch64-musl
+      - sha256sums
+      - publish
+      - bump-homebrew-tap
+    steps:
+      - name: Write summary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          CHECK_VERSION: ${{ needs.check-version.result }}
+          TEST: ${{ needs.test.result }}
+          SECURITY: ${{ needs.security.result }}
+          CREATE_RELEASE: ${{ needs.create-release.result }}
+          BUILD: ${{ needs.release.result }}
+          SMOKE_AARCH64: ${{ needs.smoke-aarch64-musl.result }}
+          SHA256SUMS: ${{ needs.sha256sums.result }}
+          PUBLISH: ${{ needs.publish.result }}
+          TAP: ${{ needs.bump-homebrew-tap.result }}
+        run: |
+          failed_jobs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" --paginate \
+            --jq '.jobs[] | select(.conclusion == "failure") | .name' 2>/dev/null || true)"
+          tap_failed_step="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" --paginate \
+            --jq '.jobs[] | select(.name == "Bump Homebrew tap formula") | .steps[] | select(.conclusion == "failure") | .name' \
+            2>/dev/null || true)"
+
+          if [ "$PUBLISH" = "success" ]; then
+            release_line="published"
+          else
+            release_line="not published (stays a draft)"
+          fi
+
+          case "$TAP" in
+            success)
+              tap_line="bumped"
+              ;;
+            failure)
+              tap_line="FAILED: step '${tap_failed_step:-unknown}' failed (the known cause is HOMEBREW_TAP_TOKEN lacking pull-request write on avocado-linux/homebrew-tap: 'Resource not accessible by personal access token (createPullRequest)')"
+              ;;
+            skipped)
+              if [ "$PUBLISH" = "success" ]; then
+                tap_line="not attempted (alpha/beta tags do not bump the tap)"
+              else
+                tap_line="not attempted (the release was not published)"
+              fi
+              ;;
+            *)
+              tap_line="not completed ($TAP)"
+              ;;
+          esac
+
+          {
+            echo "## Release ${TAG}"
+            echo
+            echo "release: ${release_line}"
+            echo
+            echo "homebrew tap: ${tap_line}"
+            echo
+            echo "| Job | Result |"
+            echo "|-----|--------|"
+            echo "| check-version | ${CHECK_VERSION} |"
+            echo "| test | ${TEST} |"
+            echo "| security | ${SECURITY} |"
+            echo "| create-release | ${CREATE_RELEASE} |"
+            echo "| build and upload (all targets) | ${BUILD} |"
+            echo "| smoke aarch64 musl | ${SMOKE_AARCH64} |"
+            echo "| sha256sums | ${SHA256SUMS} |"
+            echo "| publish | ${PUBLISH} |"
+            echo "| bump-homebrew-tap | ${TAP} |"
+            if [ -n "$failed_jobs" ]; then
+              echo
+              echo "Failed jobs:"
+              echo
+              while IFS= read -r name; do
+                echo "- ${name}"
+              done <<< "$failed_jobs"
+            fi
+            if [ "$TAP" = "failure" ]; then
+              echo
+              echo "Manual step for the Homebrew bump: the release is already published, nothing to roll back."
+              echo "Give HOMEBREW_TAP_TOKEN pull-request write on avocado-linux/homebrew-tap, then re-run the"
+              echo "failed job 'Bump Homebrew tap formula', or edit Formula/avocado-cli.rb in the tap by hand"
+              echo "with the sha256 values from the release's per-archive .sha256 assets and open the pull request."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

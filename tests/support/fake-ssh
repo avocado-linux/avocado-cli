@@ -1,0 +1,110 @@
+#!/bin/sh
+# Recording fake of the `ssh` client for the avocado-cli test suite.
+#
+# tests/support/ssh is a symlink to this file: the CLI spawns `ssh` from PATH,
+# so a test puts tests/support first on the child's PATH.
+#
+# Environment
+#   FAKE_SSH_DIR          required; a directory owned by the test.
+#   FAKE_SSH_RECORD_STDIN set to 1 to record stdin into the call directory.
+#                         Off by default: an inherited open stdin would make
+#                         the read block, as the fake docker's `cat` did.
+#
+# Recorded calls
+#   $FAKE_SSH_DIR/calls/NNNN/   one directory per call, NNNN = 0001, 0002, ...
+#     argv    the arguments after `ssh`, each followed by a NUL byte, so an
+#             argument holding a newline stays one argument
+#     stdin   present only with FAKE_SSH_RECORD_STDIN=1
+#
+# Script: $FAKE_SSH_DIR/script (optional), one line per rule, TAB-separated:
+#     SELECTOR <TAB> EXIT [<TAB> STDOUT_FILE [<TAB> STDERR_FILE]]
+#   SELECTOR     which call the rule answers, one of
+#                  N         the call number, unpadded or padded (3 or 0003)
+#                  @NEEDLE   any call whose argv (arguments joined by a space)
+#                            or recorded stdin contains the literal text
+#                            NEEDLE. Use it where call numbers are not stable
+#                            (parallel or retried ssh), and pair it with
+#                            FAKE_SSH_RECORD_STDIN=1 to match on a request body.
+#                            NEEDLE cannot contain a TAB or a newline.
+#   EXIT         exit status returned to the caller
+#   STDOUT_FILE  file under $FAKE_SSH_DIR whose bytes go to stdout, or `-`
+#   STDERR_FILE  same for stderr; omitted or `-` for none
+# The first rule in file order whose selector matches the call answers it, so a
+# specific rule goes before a broader one. A call with no matching rule exits 0
+# and prints nothing. A line whose SELECTOR is neither a number nor @NEEDLE is
+# ignored.
+set -eu
+
+dir=${FAKE_SSH_DIR:?FAKE_SSH_DIR is not set}
+# A call that outlives its test finds the state directory removed. Re-creating
+# it would leak a directory outside any TempDir, so stop instead.
+if [ ! -d "$dir" ]; then
+  echo "fake-ssh: $dir does not exist" >&2
+  exit 125
+fi
+calls=$dir/calls
+# No -p: a state directory removed after the check above must not come back.
+mkdir "$calls" 2>/dev/null || [ -d "$calls" ] || {
+  echo "fake-ssh: cannot create $calls" >&2
+  exit 125
+}
+
+# mkdir is the atomic claim on a call number, so parallel calls never collide.
+n=1
+while :; do
+  call=$calls/$(printf '%04d' "$n")
+  if mkdir "$call" 2>/dev/null; then
+    break
+  fi
+  # Failing for any reason but "already taken" (the directory vanished or
+  # refuses entries) means no number will ever be free: give up, never spin.
+  if [ ! -d "$calls" ] || [ "$n" -ge 100000 ]; then
+    echo "fake-ssh: cannot claim a call number in $calls" >&2
+    exit 125
+  fi
+  n=$((n + 1))
+done
+
+: >"$call/argv"
+for a in "$@"; do
+  printf '%s\0' "$a" >>"$call/argv"
+done
+
+if [ "${FAKE_SSH_RECORD_STDIN:-}" = 1 ]; then
+  cat >"$call/stdin"
+fi
+
+# What an @NEEDLE selector searches: the argv joined by spaces, then the stdin.
+haystack="$*"
+if [ -f "$call/stdin" ]; then
+  haystack="$haystack
+$(cat "$call/stdin")"
+fi
+
+tab=$(printf '\t')
+if [ -f "$dir/script" ]; then
+  while IFS=$tab read -r sel code out err || [ -n "$sel" ]; do
+    [ -n "$sel" ] || continue
+    case "$sel" in
+      @*)
+        needle=${sel#@}
+        case "$haystack" in
+          *"$needle"*) ;;
+          *) continue ;;
+        esac
+        ;;
+      *[!0-9]*) continue ;;
+      *)
+        [ "$((sel + 0))" -eq "$n" ] || continue
+        ;;
+    esac
+    if [ -n "${out:-}" ] && [ "$out" != "-" ]; then
+      cat "$dir/$out"
+    fi
+    if [ -n "${err:-}" ] && [ "$err" != "-" ]; then
+      cat "$dir/$err" >&2
+    fi
+    exit "$code"
+  done <"$dir/script"
+fi
+exit 0

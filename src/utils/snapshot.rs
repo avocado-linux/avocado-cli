@@ -506,7 +506,7 @@ fn pin_ignored_notice(config: &Config, src_dir: &Path, target: &str) -> Option<S
     ))
 }
 
-/// Print the [`pin_ignored_notice`] once per process. Returns true when it
+/// Print the `pin_ignored_notice` once per process. Returns true when it
 /// printed. Reads the lock file and the environment only and opens no
 /// connection, so a command that never resolves a pin, such as `ext fetch`,
 /// can announce an override without adding a snapshot request.
@@ -676,7 +676,11 @@ fn pinned_notice(name: &str, release: &str, org: &str, branch: &str, id: &str) -
 }
 
 /// The line printed when an org feed is pinned again after its release or
-/// channel changed in avocado.yaml.
+/// channel changed in avocado.yaml. It ends by saying the locked package
+/// versions did not move: the next install asks for those versions from the
+/// new snapshot. `avocado update` is how they get re-resolved, by dropping
+/// every package, kernel and feed pin of the target (and moving the distro
+/// snapshot); the install after it resolves and locks them again.
 fn re_pinned_notice(
     name: &str,
     old: &RepoSnapshot,
@@ -685,7 +689,9 @@ fn re_pinned_notice(
     id: &str,
 ) -> String {
     format!(
-        "Re-pinned repos.{name}: {}/{} changed to {release}/{branch}, snapshot {} -> {id}.",
+        "Re-pinned repos.{name}: {}/{} changed to {release}/{branch}, snapshot {} -> {id}. \
+         Package versions stay locked; `avocado update` drops every pin and the next install \
+         re-resolves them.",
         old.release, old.channel, old.snapshot
     )
 }
@@ -856,7 +862,9 @@ pub(crate) async fn pin_org_feeds(
     only: Option<&[String]>,
 ) -> Result<()> {
     for notice in pin_org_feeds_noticing(set, src_dir, locked, only).await? {
-        print_info(&notice, OutputLevel::Normal);
+        // `avocado install` starts the progress renderer before the step that
+        // pins a feed, and `print_info` prints nothing while one is active.
+        print_info_stderr(&notice);
     }
     Ok(())
 }
@@ -2131,7 +2139,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 notices,
-                ["Re-pinned repos.acme: 2026/stable changed to 2026/main, snapshot 42 -> 99."]
+                ["Re-pinned repos.acme: 2026/stable changed to 2026/main, snapshot 42 -> 99. Package versions stay locked; `avocado update` drops every pin and the next install re-resolves them."]
             );
 
             let notices = with_connect(
@@ -2143,6 +2151,72 @@ mod tests {
             assert!(notices.is_empty(), "{notices:?}");
         }
 
+        /// `avocado install` registers the progress renderer before the step that
+        /// pins an org feed, and `print_info` prints nothing while one is active,
+        /// so the pin notices have to go through the renderer to be seen at all.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn the_pin_notices_reach_an_active_renderer() {
+            let feed = feed_with_pointer("99").await;
+            let dir = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config(""), dir.path());
+            let tui = ActiveRenderer::new();
+
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
+                .await
+                .unwrap();
+            assert_eq!(tui.count("Pinned repos.acme"), 1);
+            assert_eq!(tui.count("Re-pinned repos.acme"), 0);
+
+            let mut stale = org_pin("42", &feed.url);
+            stale.channel = "stable".to_string();
+            record(dir.path(), |l| l.set_feed_snapshot("t", "acme", stale));
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
+                .await
+                .unwrap();
+            assert_eq!(tui.count("Re-pinned repos.acme"), 1);
+        }
+
+        /// The re-pin notice says package versions stay locked, so pin that: a
+        /// re-pin replaces the feed's pin and nothing else in the lock.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_re_pin_keeps_the_package_and_kernel_locks() {
+            use crate::utils::lockfile::SysrootType;
+            let feed = feed_with_pointer("99").await;
+            let dir = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config(""), dir.path());
+            let mut stale = org_pin("42", &feed.url);
+            stale.channel = "stable".to_string();
+            record(dir.path(), |l| {
+                l.set_feed_snapshot("t", "acme", stale);
+                l.set_locked_version("t", &SysrootType::Rootfs, "curl", "8.0.0-r0");
+                l.set_kernel_version("t", &SysrootType::Rootfs, "6.12.1");
+            });
+
+            with_connect(
+                &feed.url,
+                pin_org_feeds_noticing(&set, dir.path(), false, None),
+            )
+            .await
+            .unwrap();
+
+            let lock = LockFile::load(dir.path()).unwrap();
+            assert_eq!(lock.get_feed_snapshot("t", "acme").unwrap().snapshot, "99");
+            assert_eq!(
+                lock.get_locked_version("t", &SysrootType::Rootfs, "curl")
+                    .map(String::as_str),
+                Some("8.0.0-r0")
+            );
+            assert_eq!(
+                lock.get_kernel_version("t", &SysrootType::Rootfs)
+                    .map(String::as_str),
+                Some("6.12.1")
+            );
+        }
+
         #[test]
         fn the_re_pin_notice_names_what_moved_and_both_snapshots() {
             let mut old = org_pin("42", "https://feed.example");
@@ -2150,7 +2224,7 @@ mod tests {
             old.channel = "stable".to_string();
             assert_eq!(
                 re_pinned_notice("acme", &old, "2026", "main", "99"),
-                "Re-pinned repos.acme: 2025/stable changed to 2026/main, snapshot 42 -> 99."
+                "Re-pinned repos.acme: 2025/stable changed to 2026/main, snapshot 42 -> 99. Package versions stay locked; `avocado update` drops every pin and the next install re-resolves them."
             );
         }
 

@@ -232,7 +232,7 @@ impl FetchCommand {
 
         // Run DNF makecache for the extension sysroot
         let dnf_args_str = if let Some(args) = &self.dnf_args {
-            format!(" {} ", args.join(" "))
+            format!(" {} ", crate::utils::shell::join_argv(args))
         } else {
             String::new()
         };
@@ -339,7 +339,7 @@ $DNF_SDK_HOST \
 
         // Run DNF makecache for the runtime sysroot
         let dnf_args_str = if let Some(args) = &self.dnf_args {
-            format!(" {} ", args.join(" "))
+            format!(" {} ", crate::utils::shell::join_argv(args))
         } else {
             String::new()
         };
@@ -470,7 +470,7 @@ $DNF_SDK_HOST \
         print_info("Fetching SDK host metadata", OutputLevel::Normal);
 
         let dnf_args_str = if let Some(args) = &self.dnf_args {
-            format!(" {} ", args.join(" "))
+            format!(" {} ", crate::utils::shell::join_argv(args))
         } else {
             String::new()
         };
@@ -573,7 +573,7 @@ $DNF_SDK_HOST $DNF_SDK_HOST_OPTS $DNF_SDK_HOST_REPO_CONF \
         }
 
         let dnf_args_str = if let Some(args) = &self.dnf_args {
-            format!(" {} ", args.join(" "))
+            format!(" {} ", crate::utils::shell::join_argv(args))
         } else {
             String::new()
         };
@@ -656,7 +656,7 @@ $DNF_SDK_HOST \
         }
 
         let dnf_args_str = if let Some(args) = &self.dnf_args {
-            format!(" {} ", args.join(" "))
+            format!(" {} ", crate::utils::shell::join_argv(args))
         } else {
             String::new()
         };

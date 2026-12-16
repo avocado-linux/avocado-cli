@@ -24,6 +24,7 @@ jobs:
   matrix:
     name: Select targets
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       include: ${{ steps.select.outputs.include }}
     steps:
@@ -43,6 +44,7 @@ jobs:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     needs: [matrix]
+    timeout-minutes: 20
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: true
     strategy:
@@ -53,6 +55,7 @@ jobs:
     steps:
       - name: Install build pre-reqs (Windows)
         if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
         run: |
           choco install nasm cmake -y
           echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
@@ -65,13 +68,14 @@ jobs:
         if: ${{ runner.os == 'Linux' }}
         run: sudo apt-get update && sudo apt-get install -y cmake
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          target: ${{ matrix.target }}
+          toolchain: stable
+          targets: ${{ matrix.target }}
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         if: ${{ contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
         with:
           tool: cross
@@ -79,17 +83,25 @@ jobs:
       # Keyed per target: the Linux legs otherwise share one cache, and build
       # scripts compiled in the x86_64 musl cross image (glibc 2.31) cannot run
       # in the aarch64 one (glibc 2.27).
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
       - name: cargo build release
         if: ${{ !contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: cross build release
         if: ${{ contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
-        run: cross build --release --target ${{ matrix.target }}
+        run: cross build --locked --release --target ${{ matrix.target }}
+
+      # Run the binary the release workflow will ship. The aarch64 musl binary is
+      # cross-compiled on an x86_64 runner and cannot run here; the
+      # smoke-aarch64-musl job runs it on an arm64 runner instead.
+      - name: Smoke test
+        if: ${{ matrix.target != 'aarch64-unknown-linux-musl' }}
+        shell: bash
+        run: scripts/release-smoke.sh ./target/${{ matrix.target }}/release/avocado${{ matrix.suffix }}
 
       # The tarball keeps the executable bit, which a bare artifact upload drops.
       # macOS builds are not signed or notarized: the signing secrets belong to
@@ -101,7 +113,7 @@ jobs:
           tar -czf avocado-cli-dev_${{ matrix.target }}.tar.gz ./avocado${{ matrix.suffix }}
           echo "commit ${{ github.sha }}" > avocado-cli-dev_${{ matrix.target }}.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: avocado-cli-dev-${{ matrix.target }}
           path: |
@@ -109,3 +121,46 @@ jobs:
             avocado-cli-dev_${{ matrix.target }}.txt
           retention-days: 30
           if-no-files-found: error
+
+  smoke-aarch64-musl:
+    name: Smoke aarch64-unknown-linux-musl (arm64 runner)
+    runs-on: ubuntu-24.04-arm
+    needs: [build]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: avocado-cli-dev-aarch64-unknown-linux-musl
+
+      - name: Smoke test
+        run: |
+          tar -xzf avocado-cli-dev_aarch64-unknown-linux-musl.tar.gz
+          scripts/release-smoke.sh ./avocado
+
+  test-macos:
+    name: Test macOS aarch64
+    runs-on: macos-14
+    timeout-minutes: 30
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: true
+      RUST_MIN_STACK: 8388608
+    steps:
+      - name: Install cmake
+        run: brew install cmake
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test-macos-aarch64
+
+      # The sandbox script is Linux-only. The tests are hermetic: they use
+      # tests/support/fake-docker and need no daemon.
+      - name: cargo test
+        run: cargo test --locked --no-fail-fast

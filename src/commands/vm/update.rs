@@ -43,7 +43,6 @@
 //! crash-during-update preserves the restart on retry.
 
 use anyhow::{bail, Context, Result};
-use clap::ValueEnum;
 use futures_util::StreamExt;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use reqwest::ClientBuilder;
@@ -88,14 +87,6 @@ pub struct UpdateCommand {
     pub check_only: bool,
     pub assume_yes: bool,
     pub output: OutputFormat,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
-#[allow(dead_code)] // ValueEnum is used by clap
-pub enum UpdateMode {
-    /// Default — replace `update_policy=replace` artifacts only;
-    /// preserve `update_policy=seed_only` (var) entirely.
-    Replace,
 }
 
 impl UpdateCommand {

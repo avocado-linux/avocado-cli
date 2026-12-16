@@ -14,7 +14,17 @@ use crate::common;
 #[test]
 fn test_no_args_shows_help() {
     let result = common::run_cli(&[]);
-    common::assert_command_completes(&result);
+    // clap prints help to stderr and exits 2 when a required subcommand is missing.
+    assert_eq!(
+        result.exit_code, 2,
+        "stdout: {}\nstderr: {}",
+        result.stdout, result.stderr
+    );
+    assert!(
+        result.stderr.contains("Usage: avocado [OPTIONS] <COMMAND>"),
+        "stderr: {}",
+        result.stderr
+    );
 }
 
 #[test]

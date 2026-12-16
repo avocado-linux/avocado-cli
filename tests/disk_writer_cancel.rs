@@ -13,6 +13,7 @@
 //! The test changes `PATH` and `AVOCADO_NONINTERACTIVE` for the whole process.
 //! Keep it the only test in this file, so that it has its own test binary.
 
+#![cfg(unix)]
 #![cfg(target_os = "macos")]
 
 use avocado_cli::utils::disk_writer::DiskWriter;

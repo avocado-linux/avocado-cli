@@ -932,7 +932,7 @@ fi
 
     /// Check for a provision result file and perform host-side actions.
     /// Called on Docker Desktop after the container provisioning succeeds.
-    fn handle_provision_result(&self, out_dir: &std::path::Path) -> Result<()> {
+    pub fn handle_provision_result(&self, out_dir: &std::path::Path) -> Result<()> {
         use crate::utils::provision_result::ProvisionResult;
 
         let result = match ProvisionResult::read_from_dir(out_dir)? {
