@@ -621,3 +621,111 @@ fn private_channel_flag_picks_the_profile_of_the_normalized_org() {
     );
     assert_eq!(other.total(), 0, "the default profile must not be used");
 }
+
+/// What a publish needs from the environment when no config file supplies the
+/// target feed.
+const FEED_ENV: [(&str, &str); 2] = [
+    ("AVOCADO_DISTRO_RELEASE", "2026"),
+    ("AVOCADO_DISTRO_CHANNEL", "edge"),
+];
+
+#[test]
+fn explicit_config_path_that_does_not_exist_is_an_error_naming_it() {
+    // Every spelling of the option is explicit, and so is the default path
+    // typed by hand.
+    let cases: [(&[&str], &str); 5] = [
+        (&["-C", "missing.yaml"], "missing.yaml"),
+        (&["--config", "missing.yaml"], "missing.yaml"),
+        (&["--config=missing.yaml"], "missing.yaml"),
+        (&["-Cmissing.yaml"], "missing.yaml"),
+        (&["-C", "avocado.yaml"], "avocado.yaml"),
+    ];
+    for (args, path) in cases {
+        let server = FakeConnect::start();
+        let dir = project(None);
+
+        let out = publish(dir.path(), Some(&server), args, &FEED_ENV);
+
+        assert!(
+            !out.status.success(),
+            "{args:?} must fail, stdout: {}",
+            stdout(&out)
+        );
+        let err = stderr(&out);
+        assert!(err.contains(path), "{args:?}: {err}");
+        assert_eq!(
+            server.total(),
+            0,
+            "{args:?}: a refused publish sends nothing"
+        );
+    }
+}
+
+#[test]
+fn mistyped_config_path_does_not_publish_past_the_distro_org_guard() {
+    // avocado.yaml holds the distro.org the guard needs; the typo hides it.
+    let server = FakeConnect::start();
+    let dir = project(Some(&config("next", Some(ORG), None)));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["-C", "avocado.yml", "--org", ORG],
+        &[
+            ("AVOCADO_DISTRO_RELEASE", "2026"),
+            ("AVOCADO_DISTRO_CHANNEL", "next"),
+        ],
+    );
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("avocado.yml"), "{err}");
+    assert_eq!(server.total(), 0, "the typo must not publish publicly");
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlink_config_path_is_an_error() {
+    let server = FakeConnect::start();
+    let dir = project(None);
+    std::os::unix::fs::symlink("no-such-target.yaml", dir.path().join("dangling.yaml")).unwrap();
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["-C", "dangling.yaml"],
+        &FEED_ENV,
+    );
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("dangling.yaml"), "{err}");
+    assert_eq!(server.total(), 0);
+}
+
+/// Characterization: the default path may be absent even with the guard
+/// environment set, so a project-less publish driven by variables keeps working.
+#[test]
+fn default_config_path_may_be_absent_with_the_guard_env() {
+    let server = FakeConnect::start();
+    let dir = project(None);
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[
+            ("AVOCADO_DISTRO_RELEASE", "2026"),
+            ("AVOCADO_DISTRO_ORG", ORG),
+        ],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["target_channel"],
+        format!("orgs/{ORG}/main").as_str()
+    );
+    assert!(!stderr(&out).contains("config"), "{}", stderr(&out));
+}

@@ -403,6 +403,8 @@ fn env_distro_org() -> Option<String> {
 
 pub struct ExtPublishCommand {
     pub config: String,
+    /// `-C`/`--config` was typed on the command line, not filled in by the default.
+    pub config_explicit: bool,
     pub org: Option<String>,
     pub private_channel: Option<String>,
     pub profile: Option<String>,
@@ -429,6 +431,13 @@ impl ExtPublishCommand {
             Ok(cfg) => (Some(cfg), None),
             // `try_exists`, not `exists`: a permission error reads as "absent" there.
             Err(e) => match Path::new(&self.config).try_exists() {
+                // The default path may be absent (CI publishes with environment variables
+                // alone), but a path typed with -C names a file the user expects to hold
+                // distro.org, so a typo or a dangling symlink must not read as no config.
+                Ok(false) if self.config_explicit => anyhow::bail!(
+                    "config file {} not found: a path given with -C/--config must exist",
+                    self.config
+                ),
                 Ok(false) => (None, None),
                 Ok(true) => (None, Some(e)),
                 Err(io) => (
