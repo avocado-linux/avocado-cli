@@ -260,13 +260,12 @@ async fn fetch_latest_at(client: &reqwest::Client, url: &str) -> Result<LatestRe
             )
         );
     }
-    // Only a client that does not follow redirects sees one: the org feed
-    // pointer client refuses to, so as to keep its token with the host the mint
-    // named. Say so, rather than fail to parse the empty body of a 3xx.
+    // A client that does not follow redirects (the org feed pointer client does
+    // not, to keep its token with the host the mint named) sees one. Say so,
+    // rather than fail to parse the empty body of a 3xx.
     if resp.status().is_redirection() {
         anyhow::bail!(
-            "the feed answered {} for the snapshot pointer {url}; a redirect is not followed, \
-             so the feed token stays with the host Connect named",
+            "the feed answered {} (a redirect) for the snapshot pointer {url}",
             resp.status()
         );
     }
