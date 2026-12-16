@@ -73,7 +73,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   organizations are refused with both machines and both values named, because
   all machines of one publish go into one channel. A machine with no
   organization takes no part in that comparison. A publish that lists no
-  machines keeps using the default target's `distro.org`. A `repos:` entry with
+  machines (no `--targets`, `supported_targets` unset or `*`) covers every
+  target, so each `distro.target-<machine>` block that sets an organization is
+  checked together with the default target's, and a `supported_targets` list
+  holding `*` counts as all targets. A config piped in with `-C /dev/stdin` is
+  not re-read for those blocks. A `repos:` entry with
   `org:` is not read: it names a feed the project reads, not where it
   publishes. Config warnings can repeat once per published machine.
 
