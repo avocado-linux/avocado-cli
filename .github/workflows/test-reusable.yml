@@ -198,3 +198,22 @@ jobs:
           fi
           echo "::error::coverage-floor.txt lowered: ${base_val} -> ${head_val}"
           exit 1
+
+  floor-compiler:
+    name: Check minimum Rust (1.100.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install minimum Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.0
+
+      - name: Install cmake
+        run: sudo apt-get update && sudo apt-get install -y cmake
+
+      - name: Check all targets on the minimum compiler
+        run: cargo check --locked --all-targets
