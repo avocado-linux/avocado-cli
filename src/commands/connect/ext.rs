@@ -384,23 +384,35 @@ fn machines_distro_org(
     Ok(Some(first_org.to_string()))
 }
 
-/// The machines whose `distro.target-<machine>` block sets an organization, with that
-/// organization, read from the raw config. A publish that names no machine covers all of
-/// them, and the loader folds the blocks away for any one target, so this is the only view
-/// that sees a block of a machine other than the default. Pure.
-fn target_block_orgs(config_yaml: &str) -> Result<Vec<(String, String)>> {
+/// The organizations of a config as written: the base `distro.org` (what a machine with no
+/// block of its own inherits), and for each machine whose `distro.target-<machine>` block
+/// has an `org` key, that block's organization, `None` when it clears it (`''` or `~`).
+/// A publish that names no machine covers all of them, and the loader folds the blocks away
+/// for any one target, so this is the only view that sees a block of a machine other than
+/// the default. Pure.
+type RawDistroOrgs = (Option<String>, Vec<(String, Option<String>)>);
+
+fn raw_distro_orgs(config_yaml: &str) -> Result<RawDistroOrgs> {
     let root: serde_yaml::Value = serde_yaml::from_str(config_yaml)?;
     let Some(serde_yaml::Value::Mapping(distro)) = root.get("distro") else {
-        return Ok(Vec::new());
+        return Ok((None, Vec::new()));
     };
-    Ok(distro
+    let non_empty =
+        |org: &serde_yaml::Value| org.as_str().filter(|o| !o.is_empty()).map(str::to_string);
+    let base = distro.get("org").and_then(non_empty);
+    let blocks = distro
         .iter()
         .filter_map(|(key, block)| {
             let machine = key.as_str()?.strip_prefix("target-")?;
-            let org = block.get("org")?.as_str().filter(|o| !o.is_empty())?;
-            Some((machine.to_string(), org.to_string()))
+            let org = match block.get("org")? {
+                serde_yaml::Value::Null => None,
+                serde_yaml::Value::String(o) => Some(o.clone()).filter(|o| !o.is_empty()),
+                _ => return None,
+            };
+            Some((machine.to_string(), org))
         })
-        .collect())
+        .collect();
+    Ok((base, blocks))
 }
 
 /// Pure so every refusal is decided with no credentials and no network.
@@ -614,29 +626,33 @@ impl ExtPublishCommand {
             )?
         } else if let Some(cfg) = project_cfg.as_ref() {
             // No machine is named, so the publish covers every target: the default target's
-            // organization and that of each machine with its own block all govern it.
+            // organization, the base organization that each machine without a block inherits,
+            // and that of each machine with its own block all govern it.
             // AVOCADO_DISTRO_ORG wins for every machine, as in the per-machine load.
             // A pipe was consumed by the load above and reads back empty, so only a regular
             // file is scanned for blocks; a piped config keeps the default target's answer.
-            let blocks = if std::fs::metadata(&self.config).is_ok_and(|m| m.is_file()) {
+            let (base_org, blocks) = if std::fs::metadata(&self.config).is_ok_and(|m| m.is_file()) {
                 let content = std::fs::read_to_string(&self.config)
                     .with_context(|| format!("cannot read config file {}", self.config))?;
-                target_block_orgs(&content)
+                raw_distro_orgs(&content)
                     .with_context(|| format!("cannot parse {}", self.config))?
             } else {
-                Vec::new()
+                (None, Vec::new())
             };
             if blocks.is_empty() {
                 cfg.get_distro_org()
             } else {
                 let env_org = env_distro_org();
-                let mut machine_orgs: Vec<(String, Option<String>)> = blocks
-                    .into_iter()
-                    .map(|(machine, block_org)| {
-                        (machine, Some(env_org.clone().unwrap_or(block_org)))
-                    })
-                    .collect();
-                machine_orgs.insert(0, ("the default target".to_string(), cfg.get_distro_org()));
+                let resolved = |org: Option<String>| env_org.clone().or(org);
+                let mut machine_orgs = vec![
+                    ("the default target".to_string(), cfg.get_distro_org()),
+                    ("machines without a block".to_string(), resolved(base_org)),
+                ];
+                machine_orgs.extend(
+                    blocks
+                        .into_iter()
+                        .map(|(machine, block_org)| (machine, resolved(block_org))),
+                );
                 machines_distro_org(
                     &machine_orgs,
                     org.as_deref(),
@@ -1627,13 +1643,24 @@ mod tests {
     }
 
     #[test]
-    fn target_block_orgs_lists_only_machines_whose_block_sets_an_org() {
-        let yaml = "distro:\n  org: base\n  target-imx93:\n    org: aaa\n  target-rpi5:\n    channel: edge\n  target-empty:\n    org: ''\n  repo: x\ntarget-other:\n  org: ignored\n";
+    fn raw_distro_orgs_lists_the_base_and_each_block_that_has_an_org_key() {
+        let yaml = "distro:\n  org: base\n  target-imx93:\n    org: aaa\n  target-rpi5:\n    channel: edge\n  target-empty:\n    org: ''\n  target-null:\n    org: ~\n  repo: x\ntarget-other:\n  org: ignored\n";
         assert_eq!(
-            target_block_orgs(yaml).unwrap(),
-            vec![("imx93".to_string(), "aaa".to_string())]
+            raw_distro_orgs(yaml).unwrap(),
+            (
+                Some("base".to_string()),
+                vec![
+                    ("imx93".to_string(), Some("aaa".to_string())),
+                    ("empty".to_string(), None),
+                    ("null".to_string(), None),
+                ]
+            )
         );
-        assert!(target_block_orgs("name: x\n").unwrap().is_empty());
+        assert_eq!(raw_distro_orgs("name: x\n").unwrap(), (None, Vec::new()));
+        assert_eq!(
+            raw_distro_orgs("distro:\n  org: ''\n").unwrap(),
+            (None, Vec::new())
+        );
     }
 
     #[test]

@@ -1335,3 +1335,73 @@ fn targets_wildcard_is_refused() {
     assert!(stderr(&out).contains("--targets"), "{}", stderr(&out));
     assert_eq!(server.total(), 0);
 }
+
+/// A project config for an all-targets publish whose base `distro.org` is `ORG`,
+/// whose `target-imx93` block sets `block_org` (a YAML scalar: `''`, `~` or a UUID),
+/// and whose `default_target` is `default_target` when given.
+fn base_org_config(block_org: &str, default_target: Option<&str>) -> String {
+    let mut yaml = format!(
+        "distro:\n  release: \"2026\"\n  channel: next\n  org: {ORG}\n  target-imx93:\n    org: {block_org}\n"
+    );
+    if let Some(target) = default_target {
+        yaml.push_str(&format!("default_target: {target}\n"));
+    }
+    yaml
+}
+
+/// A default-target block that clears the organization leaves the base `distro.org`
+/// to every machine without a block, so the all-targets publish still carries it.
+#[test]
+fn an_all_targets_publish_keeps_the_base_org_when_the_default_target_block_clears_it() {
+    for cleared in ["''", "~"] {
+        let server = FakeConnect::start();
+        let dir = project(Some(&base_org_config(cleared, Some("imx93"))));
+
+        let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+
+        assert!(!out.status.success(), "{cleared}: stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("--private-channel"), "{cleared}: {err}");
+        assert_eq!(server.total(), 0, "{cleared}: nothing may be sent");
+
+        let server = FakeConnect::start();
+        let out = publish(
+            dir.path(),
+            Some(&server),
+            &["--org", ORG, "--private-channel", "main"],
+            &[],
+        );
+        assert!(out.status.success(), "{cleared}: stderr: {}", stderr(&out));
+        let sent = server.publishes();
+        assert_eq!(sent.len(), 1, "{cleared}");
+        assert_eq!(
+            sent[0]["target_channel"],
+            format!("orgs/{ORG}/main").as_str(),
+            "{cleared}"
+        );
+    }
+}
+
+/// The same, with the default target chosen by AVOCADO_TARGET instead of `default_target`.
+#[test]
+fn an_all_targets_publish_keeps_the_base_org_when_avocado_target_selects_a_clearing_block() {
+    for cleared in ["''", "~"] {
+        let server = FakeConnect::start();
+        let dir = project(Some(&base_org_config(cleared, None)));
+
+        let out = publish(
+            dir.path(),
+            Some(&server),
+            &["--org", ORG],
+            &[("AVOCADO_TARGET", "imx93")],
+        );
+
+        assert!(!out.status.success(), "{cleared}: stdout: {}", stdout(&out));
+        assert!(
+            stderr(&out).contains("--private-channel"),
+            "{cleared}: {}",
+            stderr(&out)
+        );
+        assert_eq!(server.total(), 0, "{cleared}: nothing may be sent");
+    }
+}
