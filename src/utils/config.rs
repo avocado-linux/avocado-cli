@@ -5724,33 +5724,46 @@ type FeedCell = std::sync::Arc<tokio::sync::OnceCell<std::sync::Arc<InvocationFe
 static INVOCATION_FEEDS: std::sync::OnceLock<tokio::sync::Mutex<HashMap<String, FeedCell>>> =
     std::sync::OnceLock::new();
 
-/// The org feed pin step has run (or is running) for a project and target: one
-/// cell each, so concurrent stages share one pass instead of each reading the
-/// pointer.
-type PinCell = std::sync::Arc<tokio::sync::OnceCell<()>>;
+/// The org feeds already pinned in this invocation, per project and target. The
+/// inner lock is held across a pin pass, so concurrent stages take turns: the
+/// second finds what the first pinned and reads no pointer of its own, and only
+/// one of them rewrites the lock at a time.
+type PinnedFeeds = std::sync::Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>;
 
-static ORG_PINS: std::sync::OnceLock<tokio::sync::Mutex<HashMap<(PathBuf, String), PinCell>>> =
+static ORG_PINS: std::sync::OnceLock<tokio::sync::Mutex<HashMap<(PathBuf, String), PinnedFeeds>>> =
     std::sync::OnceLock::new();
 
-/// Pin the org feeds of `set` in the lock, once per project and target per
-/// invocation. A failure is not recorded, so the next caller tries again, but
-/// a failed pin ends the command anyway.
+/// Pin the org feeds `stage` reads in the lock, each once per project and
+/// target per invocation. A feed no stage of this command reads is never pinned
+/// (nor minted for) by it. A failure is not recorded, so the next caller tries
+/// again, but a failed pin ends the command anyway.
 async fn pin_org_feeds_once(
     set: &crate::utils::feeds::ResolvedFeedSet,
     project_root: &Path,
     locked: bool,
+    stage: crate::utils::feeds::FeedStage,
 ) -> Result<()> {
     let map = ORG_PINS.get_or_init(Default::default);
-    let cell = {
+    let pinned = {
         let mut guard = map.lock().await;
         guard
             .entry((project_root.to_path_buf(), set.target.clone()))
             .or_default()
             .clone()
     };
-    cell.get_or_try_init(|| crate::utils::snapshot::pin_org_feeds(set, project_root, locked))
-        .await
-        .map(|_| ())
+    let mut pinned = pinned.lock().await;
+    let todo: Vec<String> = set
+        .org_feeds_for(stage)
+        .into_iter()
+        .map(|f| f.name.to_string())
+        .filter(|name| !pinned.contains(name))
+        .collect();
+    if todo.is_empty() {
+        return Ok(());
+    }
+    crate::utils::snapshot::pin_org_feeds(set, project_root, locked, Some(&todo)).await?;
+    pinned.extend(todo);
+    Ok(())
 }
 
 /// Feeds dirs are named `avocado-feeds-<pid>-<random>`, so a later run can tell
@@ -6079,8 +6092,8 @@ impl Config {
         // recorded before anything below describes or reads the set. Whichever
         // concurrent stage got here first wrote it; resolving again picks it up in
         // every one of them, and the first set adopted is then the pinned one.
-        if !set.org_feeds().is_empty() {
-            pin_org_feeds_once(&set, &project_root, locked).await?;
+        if !set.org_feeds_for(stage).is_empty() {
+            pin_org_feeds_once(&set, &project_root, locked, stage).await?;
             set = crate::utils::feeds::ResolvedFeedSet::resolve_with_container_args(
                 self,
                 target,
@@ -6097,10 +6110,16 @@ impl Config {
         // depended on (`connect:<org>`) and never the short-lived token or the
         // host it was served from today.
         let client = crate::utils::snapshot::build_client(self)?;
+        let fresh = set.clone();
         let shared = invocation_feeds(target, set, &project_root, &client, locked).await?;
         // Mint inside the lock: two stages starting at once must not both mint the
         // same feed, and the second must see the first one's token.
         let mut guard = shared.set.lock().await;
+        // The first stage of the invocation decided the adopted set. A feed it did
+        // not read is still unpinned there, and this stage may have pinned it.
+        if guard.adopt_pins_from(&fresh) {
+            guard.write_canonical(&project_root)?;
+        }
         guard.resolve_connect_credentials(stage).await?;
         Ok(Some(guard.materialize_in(stage, &shared.root)?))
     }
@@ -18082,25 +18101,79 @@ mod invocation_feeds_tests {
             assert_eq!(lock.targets["pin-once"].feed_snapshots.len(), 1);
         }
 
-        /// The pin is per feed, not per stage: a feed that only the rootfs stage
-        /// uses is pinned by the first command that materializes anything, so one
-        /// pass settles the target.
+        /// A feed is pinned by the first command that reads it. A feed scoped to
+        /// `stages: [rootfs]` is not read by `ext fetch`, so that command neither
+        /// mints for it nor reads its pointer, and with `--locked` it does not
+        /// fail on a pin the feed does not have.
         #[tokio::test]
         #[serial_test::serial]
         #[serial_test::serial(offline)]
-        async fn a_feed_scoped_out_of_the_stage_is_still_pinned() {
-            let feed = feed_for(ORG, "pin-stage", "42").await;
+        async fn a_feed_the_stage_does_not_read_is_neither_pinned_nor_minted() {
+            for locked in [false, true] {
+                let target = if locked { "pin-stage-l" } else { "pin-stage-u" };
+                let feed = feed_for(ORG, target, "42").await;
+                let (dir, config, path) = project("acme", &acme("    stages: [rootfs]\n"));
+
+                with_connect(
+                    &feed.url,
+                    config.materialize_feeds_for(target, FeedStage::Ext, &path, locked),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("locked={locked}: {e:#}"));
+
+                assert_eq!(feed.total(), 0, "locked={locked}: {:?}", feed.seen);
+                let lock = LockFile::load(dir.path()).unwrap();
+                assert!(
+                    lock.get_feed_snapshot(target, "acme").is_none(),
+                    "locked={locked}"
+                );
+            }
+        }
+
+        /// The feed is still pinned when a command that reads it runs, and a
+        /// later stage of the same invocation reads that pin even though an
+        /// earlier stage (which did not read the feed) adopted the feed set
+        /// first: the adopted set takes the pin, and the document describes it.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn a_feed_is_pinned_when_a_stage_that_reads_it_runs() {
+            let feed = feed_for(ORG, "pin-stage-late", "42").await;
             let (dir, config, path) = project("acme", &acme("    stages: [rootfs]\n"));
 
             with_connect(
                 &feed.url,
-                config.materialize_feeds("pin-stage", FeedStage::Ext, &path),
+                config.materialize_feeds("pin-stage-late", FeedStage::Ext, &path),
             )
             .await
             .unwrap();
+            assert_eq!(feed.total(), 0, "{:?}", feed.seen);
 
+            let m = with_connect(
+                &feed.url,
+                config.materialize_feeds("pin-stage-late", FeedStage::Rootfs, &path),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            let base = format!(
+                "{}/2026/orgs/{ORG}/main/snapshots/42/target/pin-stage-late",
+                feed.url
+            );
+            assert_eq!(
+                m.host_feeds.get("acme").map(|f| f.url.as_str()),
+                Some(base.as_str()),
+                "the rootfs stage reads the live head"
+            );
+            assert_eq!(feed.count("GET "), 1, "{:?}", feed.seen);
+            assert_eq!(feed.count("POST /api/orgs/"), 1, "{:?}", feed.seen);
             let lock = LockFile::load(dir.path()).unwrap();
-            assert!(lock.get_feed_snapshot("pin-stage", "acme").is_some());
+            assert!(lock.get_feed_snapshot("pin-stage-late", "acme").is_some());
+            let doc =
+                std::fs::read_to_string(dir.path().join(".avocado/feeds/pin-stage-late.json"))
+                    .unwrap();
+            assert!(doc.contains("/snapshots/42/target/pin-stage-late"), "{doc}");
         }
 
         /// A stage that does not read a feed never needed a login for it, and a

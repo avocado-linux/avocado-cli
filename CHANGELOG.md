@@ -17,7 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `snapshots/<id>` and not from the channel head, so a clean and a rebuild
   install the same packages. The pin is kept apart from the distro's
   `repo-snapshot`, so each one drifts, and is reported, on its own, and one pin
-  covers both repositories because they are published in one snapshot.
+  covers both repositories because they are published in one snapshot. A feed
+  scoped with `stages:` is pinned by the first command whose stage reads it, so
+  an `ext fetch` of a project whose org feed is `stages: [rootfs]` neither logs
+  in for it nor reads its pointer, and `ext fetch --locked` does not fail on
+  its missing pin.
   `avocado update` and `avocado unlock` drop it, and the next install pins the
   latest snapshot. The lock is written as version 9 only while it holds such a
   pin, and as version 8 otherwise.

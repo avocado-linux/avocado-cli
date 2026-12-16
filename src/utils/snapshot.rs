@@ -839,8 +839,9 @@ async fn read_org_pointer(
 /// avocado.yaml, so that feed alone is pinned again from the new pointer. One pin covers both
 /// repositories of a feed, which are published in one snapshot.
 ///
-/// Every feed in the set is pinned, whichever stage runs, so that one pass
-/// settles the target. A feed that already has a pin is not minted for and not
+/// `only` names the feeds to pin, which the caller takes from the stage it
+/// materializes, so a feed the command never reads is not minted for; `None`
+/// pins every org feed of the set. A feed that already has a pin is not minted for and not
 /// asked about. A feed with none mints (the per-process mint dnf reuses) and
 /// reads its pointer. Offline pins nothing: it can neither mint nor read, and a
 /// feed it needs still fails at its own mint.
@@ -852,8 +853,9 @@ pub(crate) async fn pin_org_feeds(
     set: &ResolvedFeedSet,
     src_dir: &Path,
     locked: bool,
+    only: Option<&[String]>,
 ) -> Result<()> {
-    for notice in pin_org_feeds_noticing(set, src_dir, locked).await? {
+    for notice in pin_org_feeds_noticing(set, src_dir, locked, only).await? {
         print_info(&notice, OutputLevel::Normal);
     }
     Ok(())
@@ -864,8 +866,13 @@ async fn pin_org_feeds_noticing(
     set: &ResolvedFeedSet,
     src_dir: &Path,
     locked: bool,
+    only: Option<&[String]>,
 ) -> Result<Vec<String>> {
-    let feeds = set.org_feeds();
+    let feeds: Vec<_> = set
+        .org_feeds()
+        .into_iter()
+        .filter(|f| only.is_none_or(|names| names.iter().any(|n| n == f.name)))
+        .collect();
     if feeds.is_empty() || crate::utils::offline::is_offline() {
         return Ok(Vec::new());
     }
@@ -1816,7 +1823,7 @@ mod tests {
             });
             let set = set_for(&org_config(""), dir.path());
 
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .unwrap();
 
@@ -1870,7 +1877,7 @@ mod tests {
             let before = std::fs::read_to_string(lock_path(dir.path())).unwrap();
             let set = set_for(&org_config(""), dir.path());
 
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .unwrap();
 
@@ -1896,7 +1903,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let set = set_for(&org_config(""), dir.path());
 
-                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                     .await
                     .expect_err(&format!("{status} must not resolve a pin"));
                 let msg = format!("{err:#}");
@@ -1928,7 +1935,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let set = set_for(&org_config(""), dir.path());
 
-                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                     .await
                     .expect_err(&format!("{status} must not resolve a pin"));
                 let msg = format!("{err:#}");
@@ -1955,7 +1962,7 @@ mod tests {
             let feed = serve_feed(MintUrl::Own, |_, _| (200, "{}".to_string())).await;
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), dir.path());
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .expect_err("a pointer with no id is not a pin");
             assert!(!lock_path(dir.path()).exists());
@@ -1968,7 +1975,7 @@ mod tests {
             let feed = serve_feed(MintUrl::Fixed(closed), |_, _| (200, String::new())).await;
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), dir.path());
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .expect_err("an unreachable feed is not an unpinned read");
             assert!(!lock_path(dir.path()).exists());
@@ -1989,7 +1996,7 @@ mod tests {
             let before = std::fs::read(lock_path(dir.path())).unwrap();
             let set = set_for(&org_config(""), dir.path());
 
-            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .expect_err("a changed org must be refused");
             let msg = format!("{err:#}");
@@ -2027,7 +2034,7 @@ mod tests {
                 record(dir.path(), |l| l.set_feed_snapshot("t", "acme", pin));
                 let set = set_for(&org_config(""), dir.path());
 
-                with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+                with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                     .await
                     .unwrap_or_else(|e| panic!("{what}: {e:#}"));
 
@@ -2075,7 +2082,7 @@ mod tests {
             .unwrap();
             let set = set_for(&config, dir.path());
 
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .unwrap();
 
@@ -2100,9 +2107,12 @@ mod tests {
 
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), dir.path());
-            let notices = with_connect(&feed.url, pin_org_feeds_noticing(&set, dir.path(), false))
-                .await
-                .unwrap();
+            let notices = with_connect(
+                &feed.url,
+                pin_org_feeds_noticing(&set, dir.path(), false, None),
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 notices,
                 [format!(
@@ -2113,17 +2123,23 @@ mod tests {
             let mut stale = org_pin("42", &feed.url);
             stale.channel = "stable".to_string();
             record(dir.path(), |l| l.set_feed_snapshot("t", "acme", stale));
-            let notices = with_connect(&feed.url, pin_org_feeds_noticing(&set, dir.path(), false))
-                .await
-                .unwrap();
+            let notices = with_connect(
+                &feed.url,
+                pin_org_feeds_noticing(&set, dir.path(), false, None),
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 notices,
                 ["Re-pinned repos.acme: 2026/stable changed to 2026/main, snapshot 42 -> 99."]
             );
 
-            let notices = with_connect(&feed.url, pin_org_feeds_noticing(&set, dir.path(), false))
-                .await
-                .unwrap();
+            let notices = with_connect(
+                &feed.url,
+                pin_org_feeds_noticing(&set, dir.path(), false, None),
+            )
+            .await
+            .unwrap();
             assert!(notices.is_empty(), "{notices:?}");
         }
 
@@ -2171,7 +2187,7 @@ mod tests {
                 PinStatus::Mismatch
             );
             let set = set_for(&config("stable", "main"), dir.path());
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .expect("the org pin still matches while the distro moved");
             assert_eq!(feed.total(), 0);
@@ -2185,7 +2201,7 @@ mod tests {
                 PinStatus::Matches
             );
             let set = set_for(&config("next", "stable"), dir.path());
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .expect_err("the new channel serves no pointer");
             assert_eq!(lock_pins().0, Some(distro_pin));
@@ -2221,7 +2237,7 @@ mod tests {
             .unwrap();
             let set = set_for(&config, dir.path());
 
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .unwrap();
 
@@ -2261,7 +2277,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), dir.path());
 
-            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .expect_err("a feed URL with credentials must be refused");
             let msg = format!("{err:#}");
@@ -2284,7 +2300,7 @@ mod tests {
             let set = set_for(&org_config(""), dir.path());
 
             crate::utils::offline::set_offline(true);
-            let res = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false)).await;
+            let res = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None)).await;
             crate::utils::offline::set_offline(false);
 
             res.expect("offline is not an error here");
@@ -2315,11 +2331,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), dir.path());
 
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .expect("the first use pins");
             let set = set_for(&org_config(""), dir.path());
-            let again = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false)).await;
+            let again = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None)).await;
 
             let msg = format!("{again:?}");
             assert!(again.is_ok(), "{msg}");
@@ -2337,7 +2353,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let set = set_for(&org_config(""), dir.path());
 
-                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                     .await
                     .expect_err(&format!("id {bad:?} must be refused"));
                 assert!(format!("{err:#}").contains("repos.acme"), "{bad:?}");
@@ -2366,7 +2382,7 @@ mod tests {
             let before = std::fs::read(lock_path(dir.path())).unwrap();
             let set = set_for(&org_config(""), dir.path());
 
-            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), true))
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), true, None))
                 .await
                 .expect_err("a locked run does not record a first pin");
 
@@ -2387,7 +2403,7 @@ mod tests {
             // With no lock file at all, none appears.
             let empty = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), empty.path());
-            with_connect(&feed.url, pin_org_feeds(&set, empty.path(), true))
+            with_connect(&feed.url, pin_org_feeds(&set, empty.path(), true, None))
                 .await
                 .expect_err("no pin, no lock");
             assert!(!lock_path(empty.path()).exists());
@@ -2407,7 +2423,7 @@ mod tests {
             });
             let before = std::fs::read(lock_path(dir.path())).unwrap();
             let set = set_for(&org_config(""), dir.path());
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), true))
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), true, None))
                 .await
                 .expect("a recorded pin is used as it is");
             assert_eq!(feed.total(), 0, "{:?}", feed.seen);
@@ -2418,7 +2434,7 @@ mod tests {
             ))
             .unwrap();
             let set = set_for(&moved, dir.path());
-            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), true))
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), true, None))
                 .await
                 .expect_err("a pin for another channel is refused");
             assert!(format!("{err:#}").contains("repos.acme"));
@@ -2453,7 +2469,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), dir.path());
 
-            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .expect_err("a redirect is not a pointer");
             let msg = format!("{err:#}");
@@ -2477,7 +2493,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config("    tls_verify: false\n"), dir.path());
 
-            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
                 .await
                 .expect_err("the token is not sent over an unverified connection");
             let msg = format!("{err:#}");

@@ -49,6 +49,9 @@ no recorded pin is not pinned offline, so run an install online once to record
 it. A feed that needs a token still fails under `--offline`, as the next section
 says.
 
+A feed is pinned by the first command whose stage reads it. A feed scoped with
+`stages: [rootfs]` is not pinned, minted for or asked about by `avocado ext fetch`.
+
 `avocado ext fetch --locked` never records a pin either: an `org:` feed with no
 pin in `avocado.lock` is an error that names the feed and says that
 `avocado install` records one. A feed that has a pin is

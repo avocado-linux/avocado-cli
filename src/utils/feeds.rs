@@ -1506,6 +1506,47 @@ impl ResolvedFeedSet {
             .collect()
     }
 
+    /// The [`Self::org_feeds`] that `stage` reads: the ones its `stages:` scope
+    /// admits, which are the only ones a command materializing `stage` mints for
+    /// and so the only ones it pins.
+    pub(crate) fn org_feeds_for(&self, stage: FeedStage) -> Vec<OrgFeedRef<'_>> {
+        let applies: Vec<&str> = self
+            .feeds
+            .iter()
+            .filter(|f| f.applies_to(stage))
+            .map(|f| f.name.as_str())
+            .collect();
+        self.org_feeds()
+            .into_iter()
+            .filter(|f| applies.contains(&f.name))
+            .collect()
+    }
+
+    /// Take the pins `fresh` resolved for feeds this set has not minted yet.
+    /// A set adopted for the invocation by a stage that did not read an `org:`
+    /// feed still carries it unpinned, and a later stage that does read it pins it
+    /// in the lock; without this that stage would read the live channel head.
+    /// Returns whether anything changed, so the caller can write the document again.
+    pub(crate) fn adopt_pins_from(&mut self, fresh: &ResolvedFeedSet) -> bool {
+        let mut changed = false;
+        for f in &mut self.feeds {
+            if f.credential.is_some() || f.pinned_feed_url.is_some() {
+                continue;
+            }
+            let pinned = fresh.feeds.iter().find(|g| {
+                g.name == f.name
+                    && g.extension_half == f.extension_half
+                    && g.pinned_feed_url.is_some()
+            });
+            if let Some(g) = pinned {
+                f.baseurl = g.baseurl.clone();
+                f.pinned_feed_url = g.pinned_feed_url.clone();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// The canonical document: deterministic, secret-free, what the cache hashes.
     pub fn canonical_json(&self) -> Result<String> {
         serde_json::to_string_pretty(self).context("serializing feed set")
