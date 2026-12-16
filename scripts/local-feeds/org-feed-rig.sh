@@ -10,7 +10,7 @@
 # Skips cleanly when python's `cryptography` is unavailable, so the stdlib-only
 # rig (run.sh) stays runnable everywhere.
 set -uo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 HERE=$PWD
 ROOT=$(cd ../.. && pwd)
 AVOCADO=${AVOCADO:-$ROOT/target/debug/avocado}
@@ -29,10 +29,16 @@ bad() { FAIL=$((FAIL+1)); echo "FAIL $*"; }
 die() { echo "error: $*" >&2; exit 1; }
 
 python3 -c 'import cryptography' 2>/dev/null \
-  || { echo "skipped: python3 `cryptography` is not installed (needed for ES256)"; exit 0; }
+  || { echo "skipped: python3 'cryptography' is not installed (needed for ES256)"; exit 0; }
 [[ -x $AVOCADO ]] || die "no avocado binary at $AVOCADO (cargo build first)"
 
-cleanup() { [[ -n ${EDGE_PID:-} ]] && kill "$EDGE_PID" 2>/dev/null; }
+# shellcheck disable=SC2329  # reached only through the EXIT trap below
+cleanup() {
+  [[ -n ${EDGE_PID:-} ]] && kill "$EDGE_PID" 2>/dev/null
+  [[ -n ${EDGE2_PID:-} ]] && kill "$EDGE2_PID" 2>/dev/null
+  [[ -n ${EDGE3_PID:-} ]] && kill "$EDGE3_PID" 2>/dev/null
+  return 0
+}
 trap cleanup EXIT
 
 rm -rf "$WORK"; mkdir -p "$WORK"
@@ -65,6 +71,10 @@ rpmbuild --quiet -bb --define "_topdir $WORK/rpmbuild" "$WORK/hello-private.spec
 cp "$WORK"/rpmbuild/RPMS/noarch/*.rpm "$REPODIR/"
 command -v createrepo_c >/dev/null || die "createrepo_c is required"
 createrepo_c --quiet "$REPODIR" || die "createrepo_c failed"
+# The server always publishes `<name>-ext` next to the target repository and the
+# extension half is strict, so an empty one must exist or dnf fails on the 404.
+mkdir -p "$FEEDROOT/target/$TARGET-ext"
+createrepo_c --quiet "$FEEDROOT/target/$TARGET-ext" || die "createrepo_c failed (ext repo)"
 ok "built hello-private 1.0 into a private feed with repodata"
 
 # --- the stand-in Connect + edge ---------------------------------------------
@@ -81,8 +91,11 @@ done
 BASE="http://127.0.0.1:$PORT"
 OBJ="private/$REL/orgs/$ORG/$BRANCH/target/$TARGET/repodata/repomd.xml"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/$OBJ")
-[[ $code == 401 ]] && ok "the feed challenges anonymous access (401)" \
-                   || bad "expected 401 from the feed, got $code"
+if [[ $code == 401 ]]; then
+  ok "the feed challenges anonymous access (401)"
+else
+  bad "expected 401 from the feed, got $code"
+fi
 
 # --- a project whose only feed is the private one -----------------------------
 PROJ=$WORK/project
@@ -121,7 +134,7 @@ export AVOCADO_CONNECT_TOKEN=$PAT
 export AVOCADO_CONNECT_URL=$BASE
 
 # --- the CLI resolves, mints, and hands dnf a working repo --------------------
-cd "$PROJ"
+cd "$PROJ" || die "cannot cd to $PROJ"
 # The SDK has to exist before any dnf passthrough: dnf dies on a missing rpmrc
 # inside the container before it makes a single HTTP request. This is the one
 # network step, and it pulls from the public feed, not the private one.
@@ -135,18 +148,30 @@ fi
 
 if "$AVOCADO" --no-tui sdk dnf --dnf-arg --nogpgcheck repoquery hello-private \
      > "$WORK/dnf.log" 2>&1; then
-  grep -q "hello-private" "$WORK/dnf.log" \
-    && ok "dnf resolved hello-private from the private feed" \
-    || bad "dnf ran but did not find hello-private (see $WORK/dnf.log)"
+  if grep -q "hello-private" "$WORK/dnf.log"; then
+    ok "dnf resolved hello-private from the private feed"
+  else
+    bad "dnf ran but did not find hello-private (see $WORK/dnf.log)"
+  fi
 else
   bad "the dnf passthrough failed (see $WORK/dnf.log)"
+fi
+
+# The extension half is strict, so dnf must have read the (empty) `-ext` repo.
+if grep -qF "GET /private/$REL/orgs/$ORG/$BRANCH/target/$TARGET-ext/repodata/repomd.xml status=200" "$WORK/edge.log"; then
+  ok "dnf read the extension repository (target/$TARGET-ext)"
+else
+  bad "no 200 for target/$TARGET-ext/repodata/repomd.xml in the edge log"
 fi
 
 # --- the canonical document must record the org, never the token --------------
 DOC="$PROJ/.avocado/feeds/$TARGET.json"
 if [[ -f $DOC ]]; then
-  grep -q "connect:$ORG" "$DOC" && ok "canonical document records connect:$ORG" \
-                                || bad "canonical document has no org identity"
+  if grep -q "connect:$ORG" "$DOC"; then
+    ok "canonical document records connect:$ORG"
+  else
+    bad "canonical document has no org identity"
+  fi
   if grep -qE '"password"|eyJ[A-Za-z0-9_-]{10}' "$DOC"; then
     bad "canonical document contains a token — it must never be written down"
   else
@@ -163,14 +188,23 @@ fi
 # because every container run re-minted. A per-minute limit on the mint endpoint
 # would then refuse an ordinary build.
 MINTS=$(grep -c "POST /api/orgs/$ORG/feed-tokens status=200" "$WORK/edge.log" || true)
-[[ ${MINTS:-0} -eq 2 ]] && ok "one feed token per invocation ($MINTS mints for 2 invocations)" \
-                        || bad "expected 2 mints (one per invocation), got ${MINTS:-0}"
+if [[ ${MINTS:-0} -eq 2 ]]; then
+  ok "one feed token per invocation ($MINTS mints for 2 invocations)"
+else
+  bad "expected 2 mints (one per invocation), got ${MINTS:-0}"
+fi
 AUTHED=$(grep -c "GET /private/.* status=200" "$WORK/edge.log" || true)
-[[ ${AUTHED:-0} -ge 1 ]] && ok "authenticated feed reads succeeded ($AUTHED)" \
-                         || bad "no authenticated reads reached the feed"
+if [[ ${AUTHED:-0} -ge 1 ]]; then
+  ok "authenticated feed reads succeeded ($AUTHED)"
+else
+  bad "no authenticated reads reached the feed"
+fi
 UA=$(grep -oE "key=[0-9a-f]+" "$WORK/edge.log" | head -1)
-[[ -n $UA ]] && ok "requests carried the client identity ($UA)" \
-             || bad "no client identity in the feed's request log"
+if [[ -n $UA ]]; then
+  ok "requests carried the client identity ($UA)"
+else
+  bad "no client identity in the feed's request log"
+fi
 
 # The tier must be the one the mint issued, not a constant. edge.py is started
 # with --tier 3, so a hard-coded tier/1 fails here. Without this the tier in the
@@ -181,6 +215,94 @@ if grep -qE "GET /private/.* tier=3" "$WORK/edge.log"; then
   ok "feed requests carried the minted tier (saw: $TIERS)"
 else
   bad "feed requests did not carry the minted tier 3 (saw: $TIERS)"
+fi
+
+# --- an extension-only feed: the target repository is absent ------------------
+# The server always publishes `<name>-ext`, but a feed may have no target
+# packages, so the CLI marks only the target half skip_if_unavailable. dnf must
+# try target/$TARGET, take the 404, and still read target/$TARGET-ext. The SDK
+# image's dnf.conf defaults skip_if_unavailable to True, which would rescue a
+# target half the CLI forgot to mark, so the query overrides it to False: the
+# target half then survives only through its own repo file. A second
+# edge instance is needed because the edge strips the path through the branch, so
+# one instance cannot serve two roots. The SDK volume from above is reused; there
+# is no second `sdk install`.
+FEEDROOT2=$WORK/feed-ext
+mkdir -p "$FEEDROOT2/target/$TARGET-ext"
+cp "$WORK"/rpmbuild/RPMS/noarch/*.rpm "$FEEDROOT2/target/$TARGET-ext/"
+createrepo_c --quiet "$FEEDROOT2/target/$TARGET-ext" || die "createrepo_c failed (ext-only feed)"
+PORT2=$(python3 -c "import socket;s=socket.socket();s.bind(('',0));print(s.getsockname()[1]);s.close()")
+python3 "$HERE/edge.py" --dir "$FEEDROOT2" --port "$PORT2" --pat "$PAT" --org "$ORG" --tier 3 \
+  --window 60 --limit-anon 1000 --limit-tier 1:5000 --limit-tier 3:5000 > "$WORK/edge-ext.log" 2>&1 &
+EDGE2_PID=$!
+for _ in $(seq 1 40); do
+  curl -sf -o /dev/null "http://127.0.0.1:$PORT2/.well-known/jwks.json" && break
+  sleep 0.25
+done
+export AVOCADO_CONNECT_URL=http://127.0.0.1:$PORT2
+
+if "$AVOCADO" --no-tui sdk dnf --dnf-arg --nogpgcheck \
+     --dnf-arg --setopt=skip_if_unavailable=False repoquery hello-private \
+     > "$WORK/dnf-ext.log" 2>&1; then
+  if grep -q "hello-private" "$WORK/dnf-ext.log"; then
+    ok "dnf found hello-private on an extension-only feed"
+  else
+    bad "dnf ran but did not find hello-private on the extension-only feed (see $WORK/dnf-ext.log)"
+  fi
+else
+  bad "the dnf passthrough failed on the extension-only feed (see $WORK/dnf-ext.log)"
+fi
+SUB="GET /private/$REL/orgs/$ORG/$BRANCH/target/$TARGET"
+if grep -qF "$SUB/repodata/repomd.xml status=404" "$WORK/edge-ext.log"; then
+  ok "the missing target repository was tried and skipped (404)"
+else
+  bad "no 404 for the target repository in the extension-only edge log"
+fi
+if grep -qF "$SUB-ext/repodata/repomd.xml status=200" "$WORK/edge-ext.log"; then
+  ok "the extension repository was read (200)"
+else
+  bad "no 200 for the extension repository in the extension-only edge log"
+fi
+MINTS2=$(grep -c "POST /api/orgs/$ORG/feed-tokens status=200" "$WORK/edge-ext.log" || true)
+if [[ ${MINTS2:-0} -eq 1 ]]; then
+  ok "one feed token for the extension-only invocation"
+else
+  bad "expected 1 mint on the extension-only feed, got ${MINTS2:-0}"
+fi
+
+# --- a feed with no extension repository: the extension half is required -------
+# The image default (skip_if_unavailable=True) must not be able to rescue the
+# extension half, so this query carries no setopt override: dnf has to fail on
+# target/$TARGET-ext, and the failure has to name that repository.
+FEEDROOT3=$WORK/feed-noext
+mkdir -p "$FEEDROOT3/target/$TARGET"
+cp "$WORK"/rpmbuild/RPMS/noarch/*.rpm "$FEEDROOT3/target/$TARGET/"
+createrepo_c --quiet "$FEEDROOT3/target/$TARGET" || die "createrepo_c failed (no-ext feed)"
+PORT3=$(python3 -c "import socket;s=socket.socket();s.bind(('',0));print(s.getsockname()[1]);s.close()")
+python3 "$HERE/edge.py" --dir "$FEEDROOT3" --port "$PORT3" --pat "$PAT" --org "$ORG" --tier 3 \
+  --window 60 --limit-anon 1000 --limit-tier 1:5000 --limit-tier 3:5000 > "$WORK/edge-noext.log" 2>&1 &
+EDGE3_PID=$!
+for _ in $(seq 1 40); do
+  curl -sf -o /dev/null "http://127.0.0.1:$PORT3/.well-known/jwks.json" && break
+  sleep 0.25
+done
+export AVOCADO_CONNECT_URL=http://127.0.0.1:$PORT3
+
+if "$AVOCADO" --no-tui sdk dnf --dnf-arg --nogpgcheck repoquery hello-private \
+     > "$WORK/dnf-noext.log" 2>&1; then
+  bad "dnf succeeded although the feed has no extension repository (see $WORK/dnf-noext.log)"
+else
+  ok "dnf failed when the extension repository is missing"
+fi
+if grep -q "Failed to download metadata for repo 'private-ext'" "$WORK/dnf-noext.log"; then
+  ok "dnf failed to download metadata for the extension repository"
+else
+  bad "dnf did not report a metadata failure for private-ext (see $WORK/dnf-noext.log)"
+fi
+if grep -qF "$SUB-ext/repodata/repomd.xml status=404" "$WORK/edge-noext.log"; then
+  ok "the missing extension repository was requested and answered 404"
+else
+  bad "no 404 for the extension repository in the no-extension edge log"
 fi
 
 echo

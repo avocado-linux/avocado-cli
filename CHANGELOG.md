@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **An `org:` feed also reads the organization's extension repository.** A
+  `repos:` entry with `org: <org-id>` now resolves to two repositories under the
+  entry's release and channel: `<name>` at `target/<target>` and `<name>-ext`
+  at `target/<target>-ext`. Both carry the entry's `stages`, `targets` and
+  priority, and share the one feed token. The target repository is optional
+  (`skip_if_unavailable=1`): dnf skips it when the organization publishes only
+  extensions. The extension repository is required (`skip_if_unavailable=0`).
+  Both hold whatever default the SDK image's dnf.conf sets. A `repos:` entry
+  cannot define `<name>-ext` next to an `org:` feed `<name>`. An `org:` feed
+  name cannot end in `-target`, because its `-ext` half would match the
+  built-in `*-target-ext` glob, and with `distro.org` set it cannot equal the
+  target name. The lock still records one feed per `repos:` entry.
+  An extension that must come from the extension repository alone sets
+  `source.repo_name: <name>-ext`. A project with an `org:` feed rebuilds its
+  sysroots once after upgrading, because the resolved feed set the build is
+  keyed on gained a feed.
 - **`source_date_epoch` also pins SDK package RPMs.** With the key set,
   `avocado sdk package` exports `SOURCE_DATE_EPOCH` to the packaging step and
   builds each RPM with its build time and file times fixed to that value, so the

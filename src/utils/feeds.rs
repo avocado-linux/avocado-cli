@@ -513,6 +513,12 @@ pub struct ResolvedFeed {
     /// which has no URL until the mint returns, applies the same decision.
     #[serde(skip)]
     rewrite_loopback: bool,
+    /// True only for the derived `<name>-ext` half of an `org:` feed. It is not a
+    /// `repos:` entry, so the lock leaves it out. `#[serde(skip)]`: the canonical
+    /// document and the stamp hash already carry the half as its own feed, and a
+    /// new field there would move every hash.
+    #[serde(skip)]
+    extension_half: bool,
     /// The locator as configured, for the lock: a `url:` with `$releasever` and
     /// `$target` expanded but WITHOUT the loopback rewrite, or a `path:` exactly
     /// as written. `baseurl` is the container's view — `host.docker.internal` on
@@ -604,6 +610,18 @@ impl ResolvedFeed {
         // directory is cheap, so expire it on every run.
         if self.kind == FeedKind::Path {
             s.push_str("metadata_expire=0\n");
+        }
+        // The target half is optional because an organization may publish only
+        // extensions. The extension half is required because the server always
+        // publishes one. Both are written because the SDK image's dnf.conf sets
+        // skip_if_unavailable=True, so leaving the extension half unset would
+        // make a missing extension repository skippable too.
+        if self.kind == FeedKind::Connect {
+            s.push_str(if self.extension_half {
+                "skip_if_unavailable=0\n"
+            } else {
+                "skip_if_unavailable=1\n"
+            });
         }
         if let Some((u, p)) = &self.credential {
             s.push_str(&format!("username={u}\npassword={p}\n"));
@@ -979,6 +997,24 @@ impl ResolvedFeedSet {
             // the .repo, so it has to be one URL-safe segment. Same rule as feed
             // names, for the same reason.
             if def.org.is_some() {
+                // `<name>-ext` is the derived extension half of this feed; a
+                // `repos:` entry with that name would resolve under the same
+                // repoid.
+                if repos.contains_key(&format!("{name}-ext")) {
+                    bail!(
+                        "repos.{name}-ext: the name is taken by the extension half of the \
+                         `org:` feed `{name}`; rename it"
+                    );
+                }
+                // The built-in re-scope disables repos by `BUILTIN_EXT_REPO_GLOB`;
+                // a derived half matching it would be dropped by dnf.
+                if format!("{name}-ext").ends_with(BUILTIN_EXT_REPO_GLOB.trim_start_matches('*')) {
+                    bail!(
+                        "repos.{name}: the extension half `{name}-ext` of this `org:` feed \
+                         matches the built-in `{BUILTIN_EXT_REPO_GLOB}` repository glob and \
+                         would be dropped by dnf; rename the feed so it does not end in `-target`"
+                    );
+                }
                 // `channel` becomes the branch segment in
                 // `.../orgs/<org>/<branch>/...`, so it needs exactly the same rule
                 // as the org: a slash or a space produces a malformed path, and the
@@ -1022,6 +1058,15 @@ impl ResolvedFeedSet {
                     "repos.{name}: with `distro.org` set, the names `avocado-sdk` and \
                      `{target_prefix}*` belong to the distro's own repositories, which \
                      carry the org's feed token; rename this feed"
+                );
+            }
+            // Not caught above (`<target>` has no `<target>-` prefix), yet the
+            // derived `<target>-ext` half falls inside that reserved namespace.
+            if repos.get(target).is_some_and(|d| d.org.is_some()) {
+                bail!(
+                    "repos.{target}: with `distro.org` set, the extension half `{target}-ext` \
+                     of this `org:` feed falls under the distro's own `{target}-*` \
+                     repositories; rename this feed"
                 );
             }
         }
@@ -1163,6 +1208,7 @@ impl ResolvedFeedSet {
                     mount: None,
                     loopback_rewritten: false,
                     rewrite_loopback: false,
+                    extension_half: false,
                     placement: Placement::Any,
                 });
                 continue;
@@ -1229,6 +1275,7 @@ impl ResolvedFeedSet {
                     mount,
                     loopback_rewritten,
                     rewrite_loopback: rewrite,
+                    extension_half: false,
                     placement: addon_placement.get(name).copied().unwrap_or_default(),
                 }
             };
@@ -1272,14 +1319,26 @@ impl ResolvedFeedSet {
                 // URL change out of the stamp hash — the org is the input, the host
                 // is a detail of how it was served today.
                 let placeholder = format!("connect://{org}/{path}");
-                feeds.push(common(
+                let target_half = common(
                     FeedKind::Connect,
                     placeholder.clone(),
                     Locality::Shared,
                     None,
                     false,
                     placeholder,
-                ));
+                );
+                // Extension packages are published beside the target tree under
+                // `<target>-ext`. The clone keeps every other field, so it takes no
+                // priority slot of its own and the per-process mint cache serves
+                // both halves with one token.
+                let ext_placeholder = format!("{}-ext", target_half.baseurl);
+                let mut ext_half = target_half.clone();
+                ext_half.name = format!("{name}-ext");
+                ext_half.extension_half = true;
+                ext_half.baseurl = ext_placeholder.clone();
+                ext_half.configured_locator = ext_placeholder;
+                feeds.push(target_half);
+                feeds.push(ext_half);
             } else if let Some(p) = &def.path {
                 let host = resolve_relative(config_dir, p);
                 let in_container = format!("{CONTAINER_FEEDS_DIR}/paths/{name}");
@@ -1321,6 +1380,7 @@ impl ResolvedFeedSet {
                 ca: None,
                 mount: None,
                 loopback_rewritten: false,
+                extension_half: false,
                 rewrite_loopback: false,
                 placement: Placement::Any,
             });
@@ -1640,11 +1700,13 @@ impl ResolvedFeedSet {
     /// Built-in re-scopes are left out. They are served by the `.repo` files baked
     /// into the SDK image and have a repoid glob rather than a URL, so recording
     /// one as a source would describe something that is not one. Their effect on
-    /// resolution is already in the stamp projection.
+    /// resolution is already in the stamp projection. The derived extension half
+    /// of an `org:` feed is left out too: it is not a `repos:` entry, so the lock
+    /// keeps one record per entry and the target half's url implies it.
     pub fn locked_feeds(&self) -> Vec<crate::utils::lockfile::LockedFeed> {
         self.feeds
             .iter()
-            .filter(|f| f.kind != FeedKind::Builtin)
+            .filter(|f| f.kind != FeedKind::Builtin && !f.extension_half)
             .map(|f| crate::utils::lockfile::LockedFeed {
                 name: f.name.clone(),
                 position: f.priority,
@@ -2582,6 +2644,133 @@ distro:
         assert_eq!(feed.baseurl, "connect://o/2026/orgs/o/main/target/t");
     }
 
+    /// An org's extension packages live in the `<target>-ext` sibling of the
+    /// target tree, so every `org:` feed also resolves that half. The two share
+    /// one org, one credential identity and one priority slot, which is what
+    /// lets a single mint serve both.
+    #[test]
+    fn an_org_feed_also_reads_the_extension_repository_of_its_channel() {
+        let c = load(&format!(
+            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: 01a071ea\n    channel: main\n    stages: [rootfs, ext]\n"
+        ));
+        let set = ResolvedFeedSet::resolve(&c, "qemux86-64", Path::new("."), None)
+            .unwrap()
+            .unwrap();
+        let names: Vec<&str> = set.feeds.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, [DEFAULT_DISTRO_FEED_NAME, "acme", "acme-ext"]);
+
+        let target = set.feeds.iter().find(|f| f.name == "acme").unwrap();
+        let ext = set.feeds.iter().find(|f| f.name == "acme-ext").unwrap();
+        assert_eq!(
+            target.baseurl,
+            "connect://01a071ea/2026/orgs/01a071ea/main/target/qemux86-64"
+        );
+        assert_eq!(
+            ext.baseurl,
+            "connect://01a071ea/2026/orgs/01a071ea/main/target/qemux86-64-ext"
+        );
+        assert_eq!(ext.configured_locator, ext.baseurl);
+        for f in [target, ext] {
+            assert_eq!(f.kind, FeedKind::Connect);
+            assert_eq!(f.credential_identity, "connect:01a071ea");
+            assert!(f.credential.is_none(), "no token before the mint runs");
+        }
+        assert_eq!(ext.priority, target.priority);
+        assert_eq!(ext.stages, target.stages);
+        assert_eq!(ext.placement, target.placement);
+
+        let doc = set.canonical_json().unwrap();
+        for leak in ["token", "Bearer", "password", "eyJ"] {
+            assert!(
+                !doc.contains(leak),
+                "canonical document leaked {leak:?}: {doc}"
+            );
+        }
+    }
+
+    /// `<name>-ext` is the derived half of an org feed, so a `repos:` entry that
+    /// takes it would be resolved twice under one repoid.
+    #[test]
+    fn a_repos_entry_cannot_take_the_name_of_an_org_feeds_extension_half() {
+        let c = load(&format!(
+            "{BASE}  feeds: [acme, acme-ext]\nrepos:\n  acme:\n    org: o\n  acme-ext:\n    url: https://repo.example.org/x\n"
+        ));
+        let res = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None);
+        assert!(res.is_err(), "acme-ext collides with the derived feed");
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("extension half") && err.contains("repos.acme-ext"),
+            "error names the refused entry and why: {err}"
+        );
+    }
+
+    /// The refusal follows from the derivation, not from the suffix: a url feed
+    /// named `vendor-ext` beside a url feed `vendor` is fine.
+    #[test]
+    fn the_extension_name_is_free_when_the_feed_is_not_an_org_feed() {
+        let c = load(&format!(
+            "{BASE}  feeds: [vendor, vendor-ext]\nrepos:\n  vendor:\n    url: https://repo.example.org/a\n  vendor-ext:\n    url: https://repo.example.org/b\n"
+        ));
+        let set = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None)
+            .unwrap()
+            .unwrap();
+        assert!(set.feeds.iter().any(|f| f.name == "vendor-ext"));
+    }
+
+    /// The built-in re-scope disables `*-target-ext`, so an org feed whose name
+    /// ends in `-target` derives a `<name>-ext` half that dnf would drop.
+    #[test]
+    fn an_org_feed_name_ending_in_target_is_refused() {
+        let c = load(&format!(
+            "{BASE}  feeds: [acme-target]\nrepos:\n  acme-target:\n    org: o\n"
+        ));
+        let res = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None);
+        assert!(res.is_err(), "acme-target-ext matches *-target-ext");
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("acme-target-ext") && err.contains("*-target-ext"),
+            "error names the derived repo and the glob: {err}"
+        );
+    }
+
+    /// Only an `org:` feed derives a `-ext` half, so the suffix alone is fine.
+    #[test]
+    fn a_url_feed_ending_in_target_is_still_allowed() {
+        let c = load(&format!(
+            "{BASE}  feeds: [acme-target]\nrepos:\n  acme-target:\n    url: https://repo.example.org/a\n"
+        ));
+        let set = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None)
+            .unwrap()
+            .unwrap();
+        assert!(set.feeds.iter().any(|f| f.name == "acme-target"));
+    }
+
+    /// Under `distro.org` the `<target>-*` names are the distro's; an org feed
+    /// named exactly `<target>` slips past the prefix check but its `-ext` half
+    /// lands inside that namespace.
+    #[test]
+    fn under_distro_org_an_org_feed_cannot_be_named_like_the_target() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let c = org_config("  feeds: [t]\nrepos:\n  t:\n    org: o\n");
+        let res = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None);
+        assert!(res.is_err(), "t-ext falls under the distro's t-* repos");
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("t-ext") && err.contains("distro.org"),
+            "error names the derived repo and the cause: {err}"
+        );
+    }
+
+    #[test]
+    fn an_org_feed_named_like_the_target_is_allowed_without_distro_org() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let c = load(&format!("{BASE}  feeds: [t]\nrepos:\n  t:\n    org: o\n"));
+        let set = ResolvedFeedSet::resolve(&c, "t", Path::new("."), None)
+            .unwrap()
+            .unwrap();
+        assert!(set.feeds.iter().any(|f| f.name == "t"));
+    }
+
     /// An `org:` feed with its own credential would skip minting and keep the
     /// `connect://` stand-in as its baseurl, so dnf would fail to resolve a
     /// config that looks perfectly reasonable.
@@ -2669,6 +2858,39 @@ distro:
         assert!(by("ondisk").position < by("local").position);
         // Built-ins are not sources and are left out.
         assert!(!locked.iter().any(|f| f.name == BUILTIN_EXT_FEED));
+    }
+
+    /// `acme-ext` is derived from the `org:` feed `acme`, not a `repos:` entry, so
+    /// the lock keeps one record per entry and the derived half takes no slot. A
+    /// url feed that merely ends in `-ext` is a real entry and stays.
+    #[test]
+    fn the_lock_keeps_one_record_per_org_feed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let c = load(&format!(
+            "{BASE}  feeds: [acme, vendor, vendor-ext]\nrepos:\n  acme:\n    org: o\n  vendor:\n    url: https://repo.example.org/a\n  vendor-ext:\n    url: https://repo.example.org/b\n"
+        ));
+        let set = ResolvedFeedSet::resolve(&c, "t", dir.path(), None)
+            .unwrap()
+            .unwrap();
+        let locked = set.locked_feeds();
+
+        let names: Vec<&str> = locked.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [DEFAULT_DISTRO_FEED_NAME, "acme", "vendor", "vendor-ext"]
+        );
+        let acme = locked.iter().find(|f| f.name == "acme").unwrap();
+        assert_eq!(acme.url, "connect://o/2026/orgs/o/main/target/t");
+        let positions: Vec<u32> = locked.iter().map(|f| f.position).collect();
+        assert_eq!(
+            positions,
+            [
+                PRIORITY_STEP,
+                2 * PRIORITY_STEP,
+                3 * PRIORITY_STEP,
+                4 * PRIORITY_STEP
+            ]
+        );
     }
 
     /// A private feed scoped away from a stage must not require a token there.
@@ -4634,6 +4856,166 @@ distro:
             assert!(!doc.contains(MINTED_TOKEN), "{doc}");
             assert!(doc.contains(&format!("connect:{ORG}")), "{doc}");
         }
+    }
+
+    /// An org that publishes only extensions has no target repository, so only
+    /// that half may be skipped when absent. The extension half is written
+    /// `skip_if_unavailable=0`, so it stays strict whatever the image default is.
+    #[tokio::test]
+    #[serial_test::serial(offline)]
+    async fn an_extension_only_org_feed_skips_a_missing_target_repository_and_nothing_else() {
+        let (api, seen) = serve_counting_mint().await;
+        let c = load(&format!(
+            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n"
+        ));
+        let root = Arc::new(tempfile::tempdir().unwrap());
+        let mut set =
+            ResolvedFeedSet::resolve_with_loopback_isolated(&c, "t", Path::new("."), None, false)
+                .unwrap()
+                .unwrap();
+        let canonical_before = set.canonical_json().unwrap();
+        with_connect(&api, async {
+            set.resolve_connect_credentials(FeedStage::Ext)
+                .await
+                .unwrap();
+            set.materialize_in(FeedStage::Ext, &root).unwrap();
+        })
+        .await;
+        assert_eq!(mints(&seen), 1, "one mint serves both halves");
+
+        let dir = root.path().join("ext").join("target");
+        let target = fs::read_to_string(dir.join(format!("{GENERATED_PREFIX}acme.repo"))).unwrap();
+        let ext = fs::read_to_string(dir.join(format!("{GENERATED_PREFIX}acme-ext.repo"))).unwrap();
+        let line = |doc: &str, want: &str| doc.lines().any(|l| l == want);
+
+        assert!(
+            line(
+                &target,
+                &format!("baseurl=https://repos.example/private/2026/orgs/{ORG}/main/target/t")
+            ),
+            "{target}"
+        );
+        assert!(line(&target, "skip_if_unavailable=1"), "{target}");
+        assert!(
+            line(
+                &ext,
+                &format!("baseurl=https://repos.example/private/2026/orgs/{ORG}/main/target/t-ext")
+            ),
+            "{ext}"
+        );
+        assert!(line(&ext, "skip_if_unavailable=0"), "{ext}");
+        for doc in [&target, &ext] {
+            assert!(line(doc, &format!("password={MINTED_TOKEN}")), "{doc}");
+        }
+        for doc in [canonical_before, set.canonical_json().unwrap()] {
+            assert!(!doc.contains(MINTED_TOKEN), "{doc}");
+        }
+    }
+
+    /// The SDK image's dnf.conf defaults to `skip_if_unavailable=True`, so an
+    /// org feed must write the flag on both halves or the extension half is
+    /// optional too. No other feed kind carries the flag.
+    #[test]
+    fn only_the_org_halves_carry_skip_if_unavailable() {
+        std::env::remove_var("AVOCADO_DISTRO_ORG");
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("feed/repodata")).unwrap();
+        std::fs::write(dir.path().join("feed/repodata/repomd.xml"), b"x").unwrap();
+        let c = load(&format!(
+            "{BASE}  feeds: [acme, vendor, ondisk]\nrepos:\n  acme:\n    org: o\n  vendor:\n    url: https://repo.example.org/a\n  ondisk:\n    path: ./feed\n"
+        ));
+        let set = ResolvedFeedSet::resolve(&c, "t", dir.path(), None)
+            .unwrap()
+            .unwrap();
+        let repo = |set: &ResolvedFeedSet, n: &str| {
+            set.feeds
+                .iter()
+                .find(|f| f.name == n)
+                .unwrap_or_else(|| panic!("no feed {n}"))
+                .repo_file(None)
+        };
+        let line = |doc: &str, want: &str| doc.lines().any(|l| l == want);
+        let any_flag = |doc: &str| doc.lines().any(|l| l.starts_with("skip_if_unavailable"));
+
+        let target = repo(&set, "acme");
+        assert!(line(&target, "skip_if_unavailable=1"), "{target}");
+        assert!(!line(&target, "skip_if_unavailable=0"), "{target}");
+        let ext = repo(&set, "acme-ext");
+        assert!(line(&ext, "skip_if_unavailable=0"), "{ext}");
+        assert!(!line(&ext, "skip_if_unavailable=1"), "{ext}");
+
+        for name in ["vendor", "ondisk"] {
+            let doc = repo(&set, name);
+            assert!(!any_flag(&doc), "{name}: {doc}");
+        }
+
+        let addons =
+            ResolvedFeedSet::resolve(&org_config("  feeds: [ros2]\n"), "t", dir.path(), None)
+                .unwrap()
+                .unwrap();
+        for name in ["ros2", "ros2-sdk"] {
+            let doc = repo(&addons, name);
+            assert!(!any_flag(&doc), "{name}: {doc}");
+        }
+    }
+
+    /// The derived half follows its entry's `stages` and `targets`; it has no
+    /// scope of its own to drift from.
+    #[tokio::test]
+    #[serial_test::serial(offline)]
+    async fn the_extension_half_is_scoped_like_its_entry() {
+        let (api, _seen) = serve_counting_mint().await;
+        let c = load(&format!(
+            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n    stages: [ext]\n"
+        ));
+        let root = Arc::new(tempfile::tempdir().unwrap());
+        let mut set =
+            ResolvedFeedSet::resolve_with_loopback_isolated(&c, "t", Path::new("."), None, false)
+                .unwrap()
+                .unwrap();
+        set.materialize_in(FeedStage::Rootfs, &root).unwrap();
+        let rootfs = root.path().join("rootfs").join("target");
+        for name in ["acme", "acme-ext"] {
+            assert!(
+                !rootfs
+                    .join(format!("{GENERATED_PREFIX}{name}.repo"))
+                    .exists(),
+                "{name} written outside its stages"
+            );
+        }
+        with_connect(&api, async {
+            set.resolve_connect_credentials(FeedStage::Ext)
+                .await
+                .unwrap();
+            set.materialize_in(FeedStage::Ext, &root).unwrap();
+        })
+        .await;
+        let ext = root.path().join("ext").join("target");
+        for name in ["acme", "acme-ext"] {
+            assert!(
+                ext.join(format!("{GENERATED_PREFIX}{name}.repo")).exists(),
+                "{name} missing in its stage"
+            );
+        }
+
+        let other = load(&format!(
+            "{BASE}  feeds: [acme]\nrepos:\n  acme:\n    org: {ORG}\n    targets: [other]\n"
+        ));
+        let set = ResolvedFeedSet::resolve_with_loopback_isolated(
+            &other,
+            "t",
+            Path::new("."),
+            None,
+            false,
+        )
+        .unwrap();
+        let names: Vec<String> = set
+            .map(|s| s.feeds.iter().map(|f| f.name.clone()).collect())
+            .unwrap_or_default();
+        assert!(
+            !names.iter().any(|n| n == "acme" || n == "acme-ext"),
+            "{names:?}"
+        );
     }
 
     #[tokio::test]
