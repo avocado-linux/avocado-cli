@@ -859,7 +859,9 @@ pub(crate) async fn pin_org_feeds(
     only: Option<&[String]>,
 ) -> Result<()> {
     for notice in pin_org_feeds_noticing(set, src_dir, locked, only).await? {
-        print_info(&notice, OutputLevel::Normal);
+        // `avocado install` starts the progress renderer before the step that
+        // pins a feed, and `print_info` prints nothing while one is active.
+        print_info_stderr(&notice);
     }
     Ok(())
 }
@@ -2144,6 +2146,33 @@ mod tests {
             .await
             .unwrap();
             assert!(notices.is_empty(), "{notices:?}");
+        }
+
+        /// `avocado install` registers the progress renderer before the step that
+        /// pins an org feed, and `print_info` prints nothing while one is active,
+        /// so the pin notices have to go through the renderer to be seen at all.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn the_pin_notices_reach_an_active_renderer() {
+            let feed = feed_with_pointer("99").await;
+            let dir = tempfile::tempdir().unwrap();
+            let set = set_for(&org_config(""), dir.path());
+            let tui = ActiveRenderer::new();
+
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
+                .await
+                .unwrap();
+            assert_eq!(tui.count("Pinned repos.acme"), 1);
+            assert_eq!(tui.count("Re-pinned repos.acme"), 0);
+
+            let mut stale = org_pin("42", &feed.url);
+            stale.channel = "stable".to_string();
+            record(dir.path(), |l| l.set_feed_snapshot("t", "acme", stale));
+            with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false, None))
+                .await
+                .unwrap();
+            assert_eq!(tui.count("Re-pinned repos.acme"), 1);
         }
 
         #[test]
