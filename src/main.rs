@@ -1034,7 +1034,7 @@ enum ConnectExtCommands {
         /// into, and must be its hyphenated UUID
         #[arg(long)]
         org: Option<String>,
-        /// Publish into the organization's private channel orgs/<org>/<BRANCH>
+        /// Publish into the organization's private channel `orgs/<org>/<BRANCH>`
         /// instead of the distro channel. The organization comes from --org or
         /// connect.org; the release still comes from distro.release. Command
         /// line only: no environment variable or avocado.yaml key sets it
