@@ -1590,3 +1590,31 @@ fn an_empty_avocado_distro_org_clears_the_org_on_both_paths() {
         assert_eq!(server.publishes().len(), 1, "{args:?}");
     }
 }
+
+/// A block's organization can be a template. It is resolved by the loader, as on the
+/// per-machine path, so the same value as the base `distro.org` is no disagreement.
+#[test]
+fn a_templated_block_org_is_resolved_on_an_all_targets_publish() {
+    let yaml = format!(
+        "distro:\n  release: \"2026\"\n  channel: next\n  org: {ORG}\n  target-imx93:\n    org: \"{{{{ env.BLOCK_ORG }}}}\"\n"
+    );
+    let dir = project(Some(&yaml));
+    for args in [
+        &["--org", ORG, "--private-channel", "main"][..],
+        &[
+            "--org",
+            ORG,
+            "--private-channel",
+            "main",
+            "--targets",
+            "imx93",
+        ][..],
+    ] {
+        let server = FakeConnect::start();
+
+        let out = publish(dir.path(), Some(&server), args, &[("BLOCK_ORG", ORG)]);
+
+        assert!(out.status.success(), "{args:?}: stderr: {}", stderr(&out));
+        assert_eq!(server.publishes().len(), 1, "{args:?}");
+    }
+}

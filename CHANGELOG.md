@@ -82,7 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matched literally. A config that cannot be read twice (a pipe such as
   `-C /dev/stdin`) is refused, as it is when machines are listed.
   `AVOCADO_DISTRO_ORG` overrides every machine's organization on that path as
-  on the per-machine one, an empty value clearing it. A `repos:` entry with
+  on the per-machine one, an empty value clearing it, and a templated block
+  `org` resolves as it does there. A `repos:` entry with
   `org:` is not read: it names a feed the project reads, not where it
   publishes. Config warnings can repeat once per published machine.
 

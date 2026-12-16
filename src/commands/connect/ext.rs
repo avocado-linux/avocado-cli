@@ -384,35 +384,24 @@ fn machines_distro_org(
     Ok(Some(first_org.to_string()))
 }
 
-/// The organizations of a config as written: the base `distro.org` (what a machine with no
-/// block of its own inherits), and for each machine whose `distro.target-<machine>` block
-/// has an `org` key, that block's organization, `None` when it clears it (`''` or `~`).
-/// A publish that names no machine covers all of them, and the loader folds the blocks away
-/// for any one target, so this is the only view that sees a block of a machine other than
-/// the default. Pure.
-type RawDistroOrgs = (Option<String>, Vec<(String, Option<String>)>);
-
-fn raw_distro_orgs(config_yaml: &str) -> Result<RawDistroOrgs> {
+/// The machines whose `distro.target-<machine>` block has an `org` key, read from the raw
+/// config. A publish that names no machine covers all of them, and the loader folds the
+/// blocks away for any one target, so this is the only view that sees a block of a machine
+/// other than the default. Only the names are taken: the organization is what the loader
+/// resolves for each, templates and `AVOCADO_DISTRO_ORG` included. Pure.
+fn target_block_machines(config_yaml: &str) -> Result<Vec<String>> {
     let root: serde_yaml::Value = serde_yaml::from_str(config_yaml)?;
     let Some(serde_yaml::Value::Mapping(distro)) = root.get("distro") else {
-        return Ok((None, Vec::new()));
+        return Ok(Vec::new());
     };
-    let non_empty =
-        |org: &serde_yaml::Value| org.as_str().filter(|o| !o.is_empty()).map(str::to_string);
-    let base = distro.get("org").and_then(non_empty);
-    let blocks = distro
+    Ok(distro
         .iter()
         .filter_map(|(key, block)| {
             let machine = key.as_str()?.strip_prefix("target-")?;
-            let org = match block.get("org")? {
-                serde_yaml::Value::Null => None,
-                serde_yaml::Value::String(o) => Some(o.clone()).filter(|o| !o.is_empty()),
-                _ => return None,
-            };
-            Some((machine.to_string(), org))
+            block.get("org")?;
+            Some(machine.to_string())
         })
-        .collect();
-    Ok((base, blocks))
+        .collect())
 }
 
 /// Pure so every refusal is decided with no credentials and no network.
@@ -464,13 +453,13 @@ fn resolve_publish_target(
     })
 }
 
-/// `AVOCADO_DISTRO_ORG` as `Config::get_distro_org` reads it: `None` when the variable is
-/// unset, `Some(None)` when it is empty (it clears the organization, a block's included),
-/// `Some(Some(org))` otherwise.
-fn env_distro_org_override() -> Option<Option<String>> {
+/// `AVOCADO_DISTRO_ORG`, an empty value counting as none (as in
+/// `Config::get_distro_org`). Used when there is no config to load, so no machine's
+/// block can set an organization for it to override.
+fn env_distro_org() -> Option<String> {
     std::env::var("AVOCADO_DISTRO_ORG")
         .ok()
-        .map(|o| Some(o).filter(|o| !o.is_empty()))
+        .filter(|o| !o.is_empty())
 }
 
 /// The config is read again after it was loaded, so it has to be readable more than once:
@@ -646,22 +635,30 @@ impl ExtPublishCommand {
             )?;
             let content = std::fs::read_to_string(&self.config)
                 .with_context(|| format!("cannot read config file {}", self.config))?;
-            let (base_org, blocks) = raw_distro_orgs(&content)
+            let blocks = target_block_machines(&content)
                 .with_context(|| format!("cannot parse {}", self.config))?;
             if blocks.is_empty() {
                 cfg.get_distro_org()
             } else {
-                let env_org = env_distro_org_override();
-                let resolved = |org: Option<String>| env_org.clone().unwrap_or(org);
-                let mut machine_orgs = vec![
-                    ("the default target".to_string(), cfg.get_distro_org()),
-                    ("machines without a block".to_string(), resolved(base_org)),
-                ];
-                machine_orgs.extend(
-                    blocks
-                        .into_iter()
-                        .map(|(machine, block_org)| (machine, resolved(block_org))),
-                );
+                // Each machine is loaded as the target, as on the per-machine path, so a
+                // templated org and AVOCADO_DISTRO_ORG resolve the same way. A machine
+                // without a block is one whose name no block carries.
+                let mut other = "no-target-block".to_string();
+                while blocks.contains(&other) {
+                    other.push('_');
+                }
+                let mut machine_orgs =
+                    vec![("the default target".to_string(), cfg.get_distro_org())];
+                let machines = std::iter::once(("machines without a block".to_string(), other))
+                    .chain(blocks.into_iter().map(|b| (b.clone(), b)));
+                for (label, machine) in machines {
+                    let cfg =
+                        crate::utils::config::Config::load_for_target(&self.config, Some(&machine))
+                            .with_context(|| {
+                                format!("cannot load {} for machine {machine}", self.config)
+                            })?;
+                    machine_orgs.push((label, cfg.get_distro_org()));
+                }
                 machines_distro_org(
                     &machine_orgs,
                     org.as_deref(),
@@ -670,7 +667,7 @@ impl ExtPublishCommand {
                 )?
             }
         } else {
-            env_distro_org_override().flatten()
+            env_distro_org()
         };
         let PublishTarget {
             organization_id,
@@ -1652,24 +1649,13 @@ mod tests {
     }
 
     #[test]
-    fn raw_distro_orgs_lists_the_base_and_each_block_that_has_an_org_key() {
+    fn target_block_machines_lists_the_machines_whose_block_has_an_org_key() {
         let yaml = "distro:\n  org: base\n  target-imx93:\n    org: aaa\n  target-rpi5:\n    channel: edge\n  target-empty:\n    org: ''\n  target-null:\n    org: ~\n  repo: x\ntarget-other:\n  org: ignored\n";
         assert_eq!(
-            raw_distro_orgs(yaml).unwrap(),
-            (
-                Some("base".to_string()),
-                vec![
-                    ("imx93".to_string(), Some("aaa".to_string())),
-                    ("empty".to_string(), None),
-                    ("null".to_string(), None),
-                ]
-            )
+            target_block_machines(yaml).unwrap(),
+            vec!["imx93", "empty", "null"]
         );
-        assert_eq!(raw_distro_orgs("name: x\n").unwrap(), (None, Vec::new()));
-        assert_eq!(
-            raw_distro_orgs("distro:\n  org: ''\n").unwrap(),
-            (None, Vec::new())
-        );
+        assert!(target_block_machines("name: x\n").unwrap().is_empty());
     }
 
     #[test]
