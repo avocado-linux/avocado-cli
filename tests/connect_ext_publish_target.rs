@@ -428,6 +428,22 @@ fn unreadable_config_does_not_hide_distro_org_from_env() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("Failed to parse"), "{}", stderr(&out));
     assert_eq!(server.total(), 0);
+
+    // With no --org the flag has no organization to check against (connect.org is
+    // inside the broken file), and the config error must not be replaced by advice
+    // to set a key the file may already hold.
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--private-channel", "main"],
+        &[("AVOCADO_DISTRO_ORG", ORG)],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("Failed to parse"), "{err}");
+    assert!(!err.contains("needs an organization"), "{err}");
+    assert_eq!(server.total(), 0);
 }
 
 #[test]
@@ -527,11 +543,77 @@ fn config_that_cannot_be_checked_is_an_error_not_an_absent_file() {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     if enforced {
         assert!(!out.status.success(), "stdout: {}", stdout(&out));
-        assert!(
-            stderr(&out).contains("locked/avocado.yaml"),
-            "{}",
-            stderr(&out)
-        );
+        let err = stderr(&out);
+        assert!(err.contains("locked/avocado.yaml"), "{err}");
+        // The real cause, not the loader's "not found" for a file that exists.
+        assert!(err.contains("Permission denied"), "{err}");
+        assert!(!err.contains("not found"), "{err}");
         assert_eq!(server.total(), 0, "an unreadable config must not publish");
     }
+}
+
+#[test]
+fn distro_org_with_its_own_orgs_channel_is_published_as_given() {
+    // The hand-written private form is not the leak the distro.org guard refuses.
+    let server = FakeConnect::start();
+    let channel = format!("orgs/{ORG}/main");
+    let dir = project(Some(&config(&channel, Some(ORG), None)));
+
+    let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["target_channel"], channel.as_str());
+    assert!(
+        stdout(&out).contains(&format!("private channel 2026/{channel}")),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// Stored profiles carry the lowercase organization id and the lookup is an
+/// exact match, so the same UUID typed in uppercase must still reach the
+/// organization's profile (its token and server), not the default one.
+#[cfg(target_os = "linux")]
+#[test]
+fn private_channel_flag_picks_the_profile_of_the_normalized_org() {
+    let lower = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
+    let tenant = FakeConnect::start();
+    let other = FakeConnect::start();
+    let dir = project(Some(&config("edge", None, None)));
+    let profile = |url: &str, name: &str, org: Option<&str>| {
+        serde_json::json!({
+            "api_url": url,
+            "token": format!("token-{name}"),
+            "user": {"email": "", "name": name},
+            "created_at": "",
+            "organization_id": org,
+        })
+    };
+    let stored = serde_json::json!({
+        "default_profile": "other",
+        "profiles": {
+            "other": profile(&other.url, "other", None),
+            "tenant": profile(&tenant.url, "tenant", Some(lower)),
+        },
+    });
+    let store = dir.path().join("avocado-connect");
+    fs::create_dir(&store).unwrap();
+    fs::write(store.join("credentials.json"), stored.to_string()).unwrap();
+
+    let out = publish(
+        dir.path(),
+        None,
+        &["--org", &lower.to_uppercase(), "--private-channel", "main"],
+        &[],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        tenant.publishes().len(),
+        1,
+        "the organization's profile publishes"
+    );
+    assert_eq!(other.total(), 0, "the default profile must not be used");
 }

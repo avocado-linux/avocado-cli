@@ -46,9 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   public feed, which is unchanged.
 - **`avocado connect ext publish --private-channel <BRANCH>` publishes into an
   organization's private channel.** It publishes into `orgs/<org>/<BRANCH>` of
-  the publish organization (`--org`, else `connect.org`, which must be a UUID)
-  and sends that organization as `organization_id`, so the two cannot
-  disagree. The release still comes from `distro.release`, and `distro.channel`
+  the publish organization (`--org`, else `connect.org`, which must be a
+  hyphenated UUID) and sends that organization as `organization_id`, so the two
+  cannot disagree. The stored login profile is chosen with the same lowercase
+  id. The release still comes from `distro.release`, and `distro.channel`
   and `AVOCADO_DISTRO_CHANNEL` are not read when the flag is given. The flag
   takes one branch name such as `main`, so it cannot name a public channel or
   another organization's channel. It has no environment variable and no

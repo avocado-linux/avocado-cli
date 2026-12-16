@@ -1033,7 +1033,7 @@ enum ConnectExtCommands {
         rpm: String,
         /// Organization ID (or set connect.org in avocado.yaml). With
         /// --private-channel it is the organization whose channel is published
-        /// into, and must be a UUID
+        /// into, and must be its hyphenated UUID
         #[arg(long)]
         org: Option<String>,
         /// Publish into the organization's private channel orgs/<org>/<BRANCH>

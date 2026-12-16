@@ -283,15 +283,61 @@ fn is_channel_segment(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
 }
 
-/// Pure so every refusal is decided with no credentials and no network. The
-/// server reads a channel without an `orgs/<org>/` prefix as the public feed,
-/// so a publish whose build config names a private organization (`distro.org`)
-/// must either name a private target or stop here.
+/// A plain channel value that already starts with `orgs/` names a private channel by
+/// itself (the hand-written form `--private-channel` replaces), so it is not the public
+/// feed. The server checks its shape and that the organization is the publisher's own,
+/// so the client only has to know it is not public.
+fn names_private_channel(plain_channel: Option<&str>) -> bool {
+    plain_channel.is_some_and(|c| c.starts_with("orgs/"))
+}
+
+/// The checks that depend only on the distro organization. The server reads a channel
+/// without an `orgs/<org>/` prefix as the public feed, so a publish whose build config
+/// names a private organization (`distro.org`) must either name a private target or stop
+/// here. Split out of [`resolve_publish_target`] so the unreadable-config path applies
+/// exactly these: with the config unreadable, `connect.org`, the release and the channel
+/// are unknown, and any other refusal would hide the config error behind advice about a
+/// key the file may already set.
+fn distro_org_guard(
+    org: Option<&str>,
+    distro_org: Option<&str>,
+    flag_given: bool,
+    plain_channel: Option<&str>,
+) -> Result<()> {
+    let Some(distro_org) = distro_org else {
+        return Ok(());
+    };
+    if let Some(org) = org {
+        if !org.eq_ignore_ascii_case(distro_org) {
+            anyhow::bail!(
+                "publish organization {org} differs from distro.org {distro_org}: pass --org {distro_org}, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed"
+            );
+        }
+    }
+    if flag_given || names_private_channel(plain_channel) {
+        return Ok(());
+    }
+    let channel = match plain_channel {
+        Some(c) => format!("channel '{c}'"),
+        None => "the plain channel".to_string(),
+    };
+    let org_arg = if org.is_none() {
+        format!("--org {distro_org} ")
+    } else {
+        String::new()
+    };
+    anyhow::bail!(
+        "distro.org is set ({distro_org}) but no private target was named: {channel} would be the public feed. Pass {org_arg}--private-channel <branch> to publish into orgs/{distro_org}/<branch>"
+    )
+}
+
+/// Pure so every refusal is decided with no credentials and no network.
 ///
-/// `--private-channel` is the one place publish and build config can differ,
-/// on purpose: it can only name a private branch of the publish organization,
-/// never a public channel or another organization's, and it sends that same
-/// organization so the channel and `organization_id` cannot disagree.
+/// `--private-channel` is the one flag that makes publish and build config differ on
+/// purpose: it can only name a private branch of the publish organization, never a
+/// public channel or another organization's, and it sends that same organization so the
+/// channel and `organization_id` cannot disagree. A hand-written `orgs/...` channel value
+/// is the other way to reach a private channel and is published as given.
 fn resolve_publish_target(
     org: Option<&str>,
     distro_org: Option<&str>,
@@ -299,13 +345,7 @@ fn resolve_publish_target(
     release: &str,
     plain_channel: Option<&str>,
 ) -> Result<PublishTarget> {
-    if let (Some(org), Some(distro_org)) = (org, distro_org) {
-        if !org.eq_ignore_ascii_case(distro_org) {
-            anyhow::bail!(
-                "publish organization {org} differs from distro.org {distro_org}: pass --org {distro_org}, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed"
-            );
-        }
-    }
+    distro_org_guard(org, distro_org, private_branch.is_some(), plain_channel)?;
     if let Some(branch) = private_branch {
         let org = org.context(
             "--private-channel needs an organization: pass --org <org-id> or set connect.org in avocado.yaml",
@@ -322,7 +362,7 @@ fn resolve_publish_target(
             .filter(|_| org.len() == 36)
             .with_context(|| {
                 format!(
-                    "--private-channel needs an organization UUID, got '{org}': pass --org <org-uuid> or set connect.org to the organization's UUID"
+                    "--private-channel needs the organization's UUID in hyphenated 8-4-4-4-12 form, got '{org}': pass --org <org-uuid> or set connect.org to it"
                 )
             })?;
         let org = uuid.hyphenated().to_string();
@@ -333,27 +373,14 @@ fn resolve_publish_target(
             channel,
         });
     }
-    // A channel value that already starts with `orgs/` names a private channel by itself
-    // (the hand-written form this flag replaces), so it is not the leak refused below.
-    let names_private = plain_channel.is_some_and(|c| c.starts_with("orgs/"));
-    if let Some(distro_org) = distro_org.filter(|_| !names_private) {
-        let channel = match plain_channel {
-            Some(c) => format!("channel '{c}'"),
-            None => "the plain channel".to_string(),
-        };
-        let org_arg = if org.is_none() {
-            format!("--org {distro_org} ")
-        } else {
-            String::new()
-        };
-        anyhow::bail!(
-            "distro.org is set ({distro_org}) but no private target was named: {channel} would be the public feed. Pass {org_arg}--private-channel <branch> to publish into orgs/{distro_org}/<branch>"
-        );
-    }
     let channel = plain_channel.context(
         "no target feed channel - set distro.channel in avocado.yaml (or AVOCADO_DISTRO_CHANNEL)",
     )?;
-    let kind = if names_private { "private" } else { "public" };
+    let kind = if names_private_channel(plain_channel) {
+        "private"
+    } else {
+        "public"
+    };
     Ok(PublishTarget {
         organization_id: org.map(str::to_string),
         channel: channel.to_string(),
@@ -398,8 +425,19 @@ impl ExtPublishCommand {
         let (project_cfg, config_error) = match crate::utils::config::load_config(&self.config) {
             Ok(cfg) => (Some(cfg), None),
             // `try_exists`, not `exists`: a permission error also reads as "absent" there.
-            Err(_) if matches!(Path::new(&self.config).try_exists(), Ok(false)) => (None, None),
-            Err(e) => (None, Some(e)),
+            // The loader makes that mistake and reports such a file as not found, so name
+            // the real cause.
+            Err(e) => match Path::new(&self.config).try_exists() {
+                Ok(false) => (None, None),
+                Ok(true) => (None, Some(e)),
+                Err(io) => (
+                    None,
+                    Some(
+                        anyhow::Error::new(io)
+                            .context(format!("cannot read config file {}", self.config)),
+                    ),
+                ),
+            },
         };
         let org = self.org.clone().or_else(|| {
             project_cfg
@@ -409,15 +447,14 @@ impl ExtPublishCommand {
         });
         if let Some(config_error) = config_error {
             // With the config unreadable only the environment can name a distro
-            // organization, and its refusals still come before the config error. A target
-            // built from the environment alone is not the one the config would give, so a
-            // success here is discarded and only the refusal matters.
+            // organization, and its refusals still come before the config error. Only the
+            // distro organization checks run: connect.org, the release and the channel are
+            // unknown, so any other refusal would hide the config error.
             if let Some(distro_org) = env_distro_org() {
-                resolve_publish_target(
+                distro_org_guard(
                     org.as_deref(),
                     Some(&distro_org),
-                    self.private_channel.as_deref(),
-                    &std::env::var("AVOCADO_DISTRO_RELEASE").unwrap_or_default(),
+                    self.private_channel.is_some(),
                     std::env::var("AVOCADO_DISTRO_CHANNEL").ok().as_deref(),
                 )?;
             }
@@ -457,7 +494,11 @@ impl ExtPublishCommand {
 
         let cfg = client::load_config()?
             .context("Not logged in. Run 'avocado connect auth login' first.")?;
-        let (_name, profile) = cfg.resolve_profile(self.profile.as_deref(), org.as_deref())?;
+        // The resolved organization, not the raw one: stored profiles carry the lowercase id
+        // and the lookup is an exact match, so another spelling of the same UUID would pick
+        // the default profile's token and server. Unchanged for a publish without the flag.
+        let (_name, profile) =
+            cfg.resolve_profile(self.profile.as_deref(), organization_id.as_deref())?;
         let api = profile.api_url.trim_end_matches('/').to_string();
         let token = profile.token.clone();
 
@@ -1299,6 +1340,38 @@ mod tests {
             let msg = refusal(flagged(Some(bad), "main", None));
             assert!(msg.contains(bad) && msg.contains("UUID"), "{msg}");
         }
+    }
+
+    #[test]
+    fn publish_target_uuid_refusal_names_the_required_form() {
+        let msg = refusal(flagged(
+            Some("11111111111111111111111111111111"),
+            "main",
+            None,
+        ));
+        assert!(msg.contains("hyphenated 8-4-4-4-12"), "{msg}");
+    }
+
+    #[test]
+    fn distro_org_guard_without_an_org_only_asks_for_one_when_no_flag_is_given() {
+        // The unreadable-config path runs the guard alone: connect.org is unknown
+        // there, so a flag with no --org must not be refused.
+        assert!(distro_org_guard(None, Some(ORG), true, None).is_ok());
+        let msg = distro_org_guard(None, Some(ORG), false, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains(&format!("Pass --org {ORG} --private-channel")),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn distro_org_guard_still_refuses_a_different_org_when_the_flag_is_given() {
+        let msg = distro_org_guard(Some(OTHER_ORG), Some(ORG), true, None)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("differs from distro.org"), "{msg}");
     }
 
     #[test]
