@@ -74,6 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reboot or an avocado-vm restart it remounts the view first). Removing its volume (`avocado clean`) still drops its view first,
   and refuses when that cannot be done while the view may be mounted where
   the CLI cannot see it (avocado-vm), naming the by-hand way out.
+  `avocado prune` and `avocado clean --force` warn when Docker cannot
+  remove a container and include the container ID and Docker's error.
 - **`avocado stack`: see and reclaim the space stacks use.** `status`
   shows totals, what is reclaimable now, every project's view and every
   layer with what evicting it alone would free and what holds it. `gc`

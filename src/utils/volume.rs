@@ -629,7 +629,13 @@ impl VolumeManager {
                     .await
                     .with_context(|| format!("Failed to remove container {container_id}"))?;
 
-                if self.verbose && output.status.success() {
+                if !output.status.success() {
+                    print_warning_above(&format!(
+                        "Warning: could not remove container {}: {}",
+                        &container_id[..12.min(container_id.len())],
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
+                } else if self.verbose {
                     print_info(
                         &format!(
                             "Removed container: {}",

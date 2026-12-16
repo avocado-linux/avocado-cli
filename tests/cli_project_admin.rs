@@ -831,7 +831,7 @@ fn prune_removes_an_abandoned_volume_after_removing_its_stopped_container() {
         text.contains("Removing 'avocado-state-x': only associated with 1 stopped container(s)"),
         "{text}"
     );
-    assert!(text.contains("Removing container: 0123456789ab"), "{text}");
+    assert!(text.contains("Removed container: 0123456789ab"), "{text}");
     assert!(
         text.contains("[SUCCESS] Removed volume 'avocado-state-x'"),
         "{text}"
@@ -918,9 +918,9 @@ fn prune_counts_a_failed_volume_removal_and_still_exits_zero() {
     let text = ok(&out);
     assert!(
         text.contains(
-            "Failed to remove 'avocado-src-x': Failed to remove volume: volume is in use"
+            "Failed to remove 'avocado-src-x': Failed to remove volume avocado-src-x: volume is in use"
         ) || stderr(&out).contains(
-            "Failed to remove 'avocado-src-x': Failed to remove volume: volume is in use"
+            "Failed to remove 'avocado-src-x': Failed to remove volume avocado-src-x: volume is in use"
         ),
         "{text}\n{}",
         stderr(&out)
@@ -1052,25 +1052,33 @@ fn clean_fails_and_keeps_the_state_file_when_the_volume_is_held() {
 
 #[test]
 fn clean_force_kills_and_removes_the_containers_holding_the_volume_first() {
+    let holder = "c0ffee00c0ffee00";
+    let volume = "avo-forced";
     let mut engine = FakeEngine::new();
-    engine.rule("ps", 0, "c0ffee00c0ffee00\n", "");
+    engine.rule("ps", 0, &format!("{holder}\n"), "");
     let dir = project(BASE);
-    write_state(dir.path(), "avo-forced");
+    write_state(dir.path(), volume);
     let text = ok(&clean(&engine, dir.path(), &["--force"]));
     assert!(text.contains("Removed docker volume: avo-forced"), "{text}");
-    let order: Vec<Vec<String>> = calls_of(&engine)
+    // The fake daemon uses a non-default socket. Its mount probe must release
+    // the volume after the original holder is gone and before volume removal.
+    let order: Vec<_> = calls_of(&engine)
         .into_iter()
         .map(|c| c.argv)
-        .filter(|a| matches!(a[0].as_str(), "kill" | "rm") || a[..2] == ["volume", "rm"])
+        .filter(|a| {
+            matches!(a[0].as_str(), "kill" | "rm" | "run")
+                || a.get(..2).is_some_and(|args| args == ["volume", "rm"])
+        })
         .collect();
-    assert_eq!(
-        order,
-        vec![
-            vec!["kill", "c0ffee00c0ffee00"],
-            vec!["rm", "-f", "c0ffee00c0ffee00"],
-            vec!["volume", "rm", "avo-forced"],
-        ]
-    );
+    assert_eq!(order.len(), 5, "{order:?}");
+    assert_eq!(order[0], ["kill", holder]);
+    assert_eq!(order[1], ["rm", "-f", holder]);
+    assert_eq!(order[2][..2], ["run", "--name"]);
+    let probe = order[2][2].as_str();
+    assert!(probe.starts_with("avocado-mountcheck-"));
+    assert!(order[2].contains(&format!("{volume}:/avocado-volume:ro")));
+    assert_eq!(order[3], ["rm", "-f", probe]);
+    assert_eq!(order[4], ["volume", "rm", volume]);
 }
 
 #[test]
