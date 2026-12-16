@@ -65,19 +65,84 @@ fn parse_component(file_name: &str, value: &serde_json::Value) -> Result<Compone
 /// A purl must look like `pkg:<type>/<rest>`; RPM packages are reported by
 /// the generator itself, so a component file may not claim that type.
 fn check_purl(purl: &str) -> Result<(), String> {
+    // The text is attacker controlled and ends up in a warning on the user's
+    // terminal, so it is escaped and cut short wherever it is quoted.
+    let shown = shown(purl);
     let rest = purl
         .strip_prefix("pkg:")
-        .ok_or_else(|| format!("purl `{purl}` does not start with `pkg:`"))?;
+        .ok_or_else(|| format!("purl `{shown}` does not start with `pkg:`"))?;
     let (ty, tail) = rest
         .split_once('/')
-        .ok_or_else(|| format!("purl `{purl}` has no `/` after the type"))?;
+        .ok_or_else(|| format!("purl `{shown}` has no `/` after the type"))?;
     if ty.is_empty() || tail.is_empty() {
-        return Err(format!("purl `{purl}` is not of the form pkg:<type>/..."));
+        return Err(format!("purl `{shown}` is not of the form pkg:<type>/..."));
+    }
+    // The purl grammar: a letter, then letters, digits, `.`, `+` or `-`. A
+    // looser comparison would let ` rpm` or `rpm\t` slip past the rpm ban below.
+    let mut chars = ty.chars();
+    let grammar_ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'));
+    if !grammar_ok {
+        return Err(format!("purl `{shown}` has an invalid type"));
     }
     if ty.eq_ignore_ascii_case("rpm") {
-        return Err(format!("purl `{purl}` has type rpm, which is not allowed"));
+        return Err(format!("purl `{shown}` has type rpm, which is not allowed"));
     }
     Ok(())
+}
+
+/// `s` escaped for a one-line message and cut to 80 characters.
+fn shown(s: &str) -> String {
+    const LIMIT: usize = 80;
+    let cut: String = s.chars().take(LIMIT).flat_map(char::escape_debug).collect();
+    if s.chars().count() > LIMIT {
+        format!("{cut}...")
+    } else {
+        cut
+    }
+}
+
+/// Maximum number of component files read from one scope.
+const MAX_FILES: usize = 16;
+/// Component files larger than this many bytes are ignored.
+const MAX_FILE_BYTES: usize = 524288;
+
+/// Merge the raw component files of one scope. Returns the components, the
+/// warnings (without the scope name) and the number of files that parsed.
+pub fn merge_scope_component_files(
+    files: &[(String, Vec<u8>)],
+) -> (Vec<Component>, Vec<String>, usize) {
+    let mut sorted: Vec<&(String, Vec<u8>)> = files.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut components: Vec<Component> = Vec::new();
+    let mut warnings = Vec::new();
+    let mut parsed = 0;
+    let mut seen = std::collections::HashSet::new();
+    if let Some((name, _)) = sorted.get(MAX_FILES) {
+        warnings.push(format!(
+            "{name}: not read, at most {MAX_FILES} component files are read per extension"
+        ));
+    }
+    for (name, bytes) in sorted.into_iter().take(MAX_FILES) {
+        if bytes.len() > MAX_FILE_BYTES {
+            warnings.push(format!(
+                "{name}: ignored, larger than {MAX_FILE_BYTES} bytes"
+            ));
+            continue;
+        }
+        match parse_component_file(name, bytes) {
+            Ok(list) => {
+                parsed += 1;
+                for c in list {
+                    if seen.insert(c.purl.clone()) {
+                        components.push(c);
+                    }
+                }
+            }
+            Err(e) => warnings.push(format!("{e}: file ignored")),
+        }
+    }
+    (components, warnings, parsed)
 }
 
 #[cfg(test)]
@@ -86,6 +151,29 @@ mod tests {
 
     fn ok(s: &str) -> Vec<Component> {
         parse_component_file("a.json", s.as_bytes()).unwrap()
+    }
+
+    fn one_purl(purl: &str) -> String {
+        format!(
+            r#"{{"format":1,"components":[{{"name":"n","version":"1","purl":{}}}]}}"#,
+            serde_json::to_string(purl).unwrap()
+        )
+    }
+
+    #[test]
+    fn purl_type_with_a_space_or_control_character_is_refused_even_if_it_spells_rpm() {
+        for ty in [" rpm", "rpm\t", "rpm\n", "r pm", "1rpm", "rpm\u{1b}"] {
+            let e = err(&one_purl(&format!("pkg:{ty}/x@1")));
+            assert!(e.contains("type"), "{ty:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn purl_in_an_error_carries_no_control_characters_and_is_truncated() {
+        let hostile = format!("\u{1b}[31mfake\n[WARN] {}", "x".repeat(5000));
+        let e = err(&one_purl(&hostile));
+        assert!(!e.chars().any(|c| c.is_control()), "{e:?}");
+        assert!(e.len() < 400, "{} bytes", e.len());
     }
     fn err(s: &str) -> String {
         parse_component_file("a.json", s.as_bytes()).unwrap_err()
@@ -210,5 +298,118 @@ mod tests {
             br#"{"format":1,"components":[{"name":"ok","version":"1","purl":"pkg:npm/ok@1"},{"name":"bad","version":"1","purl":"pkg:rpm/bad@1"}]}"#,
         );
         assert!(r.unwrap_err().contains("b.json"));
+    }
+
+    mod merge {
+        use super::*;
+
+        fn frag(purls: &[&str]) -> Vec<u8> {
+            let comps: Vec<String> = purls
+                .iter()
+                .map(|p| format!(r#"{{"name":"n","version":"1","purl":"{p}"}}"#))
+                .collect();
+            format!(r#"{{"format":1,"components":[{}]}}"#, comps.join(",")).into_bytes()
+        }
+        fn f(name: &str, bytes: Vec<u8>) -> (String, Vec<u8>) {
+            (name.to_string(), bytes)
+        }
+
+        #[test]
+        fn merge_duplicate_purl_across_files_first_wins() {
+            let files = vec![
+                f("b.json", frag(&["pkg:npm/x"])),
+                f("a.json", frag(&["pkg:npm/x"])),
+            ];
+            let (c, w, n) = merge_scope_component_files(&files);
+            assert_eq!(c.len(), 1);
+            assert_eq!(c[0].source_file, "a.json");
+            assert!(w.is_empty());
+            assert_eq!(n, 2);
+        }
+
+        #[test]
+        fn merge_duplicate_purl_within_one_file_kept_once() {
+            let files = vec![f("a.json", frag(&["pkg:npm/x", "pkg:npm/y", "pkg:npm/x"]))];
+            let (c, _, _) = merge_scope_component_files(&files);
+            let purls: Vec<_> = c.iter().map(|c| c.purl.as_str()).collect();
+            assert_eq!(purls, vec!["pkg:npm/x", "pkg:npm/y"]);
+        }
+
+        #[test]
+        fn merge_reads_at_most_16_files_and_warns_once() {
+            let files: Vec<_> = (0..18)
+                .map(|i| f(&format!("f{i:02}.json"), frag(&[&format!("pkg:npm/p{i}")])))
+                .collect();
+            let (c, w, n) = merge_scope_component_files(&files);
+            assert_eq!(c.len(), 16);
+            assert_eq!(n, 16);
+            assert_eq!(w.len(), 1);
+            assert!(w[0].contains("f16.json"), "{w:?}");
+            assert!(!w[0].contains("f17.json"), "{w:?}");
+        }
+
+        #[test]
+        fn merge_exactly_16_files_no_warning() {
+            let files: Vec<_> = (0..16)
+                .map(|i| f(&format!("f{i:02}.json"), frag(&[&format!("pkg:npm/p{i}")])))
+                .collect();
+            let (c, w, n) = merge_scope_component_files(&files);
+            assert_eq!((c.len(), w.len(), n), (16, 0, 16));
+        }
+
+        #[test]
+        fn merge_skips_file_over_limit_with_warning() {
+            let mut big = frag(&["pkg:npm/big"]);
+            big.resize(524289, b' ');
+            let files = vec![f("big.json", big), f("ok.json", frag(&["pkg:npm/ok"]))];
+            let (c, w, n) = merge_scope_component_files(&files);
+            assert_eq!(c.len(), 1);
+            assert_eq!(c[0].purl, "pkg:npm/ok");
+            assert_eq!(w.len(), 1);
+            assert!(w[0].contains("big.json"));
+            assert_eq!(n, 1);
+        }
+
+        #[test]
+        fn merge_file_of_exactly_limit_is_read() {
+            let mut b = frag(&["pkg:npm/edge"]);
+            b.resize(524288, b' ');
+            let (c, w, n) = merge_scope_component_files(&[f("e.json", b)]);
+            assert_eq!((c.len(), w.len(), n), (1, 0, 1));
+        }
+
+        #[test]
+        fn merge_invalid_file_keeps_other_files_and_is_not_counted() {
+            let files = vec![
+                f("a.json", frag(&["pkg:npm/a"])),
+                f("b.json", b"not json".to_vec()),
+                f("c.json", frag(&["pkg:npm/c"])),
+            ];
+            let (c, w, n) = merge_scope_component_files(&files);
+            assert_eq!(c.len(), 2);
+            assert_eq!(n, 2);
+            assert_eq!(w.len(), 1);
+            assert!(
+                w[0].contains("b.json") && w[0].contains("not valid JSON"),
+                "{w:?}"
+            );
+        }
+
+        #[test]
+        fn merge_valid_file_with_empty_components_is_counted() {
+            let files = vec![f("a.json", br#"{"format":1,"components":[]}"#.to_vec())];
+            let (c, w, n) = merge_scope_component_files(&files);
+            assert_eq!((c.len(), w.len(), n), (0, 0, 1));
+        }
+
+        #[test]
+        fn merge_order_independent_of_input_order() {
+            let a = f("a.json", frag(&["pkg:npm/x", "pkg:npm/a"]));
+            let b = f("b.json", frag(&["pkg:npm/x", "pkg:npm/b"]));
+            let fwd = merge_scope_component_files(&[a.clone(), b.clone()]);
+            let rev = merge_scope_component_files(&[b, a]);
+            assert_eq!(fwd, rev);
+            assert_eq!(fwd.0[0].source_file, "a.json");
+        }
     }
 }
