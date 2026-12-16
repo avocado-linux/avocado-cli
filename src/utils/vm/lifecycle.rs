@@ -296,12 +296,11 @@ pub async fn start(opts: StartOptions) -> Result<VmStatus> {
     // On Windows its docker endpoints are loopback TCP ports rather than
     // Unix sockets (see supervisor.rs).
     let idle_after_secs = resolve_idle_after_secs(&paths);
-    spawn_supervisor(
+    let ssh_port = start_supervisor(
         &paths,
-        ssh_port,
-        qemu_hostfwd_port,
-        infra_ssh_port,
-        idle_after_secs,
+        (ssh_port, infra_ssh_port),
+        opts.ssh_port.is_none(),
+        |user, infra| spawn_supervisor(&paths, user, qemu_hostfwd_port, infra, idle_after_secs),
     )
     .await?;
 
@@ -1135,13 +1134,58 @@ fn stop_supervisor(paths: &VmPaths) {
     let _ = std::fs::remove_file(paths.infra_ssh_port_file());
 }
 
+const SUPERVISOR_ATTEMPTS: u32 = 3;
+
+/// Runs `spawn` with the supervisor's two listening ports until it reports
+/// the supervisor listening. The ports were probed free and released some
+/// time ago, so another process can take one before the supervisor binds it;
+/// the supervisor then exits at once and no wait helps. Each retry draws a
+/// fresh infra port, and a fresh user port too unless `--ssh-port` fixed it,
+/// and records them where `vm start` recorded the first pair. Returns the
+/// user port that ended up serving.
+async fn start_supervisor<F, Fut>(
+    paths: &VmPaths,
+    (mut user_port, mut infra_port): (u16, u16),
+    redraw_user_port: bool,
+    spawn: F,
+) -> Result<u16>
+where
+    F: Fn(u16, u16) -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    for attempt in 1..=SUPERVISOR_ATTEMPTS {
+        if spawn(user_port, infra_port).await? {
+            return Ok(user_port);
+        }
+        if attempt == SUPERVISOR_ATTEMPTS {
+            break;
+        }
+        infra_port = qemu::pick_free_port()?;
+        std::fs::write(paths.infra_ssh_port_file(), infra_port.to_string())
+            .with_context(|| format!("writing {}", paths.infra_ssh_port_file().display()))?;
+        if redraw_user_port {
+            user_port = qemu::pick_free_port()?;
+            state::write_ssh_port(paths, user_port)?;
+            write_ssh_config(paths, user_port)?;
+        }
+    }
+    bail!(
+        "hibernation supervisor exited before it listened, {SUPERVISOR_ATTEMPTS} times \
+         (see {})",
+        paths.supervisor_log().display()
+    )
+}
+
+/// Spawns the supervisor and waits for it to listen on both ports. Returns
+/// `false` when it exited first, and `true` otherwise, including when it is
+/// merely slow (warned about, since `vm start` carries on).
 async fn spawn_supervisor(
     paths: &VmPaths,
     user_port: u16,
     internal_port: u16,
     infra_port: u16,
     idle_after_secs: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let exe = std::env::current_exe().context("locating current avocado binary")?;
     let mut cmd = tokio::process::Command::new(&exe);
     cmd.args([
@@ -1197,21 +1241,28 @@ async fn spawn_supervisor(
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         state::stop_std_handle_inheritance();
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn supervisor: {}", exe.display()))?;
     let spawn_pid = child.id().unwrap_or(0);
-    drop(child);
 
-    // Poll briefly for the supervisor's listener to come up — proves the
+    // Poll briefly for the supervisor's listeners to come up, which proves the
     // proxy is ready before boot_sync starts pumping connections through.
+    // The infra port is bound after the user port, so a bind failure there
+    // shows up as an exit after the user port already answered.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         if tokio::net::TcpStream::connect(("127.0.0.1", user_port))
             .await
             .is_ok()
+            && tokio::net::TcpStream::connect(("127.0.0.1", infra_port))
+                .await
+                .is_ok()
         {
-            return Ok(());
+            return Ok(true);
+        }
+        if child.try_wait()?.is_some() {
+            return Ok(false);
         }
         if std::time::Instant::now() >= deadline {
             // Don't fail the whole boot — log + carry on with whatever
@@ -1224,7 +1275,7 @@ async fn spawn_supervisor(
                      proxy may be down. SSH may not work until you restart with `vm stop && vm start`."
                 ),
             );
-            return Ok(());
+            return Ok(true);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1342,5 +1393,63 @@ mod tests {
             &art
         )
         .is_none());
+    }
+
+    /// Runs `start_supervisor` against a spawner that reports the supervisor
+    /// exited for the first `exits` calls, and returns the result, the
+    /// (user, infra) pair of every call, and the state dir.
+    async fn start_after(
+        exits: usize,
+        redraw_user_port: bool,
+    ) -> (Result<u16>, Vec<(u16, u16)>, VmPaths, tempfile::TempDir) {
+        let (tmp, paths, _) = fixture(None, false, false);
+        let calls = std::sync::Mutex::new(Vec::new());
+        let res = start_supervisor(&paths, (1111, 2222), redraw_user_port, |u, i| {
+            let n = {
+                let mut c = calls.lock().unwrap();
+                c.push((u, i));
+                c.len()
+            };
+            async move { Ok(n > exits) }
+        })
+        .await;
+        (res, calls.into_inner().unwrap(), paths, tmp)
+    }
+
+    #[tokio::test]
+    async fn a_supervisor_that_exits_is_retried_on_the_ports_recorded_for_it() {
+        let (res, calls, paths, _t) = start_after(2, true).await;
+        let (user, infra) = *calls.last().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0], (1111, 2222));
+        assert_eq!(res.unwrap(), user);
+        assert_eq!(state::read_ssh_port(&paths).unwrap(), Some(user));
+        assert_eq!(
+            std::fs::read_to_string(paths.infra_ssh_port_file()).unwrap(),
+            infra.to_string()
+        );
+        assert!(std::fs::read_to_string(paths.ssh_config())
+            .unwrap()
+            .contains(&format!("Port {user}\n")));
+    }
+
+    #[tokio::test]
+    async fn a_user_port_fixed_by_the_caller_is_not_redrawn() {
+        let (res, calls, _paths, _t) = start_after(1, false).await;
+        assert_eq!(res.unwrap(), 1111);
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|(user, _)| *user == 1111));
+    }
+
+    #[tokio::test]
+    async fn a_supervisor_that_always_exits_fails_after_the_attempt_limit() {
+        let (res, calls, paths, _t) = start_after(usize::MAX, true).await;
+        assert_eq!(calls.len() as u32, SUPERVISOR_ATTEMPTS);
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(
+            err.contains("hibernation supervisor exited before it listened"),
+            "{err}"
+        );
+        assert!(err.contains(&paths.supervisor_log().display().to_string()));
     }
 }

@@ -2670,6 +2670,30 @@ fn vm_start_warns_and_carries_on_when_the_docker_forwarder_dies() {
 }
 
 #[test]
+fn vm_start_fails_fast_when_the_supervisor_cannot_bind_the_ssh_port() {
+    let vm = Vm::new();
+    // A listener holds the port, so the supervisor's bind fails on every
+    // platform, the state the CI flake hit when a probed port was taken
+    // before the supervisor bound it.
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    let began = Instant::now();
+    let out = vm.start(&["--ssh-port", &port.to_string()]);
+    vm.run(&["vm", "stop"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        stderr(&out).contains("hibernation supervisor exited before it listened"),
+        "{}",
+        text(&out)
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(60),
+        "failed after {:?}, not at once",
+        began.elapsed()
+    );
+}
+
+#[test]
 fn vm_start_warns_when_rubicons_are_configured_but_the_agent_refuses() {
     let mut vm = Vm::new();
     vm.rule("avocado-vm-agent/api.sock", 3, "", "no hub in this VM\n");
