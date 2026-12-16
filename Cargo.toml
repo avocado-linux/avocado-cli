@@ -69,7 +69,7 @@ gzp = { version = "2.0", default-features = false, features = ["deflate_rust"] }
 tar = "0.4.41"
 uuid = { version = "1.0", features = ["v4", "v5"] }
 libc = "0.2"
-walkdir = "2.4"
+walkdir = "3.0"
 globset = "0.4"
 tempfile = "3.0"
 regex = "1.0"
