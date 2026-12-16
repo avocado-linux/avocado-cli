@@ -1618,3 +1618,35 @@ fn a_templated_block_org_is_resolved_on_an_all_targets_publish() {
         assert_eq!(server.publishes().len(), 1, "{args:?}");
     }
 }
+
+/// A default-target block that sets org B over base org A leaves A to the machines
+/// without a block, so the all-targets publish is refused for disagreeing orgs.
+#[test]
+fn a_default_target_block_org_over_a_different_base_is_refused() {
+    let yaml = format!(
+        "distro:\n  release: \"2026\"\n  channel: next\n  org: {ORG}\n  target-imx93:\n    org: {OTHER_ORG}\n"
+    );
+    for (default_yaml, env) in [
+        ("default_target: imx93\n", &[][..]),
+        ("", &[("AVOCADO_TARGET", "imx93")][..]),
+    ] {
+        let server = FakeConnect::start();
+        let dir = project(Some(&format!("{yaml}{default_yaml}")));
+
+        let out = publish(
+            dir.path(),
+            Some(&server),
+            &["--org", OTHER_ORG, "--private-channel", "main"],
+            env,
+        );
+
+        assert!(!out.status.success(), "{env:?}: stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains(ORG) && err.contains(OTHER_ORG),
+            "{env:?}: {err}"
+        );
+        assert!(err.contains("different distro.org"), "{env:?}: {err}");
+        assert_eq!(server.total(), 0, "{env:?}");
+    }
+}
