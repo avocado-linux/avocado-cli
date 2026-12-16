@@ -384,6 +384,25 @@ fn machines_distro_org(
     Ok(Some(first_org.to_string()))
 }
 
+/// The machines whose `distro.target-<machine>` block sets an organization, with that
+/// organization, read from the raw config. A publish that names no machine covers all of
+/// them, and the loader folds the blocks away for any one target, so this is the only view
+/// that sees a block of a machine other than the default. Pure.
+fn target_block_orgs(config_yaml: &str) -> Result<Vec<(String, String)>> {
+    let root: serde_yaml::Value = serde_yaml::from_str(config_yaml)?;
+    let Some(serde_yaml::Value::Mapping(distro)) = root.get("distro") else {
+        return Ok(Vec::new());
+    };
+    Ok(distro
+        .iter()
+        .filter_map(|(key, block)| {
+            let machine = key.as_str()?.strip_prefix("target-")?;
+            let org = block.get("org")?.as_str().filter(|o| !o.is_empty())?;
+            Some((machine.to_string(), org.to_string()))
+        })
+        .collect())
+}
+
 /// Pure so every refusal is decided with no credentials and no network.
 fn resolve_publish_target(
     org: Option<&str>,
@@ -534,7 +553,13 @@ impl ExtPublishCommand {
                         !listed.is_empty(),
                         "supported_targets names no machine: list the machines, or use '*' for all targets"
                     );
-                    listed
+                    // A list holding `*` is read as all targets, not as a machine named `*`
+                    // that matches no per-machine block.
+                    if listed.iter().any(|m| m.contains('*')) {
+                        Vec::new()
+                    } else {
+                        listed
+                    }
                 }
                 None => Vec::new(),
             },
@@ -587,11 +612,40 @@ impl ExtPublishCommand {
                 self.private_channel.is_some(),
                 plain_channel.as_deref(),
             )?
+        } else if let Some(cfg) = project_cfg.as_ref() {
+            // No machine is named, so the publish covers every target: the default target's
+            // organization and that of each machine with its own block all govern it.
+            // AVOCADO_DISTRO_ORG wins for every machine, as in the per-machine load.
+            // A pipe was consumed by the load above and reads back empty, so only a regular
+            // file is scanned for blocks; a piped config keeps the default target's answer.
+            let blocks = if std::fs::metadata(&self.config).is_ok_and(|m| m.is_file()) {
+                let content = std::fs::read_to_string(&self.config)
+                    .with_context(|| format!("cannot read config file {}", self.config))?;
+                target_block_orgs(&content)
+                    .with_context(|| format!("cannot parse {}", self.config))?
+            } else {
+                Vec::new()
+            };
+            if blocks.is_empty() {
+                cfg.get_distro_org()
+            } else {
+                let env_org = env_distro_org();
+                let mut machine_orgs: Vec<(String, Option<String>)> = blocks
+                    .into_iter()
+                    .map(|(machine, block_org)| {
+                        (machine, Some(env_org.clone().unwrap_or(block_org)))
+                    })
+                    .collect();
+                machine_orgs.insert(0, ("the default target".to_string(), cfg.get_distro_org()));
+                machines_distro_org(
+                    &machine_orgs,
+                    org.as_deref(),
+                    self.private_channel.is_some(),
+                    plain_channel.as_deref(),
+                )?
+            }
         } else {
-            project_cfg
-                .as_ref()
-                .and_then(|c| c.get_distro_org())
-                .or_else(env_distro_org)
+            env_distro_org()
         };
         let PublishTarget {
             organization_id,
@@ -1570,6 +1624,16 @@ mod tests {
             msg.ends_with("(distro.org resolved for machines: a, c)"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn target_block_orgs_lists_only_machines_whose_block_sets_an_org() {
+        let yaml = "distro:\n  org: base\n  target-imx93:\n    org: aaa\n  target-rpi5:\n    channel: edge\n  target-empty:\n    org: ''\n  repo: x\ntarget-other:\n  org: ignored\n";
+        assert_eq!(
+            target_block_orgs(yaml).unwrap(),
+            vec![("imx93".to_string(), "aaa".to_string())]
+        );
+        assert!(target_block_orgs("name: x\n").unwrap().is_empty());
     }
 
     #[test]

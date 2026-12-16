@@ -959,8 +959,9 @@ fn a_project_without_per_machine_blocks_is_unchanged() {
     );
 }
 
-/// Characterization: a publish that lists no machines has none to resolve, so
-/// the organization is the one the default target gives, as before.
+/// Characterization: a publish that lists no machines and has no
+/// `distro.target-<machine>` org block resolves the default target's
+/// organization, as before.
 #[test]
 fn a_publish_that_lists_no_machines_uses_the_default_target() {
     let yaml = format!("distro:\n  release: \"2026\"\n  channel: next\n  org: {ORG}\n");
@@ -987,6 +988,133 @@ fn a_publish_that_lists_no_machines_uses_the_default_target() {
     let sent = server.publishes();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["target_machines"], serde_json::json!([]));
+}
+
+/// A publish for every target covers machines it does not name, so a
+/// `distro.target-<machine>` block that sets an organization governs it even
+/// when the default target has none.
+fn all_targets_config(supported: Option<&str>, blocks: &[(&str, &str)]) -> String {
+    let mut yaml = String::from("distro:\n  release: \"2026\"\n  channel: next\n");
+    for (machine, org) in blocks {
+        yaml.push_str(&format!("  target-{machine}:\n    org: {org}\n"));
+    }
+    if let Some(supported) = supported {
+        yaml.push_str(&format!("supported_targets: {supported}\n"));
+    }
+    yaml
+}
+
+#[test]
+fn an_all_targets_publish_is_refused_for_a_non_default_machine_org() {
+    for supported in [None, Some("[\"*\"]"), Some("\"*\"")] {
+        let server = FakeConnect::start();
+        let dir = project(Some(&all_targets_config(supported, &[("imx93", ORG)])));
+
+        let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+
+        assert!(
+            !out.status.success(),
+            "{supported:?} stdout: {}",
+            stdout(&out)
+        );
+        let err = stderr(&out);
+        assert!(err.contains("imx93"), "{supported:?}: {err}");
+        assert!(err.contains("--private-channel"), "{supported:?}: {err}");
+        assert_eq!(server.total(), 0, "{supported:?}: nothing may be sent");
+    }
+}
+
+#[test]
+fn an_all_targets_publish_under_the_flag_goes_to_the_private_channel() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&all_targets_config(None, &[("imx93", ORG)])));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(server.publishes().len(), 1);
+}
+
+#[test]
+fn an_all_targets_publish_with_blocks_that_disagree_is_refused_naming_both() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&all_targets_config(
+        None,
+        &[("imx93", ORG), ("rpi5", OTHER_ORG)],
+    )));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("imx93") && err.contains("rpi5"), "{err}");
+    assert!(err.contains(ORG) && err.contains(OTHER_ORG), "{err}");
+    assert_eq!(server.total(), 0);
+}
+
+#[test]
+fn an_all_targets_publish_compares_the_default_org_with_each_block() {
+    let server = FakeConnect::start();
+    let yaml = format!(
+        "distro:\n  release: \"2026\"\n  channel: next\n  org: {ORG}\n  target-imx93:\n    org: {OTHER_ORG}\n"
+    );
+    let dir = project(Some(&yaml));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("imx93") && err.contains("default target"),
+        "{err}"
+    );
+    assert!(err.contains(ORG) && err.contains(OTHER_ORG), "{err}");
+    assert_eq!(server.total(), 0);
+}
+
+#[test]
+fn avocado_distro_org_wins_over_a_block_in_an_all_targets_publish() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&all_targets_config(None, &[("imx93", OTHER_ORG)])));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[("AVOCADO_DISTRO_ORG", ORG)],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(server.publishes().len(), 1);
+}
+
+/// Characterization: target blocks that set no organization change nothing.
+#[test]
+fn an_all_targets_publish_with_target_blocks_but_no_org_is_unchanged() {
+    let server = FakeConnect::start();
+    let yaml =
+        "distro:\n  release: \"2026\"\n  channel: next\n  target-imx93:\n    channel: edge\n";
+    let dir = project(Some(yaml));
+
+    let out = publish(dir.path(), Some(&server), &[], &[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(server.publishes().len(), 1);
 }
 
 /// Characterization: AVOCADO_DISTRO_ORG is read first for every machine, so it
