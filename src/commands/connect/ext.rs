@@ -598,9 +598,11 @@ impl ExtPublishCommand {
             .or_else(|| std::env::var("AVOCADO_DISTRO_CHANNEL").ok());
         // The distro organization is resolved for each machine this publish covers: a
         // `distro.target-<machine>` block can set it for one machine only, and the single load
-        // above sees just the default target. With no config, or no machines to resolve (a
-        // publish for all targets), the single resolution stands. Loading a machine can fail
-        // where the default target loads, and that is an error, never a skipped machine.
+        // above sees just the default target. With no config, the environment variable alone
+        // stands. A publish that names no machine covers all targets and is resolved in the
+        // branch below, from the default target, the base org and every block. Loading a
+        // machine can fail where the default target loads, and that is an error, never a
+        // skipped machine.
         let distro_org = if project_cfg.is_some() && !machines.is_empty() {
             // A pipe would give every machine after the first read an empty config.
             ensure_regular_config(

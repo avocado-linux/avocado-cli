@@ -1036,13 +1036,15 @@ enum ConnectExtCommands {
         /// into, and must be its hyphenated UUID
         #[arg(long)]
         org: Option<String>,
-        /// Publish into the organization's private channel orgs/<org>/<BRANCH>
+        /// Publish into the organization's private channel `orgs/<org>/<BRANCH>`
         /// instead of the distro channel. The organization comes from --org or
         /// connect.org; the release still comes from distro.release. Command
         /// line only: no environment variable or avocado.yaml key sets it.
-        /// Needed, unless the channel already names orgs/<org>/..., when a
-        /// published machine (with none listed, the default target) resolves a
-        /// distro.org. A
+        /// Needed, unless the channel already names `orgs/<org>/...`, when a
+        /// published machine resolves a distro.org. With --targets that is each
+        /// machine listed; without it, the default target, the base distro.org
+        /// that every machine without a block inherits, and every
+        /// `distro.target-<machine>` block that sets an org. A
         /// repos: entry with org: does not count, because it names a feed the
         /// project reads, not where it publishes
         #[arg(long, value_name = "BRANCH")]
