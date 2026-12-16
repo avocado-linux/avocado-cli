@@ -60,11 +60,17 @@ the feed is an error under `--locked`.
 
 Editing a feed's `release:` or `channel:` in `avocado.yaml` pins that feed again
 from the new channel's pointer and prints a `Re-pinned` line with the old and
-new snapshot; other feeds' pins are untouched. A changed org or feed host is an
-error that names the field, because a snapshot id from another deployment or
-tenant is not comparable. Run `avocado update`, then `avocado install`: update
-drops every pin of the target, not just that feed's, and re-resolves every
-package of it, and install pins the feed again.
+new snapshot; other feeds' pins are untouched. The package versions the lock
+resolved from the old channel stay locked, and the line says so. When the new
+snapshot does not carry a locked version, an install into an empty sysroot,
+such as a new checkout, fails with `No match for argument`. `avocado update`
+drops every package, kernel and feed pin of the target, including the other
+feeds' pins, and moves the distro snapshot; the next install resolves and locks
+the versions again. A changed org or feed host is an error that names the
+field, because a snapshot id from another deployment or tenant is not
+comparable. Run `avocado update`, then `avocado install`: update drops every
+pin of the target, not just that feed's, and re-resolves every package of it,
+and install pins the feed again.
 
 A pinned project sees a newly published extension after the render that
 publishes it moves the channel's pointer and `avocado update` is run. In a
