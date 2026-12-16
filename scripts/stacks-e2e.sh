@@ -44,15 +44,16 @@ layers() { "$AVO" stack status --json | python3 -c "import json,sys;print(len(js
 # every rpm database's packages with their checksums. Two installs with the same inputs must
 # give the same manifest, however their layers came about. Left out as bytes: dnf's logs, cache
 # and history, and the rpm database's SQLite files, which differ between any two installs of the
-# same packages (the package list stands for the database).
+# same packages (the package list stands for the database). Include kernel/<kver>/Image
+# and its target because a project reusing a layer needs both to build its runtime.
 MANIFEST='cd "$AVOCADO_PREFIX" || exit 1
 set -- \( -path ./includes -o -path ./extensions -o -path ./runtimes -o -path ./output \
-  -o -path ./kernel -o -path ./var-staging -o -path ./.stamps -o -path "*/var/log" \
+  -o -path ./var-staging -o -path ./.stamps -o -path "*/var/log" \
   -o -path "*/var/cache" -o -path "*/var/lib/dnf" -o -name "rpmdb.sqlite*" \) -prune -o
 find . -xdev "$@" -type d -printf "E d %p %m %U:%G\n" -o "$@" -printf "E %y %p %m %U:%G %s %l\n"
 find . -xdev "$@" -type f -print0 | xargs -0 -r sha256sum | sed "s/^/H /"
 for d in $(find . -xdev \( -path ./includes -o -path ./extensions -o -path ./runtimes \
-  -o -path ./output -o -path ./kernel -o -path ./var-staging \) -prune -o -name rpmdb.sqlite -printf "%h\n"); do
+  -o -path ./output -o -path ./var-staging \) -prune -o -name rpmdb.sqlite -printf "%h\n"); do
   rpm --dbpath "$PWD/${d#./}" -qa --qf "P $d %{NEVRA} %{SIGMD5}\n"
 done'
 manifest() { (cd "$1" && "$AVO" sdk run --no-tui -- bash -c "$MANIFEST") 2>/dev/null | grep -E '^(E|H|P) ' | sort >"$2"; }
