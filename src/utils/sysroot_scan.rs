@@ -7,6 +7,7 @@
 //! what it does with the answer. The query format is therefore the caller's.
 
 use anyhow::Result;
+use base64::Engine;
 
 use crate::utils::config::Config;
 use crate::utils::container::{RunConfig, SdkContainer};
@@ -23,6 +24,12 @@ pub const SCOPE_MARKER: &str = "##SCOPE\t";
 /// scope. Recording the failure keeps the script going and keeps an unreadable
 /// sysroot from looking like an empty one.
 pub const FAILED_MARKER: &str = "##FAILED\t";
+
+/// One extension component file: scope, file name, base64 of its content.
+const FRAGMENT_MARKER: &str = "##FRAGMENT\t";
+
+/// One component file or directory the script refused: scope, name, reason.
+const FRAGMENT_SKIP_MARKER: &str = "##FRAGMENT_SKIP\t";
 
 /// Walks every sysroot that can hold installed target packages and dumps its
 /// RPM database. `__SDK_QUERY__` is replaced with the host-SDK query, which is
@@ -196,6 +203,12 @@ pub struct ScopeDump {
     /// could not be read must never be indistinguishable from one that holds
     /// no packages.
     pub failed: bool,
+    /// Extension component files from `##FRAGMENT` records: file name and
+    /// decoded bytes. Only `ext:` scopes carry any.
+    pub fragments: Vec<(String, Vec<u8>)>,
+    /// Component files or directories the script or the decode refused, from
+    /// `##FRAGMENT_SKIP` records (or an undecodable `##FRAGMENT`): name and reason.
+    pub fragment_skips: Vec<(String, String)>,
 }
 
 /// Split the container output into per-scope dumps.
@@ -224,6 +237,36 @@ pub fn parse_scopes(output: &str) -> Vec<ScopeDump> {
             let scope = rest.trim();
             if let Some(s) = scopes.iter_mut().find(|s| s.scope == scope) {
                 s.failed = true;
+            }
+            continue;
+        }
+
+        // Fragment records are never rpm rows, so they are consumed here,
+        // before the row logic, whether or not they end up attached.
+        let fragment = line.strip_prefix(FRAGMENT_MARKER).map(|r| (true, r));
+        let skip = line.strip_prefix(FRAGMENT_SKIP_MARKER).map(|r| (false, r));
+        if let Some((is_content, rest)) = fragment.or(skip) {
+            let fields: Vec<&str> = rest.splitn(3, '\t').collect();
+            let [scope, name, value] = fields[..] else {
+                continue;
+            };
+            // Only the scope being dumped: the script prints a scope's records
+            // straight after its rpm rows, and a free-text rpm tag could carry
+            // a forged line naming another extension.
+            let Some(s) = scopes
+                .last_mut()
+                .filter(|s| s.scope == scope && s.scope.starts_with("ext:"))
+            else {
+                continue;
+            };
+            let name = name.trim().to_string();
+            if !is_content {
+                s.fragment_skips.push((name, value.trim().to_string()));
+            } else {
+                match base64::engine::general_purpose::STANDARD.decode(value.trim()) {
+                    Ok(bytes) => s.fragments.push((name, bytes)),
+                    Err(_) => s.fragment_skips.push((name, "undecodable".to_string())),
+                }
             }
             continue;
         }
@@ -639,6 +682,125 @@ mod tests {
             let out = run("ext:app", &root);
             assert_eq!(out.matches("##FRAGMENT\t").count(), 1);
             assert!(!out.contains("d.json"));
+        }
+    }
+
+    mod fragment_records {
+        use super::*;
+
+        const EXT: &str = "##SCOPE\text:dev/app\t/opt/app\n";
+
+        #[test]
+        fn fragment_attaches_to_its_ext_scope() {
+            // "aGVsbG8=" is "hello".
+            let out = format!(
+                "##SCOPE\trootfs\t/r\nlibssl3\t1\tx\n{EXT}##FRAGMENT\text:dev/app\ta.json\taGVsbG8=\n"
+            );
+            let scopes = parse_scopes(&out);
+            assert!(scopes[0].fragments.is_empty());
+            assert_eq!(
+                scopes[1].fragments,
+                vec![("a.json".to_string(), b"hello".to_vec())]
+            );
+            assert!(scopes[1].rows.is_empty());
+        }
+
+        #[test]
+        fn fragment_skip_attaches_with_its_reason() {
+            let out = format!("{EXT}##FRAGMENT_SKIP\text:dev/app\tentry-3\tbad_name\n");
+            let scopes = parse_scopes(&out);
+            assert_eq!(
+                scopes[0].fragment_skips,
+                vec![("entry-3".to_string(), "bad_name".to_string())]
+            );
+            assert!(scopes[0].rows.is_empty());
+        }
+
+        #[test]
+        fn undecodable_base64_becomes_a_skip() {
+            let out = format!("{EXT}##FRAGMENT\text:dev/app\ta.json\t!!notbase64!!\n");
+            let scopes = parse_scopes(&out);
+            assert!(scopes[0].fragments.is_empty());
+            assert_eq!(
+                scopes[0].fragment_skips,
+                vec![("a.json".to_string(), "undecodable".to_string())]
+            );
+        }
+
+        #[test]
+        fn a_record_for_a_scope_other_than_the_current_one_is_dropped() {
+            // The script prints a scope's records right after that scope's
+            // rpm rows, whose free-text tags could carry a forged line.
+            let out = format!(
+                "{EXT}##SCOPE\text:dev/victim\t/opt/victim\n\
+                 ##FRAGMENT\text:dev/app\ta.json\taGVsbG8=\n\
+                 ##FRAGMENT_SKIP\text:dev/app\tb.json\tsymlink\n"
+            );
+            let scopes = parse_scopes(&out);
+            assert!(scopes[0].fragments.is_empty());
+            assert!(scopes[0].fragment_skips.is_empty());
+            assert!(scopes[1].fragments.is_empty());
+            assert!(scopes[1].fragment_skips.is_empty());
+        }
+
+        #[test]
+        fn unknown_scope_is_dropped() {
+            let out = format!(
+                "{EXT}##FRAGMENT\text:other\ta.json\taGVsbG8=\n##FRAGMENT_SKIP\text:other\tb\tsymlink\n"
+            );
+            let scopes = parse_scopes(&out);
+            assert!(scopes[0].fragments.is_empty());
+            assert!(scopes[0].fragment_skips.is_empty());
+            assert!(scopes[0].rows.is_empty());
+        }
+
+        #[test]
+        fn non_ext_scope_is_dropped() {
+            let out = "##SCOPE\trootfs\t/r\n##FRAGMENT\trootfs\ta.json\taGVsbG8=\n##FRAGMENT_SKIP\trootfs\tb\tsymlink\n";
+            let scopes = parse_scopes(out);
+            assert!(scopes[0].fragments.is_empty());
+            assert!(scopes[0].fragment_skips.is_empty());
+            assert!(scopes[0].rows.is_empty());
+        }
+
+        #[test]
+        fn too_few_fields_are_dropped() {
+            let out = format!(
+                "{EXT}##FRAGMENT\text:dev/app\ta.json\n##FRAGMENT\text:dev/app\n##FRAGMENT_SKIP\text:dev/app\tb\n"
+            );
+            let scopes = parse_scopes(&out);
+            assert!(scopes[0].fragments.is_empty());
+            assert!(scopes[0].fragment_skips.is_empty());
+            assert!(scopes[0].rows.is_empty());
+        }
+
+        #[test]
+        fn fragment_line_is_not_an_rpm_row() {
+            let out = format!(
+                "{EXT}pkg\t1\tx\n##FRAGMENT\text:dev/app\ta.json\taGVsbG8=\n##FRAGMENT_SKIP\text:dev/app\tb\tsymlink\n"
+            );
+            let scopes = parse_scopes(&out);
+            assert_eq!(scopes[0].rows.len(), 1);
+            assert_eq!(scopes[0].rows[0][0], "pkg");
+        }
+
+        #[test]
+        fn dump_without_fragment_records_is_unchanged() {
+            let scopes = parse_scopes(&format!("{EXT}pkg\t1\tx\n##FAILED\text:dev/app\n"));
+            assert_eq!(scopes.len(), 1);
+            assert_eq!(scopes[0].rows.len(), 1);
+            assert!(scopes[0].failed);
+            assert!(scopes[0].fragments.is_empty());
+            assert!(scopes[0].fragment_skips.is_empty());
+        }
+
+        #[test]
+        fn fragment_before_any_scope_is_dropped() {
+            let out = format!("##FRAGMENT\text:dev/app\ta.json\taGVsbG8=\n{EXT}");
+            let scopes = parse_scopes(&out);
+            assert_eq!(scopes.len(), 1);
+            assert!(scopes[0].fragments.is_empty());
+            assert!(scopes[0].rows.is_empty());
         }
     }
 }
