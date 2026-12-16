@@ -224,7 +224,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `supported_targets`. When machines are listed the config is read once per
   machine, so `-C` must be a regular file, not a pipe. A config that loads for
   the default target but not for a listed machine stops the publish, naming the
-  machine.
+  machine. A `supported_targets` that is an empty list or a string other than
+  `*`, and a `--targets` wildcard, name no machine and are errors too: all
+  targets is `supported_targets: '*'` or no key, which is also how a project
+  that lists machines publishes an all-targets package.
 
 ### Fixed
 - **Signing out of the default Connect profile no longer leaves you signed

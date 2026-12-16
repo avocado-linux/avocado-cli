@@ -487,7 +487,7 @@ impl ExtPublishCommand {
                         && io.kind() != std::io::ErrorKind::PermissionDenied =>
                 {
                     anyhow::bail!(
-                        "config file {} cannot exist: a path given with -C/--config must exist ({io})",
+                        "config file {} cannot be reached: a path given with -C/--config must exist ({io})",
                         self.config
                     )
                 }
@@ -530,12 +530,26 @@ impl ExtPublishCommand {
                     !listed.is_empty(),
                     "--targets names no machine: omit it to publish for supported_targets"
                 );
+                // `*` is the wildcard of supported_targets; here it would be one machine
+                // named `*` that matches no per-machine block.
+                anyhow::ensure!(
+                    !listed.iter().any(|m| m.contains('*')),
+                    "--targets takes machine names, not a wildcard: omit it to publish for supported_targets"
+                );
                 listed
             }
-            None => project_cfg
-                .as_ref()
-                .and_then(|c| c.get_supported_targets())
-                .unwrap_or_default(),
+            None => match project_cfg.as_ref().and_then(|c| c.get_supported_targets()) {
+                // An empty list, or a string other than `*`, names no machine. It is not
+                // "all targets" (that is `*` or no key) and would skip the per-machine guard.
+                Some(listed) => {
+                    anyhow::ensure!(
+                        !listed.is_empty(),
+                        "supported_targets names no machine: list the machines, or use '*' for all targets"
+                    );
+                    listed
+                }
+                None => Vec::new(),
+            },
         };
 
         // Target feed release/channel: AVOCADO_DISTRO_RELEASE/CHANNEL env > distro.release/channel
@@ -561,8 +575,10 @@ impl ExtPublishCommand {
         let distro_org = if project_cfg.is_some() && !machines.is_empty() {
             // The config is read once per machine, so it has to be readable more than once:
             // a pipe would give every machine after the first read an empty config.
+            let meta = std::fs::metadata(&self.config)
+                .with_context(|| format!("cannot read config file {}", self.config))?;
             anyhow::ensure!(
-                std::fs::metadata(&self.config).is_ok_and(|m| m.is_file()),
+                meta.is_file(),
                 "config file {} is not a regular file: publishing for several machines reads it once per machine",
                 self.config
             );

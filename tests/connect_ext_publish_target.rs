@@ -1162,3 +1162,48 @@ fn piped_config_is_refused_when_machines_are_listed() {
     assert!(err.contains("regular file"), "{err}");
     assert_eq!(server.total(), 0);
 }
+
+/// A `supported_targets` that lists no machine (an empty list, or a string other than
+/// the `*` wildcard) is read as an explicit empty list, not as "all targets": it used
+/// to leave the machine list empty and skip the per-machine guard.
+#[test]
+fn supported_targets_that_name_no_machine_are_refused() {
+    for value in ["[]", "bogus"] {
+        let server = FakeConnect::start();
+        // The organization sits in a block of a machine that is not the default target.
+        let yaml = format!(
+            "distro:\n  release: \"2026\"\n  channel: next\n  target-imx93:\n    org: {ORG}\nsupported_targets: {value}\n"
+        );
+        let dir = project(Some(&yaml));
+
+        let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+
+        assert!(
+            !out.status.success(),
+            "supported_targets: {value} must fail, stdout: {}",
+            stdout(&out)
+        );
+        let err = stderr(&out);
+        assert!(err.contains("supported_targets"), "{value}: {err}");
+        assert_eq!(server.total(), 0, "{value}");
+    }
+}
+
+/// `*` is the wildcard spelling of `supported_targets`; as a `--targets` entry it would
+/// be one machine named `*` that matches no per-machine block.
+#[test]
+fn targets_wildcard_is_refused() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&machine_config(None, &[("imx93", ORG)], &MACHINES)));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--targets", "*"],
+        &[],
+    );
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    assert!(stderr(&out).contains("--targets"), "{}", stderr(&out));
+    assert_eq!(server.total(), 0);
+}
