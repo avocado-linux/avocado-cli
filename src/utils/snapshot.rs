@@ -742,14 +742,15 @@ fn pin_mismatch_message(feed: &OrgFeedRef<'_>, pin: &RepoSnapshot) -> String {
     )
 }
 
-/// The status of a request refusal in `err`'s chain, when it is one that a
-/// private feed answers for a pointer that is not there: 403 from a CDN that
-/// hides missing objects, or a 5xx from the origin.
+/// The status of a request refusal in `err`'s chain, when it is the one a
+/// private feed's CDN answers for a pointer that is not there: 403, which it
+/// uses to hide that an object is missing (404 arrives as `Unsupported`). A 5xx
+/// is an outage, not a missing pointer, and is not matched.
 fn missing_pointer_status(err: &anyhow::Error) -> Option<reqwest::StatusCode> {
     err.chain()
         .filter_map(|e| e.downcast_ref::<reqwest::Error>())
         .filter_map(|e| e.status())
-        .find(|s| *s == reqwest::StatusCode::FORBIDDEN || s.is_server_error())
+        .find(|s| *s == reqwest::StatusCode::FORBIDDEN)
 }
 
 /// Read the snapshot pointer of an org feed's channel and turn it into a pin.
@@ -788,9 +789,14 @@ async fn read_org_pointer(
         Ok(LatestResult::Unsupported) => anyhow::bail!(no_pointer_message(feed, &url, None)),
         Err(e) => match missing_pointer_status(&e) {
             Some(status) => anyhow::bail!(no_pointer_message(feed, &url, Some(status))),
-            // The feed did not answer, or answered something unreadable: say so
-            // rather than guess that it has no pointer.
-            None => return Err(e.context(format!("{subject}: reading the snapshot pointer"))),
+            // The feed did not answer, answered a 5xx, or answered something
+            // unreadable: say so, and name the channel, rather than guess that it
+            // has no pointer and send the user to a config that may be fine.
+            None => {
+                return Err(e.context(format!(
+                    "{subject}: reading the snapshot pointer of {channel}"
+                )))
+            }
         },
     };
     if !is_safe_snapshot_id(&pointer.id) {
@@ -1873,7 +1879,7 @@ mod tests {
         #[serial_test::serial]
         #[serial_test::serial(offline)]
         async fn a_channel_without_a_pointer_stops_the_install() {
-            for status in [404u16, 403, 500] {
+            for status in [404u16, 403] {
                 let feed = serve_feed(MintUrl::Own, move |_, _| (status, String::new())).await;
                 let dir = tempfile::tempdir().unwrap();
                 let set = set_for(&org_config(""), dir.path());
@@ -1894,6 +1900,36 @@ mod tests {
                 }
                 if status != 404 {
                     assert!(msg.contains(&format!("HTTP {status}")), "{status}: {msg}");
+                }
+                assert!(!lock_path(dir.path()).exists(), "{status}: lock written");
+            }
+        }
+
+        /// A 5xx says the feed is unavailable, not that the config is wrong: it
+        /// names the feed, the channel and the status, and advises no config change.
+        #[tokio::test]
+        #[serial_test::serial]
+        #[serial_test::serial(offline)]
+        async fn an_unavailable_feed_does_not_send_the_user_to_their_config() {
+            for status in [500u16, 502, 503] {
+                let feed = serve_feed(MintUrl::Own, move |_, _| (status, String::new())).await;
+                let dir = tempfile::tempdir().unwrap();
+                let set = set_for(&org_config(""), dir.path());
+
+                let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path(), false))
+                    .await
+                    .expect_err(&format!("{status} must not resolve a pin"));
+                let msg = format!("{err:#}");
+                for needle in [
+                    "repos.acme",
+                    &format!("orgs/{ORG}/main"),
+                    &status.to_string(),
+                    "reading the snapshot pointer",
+                ] {
+                    assert!(msg.contains(needle), "{status}: {needle:?} not in {msg}");
+                }
+                for advice in ["Publish a snapshot", "`targets:`", "remove repos.acme"] {
+                    assert!(!msg.contains(advice), "{status}: {advice:?} in {msg}");
                 }
                 assert!(!lock_path(dir.path()).exists(), "{status}: lock written");
             }

@@ -60,10 +60,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **An `org:` feed must have a snapshot to pin, and a pinned project needs this
-  CLI.** A channel that serves no snapshot pointer (404, 403 or 5xx) now stops
-  the install with an error that names the feed, the channel and the pointer
-  URL. There is no unpinned fallback: publish a snapshot to the channel, or
-  remove the feed from `avocado.yaml`. Changing a feed's `release:` or
+  CLI.** A channel that serves no snapshot pointer (404, or the 403 a CDN
+  answers for a missing object) now stops the install with an error that names
+  the feed, the channel and the pointer URL. There is no unpinned fallback:
+  publish a snapshot to the channel, or remove the feed from `avocado.yaml`. A
+  5xx is reported as an unavailable feed, with the feed, channel and status and
+  no advice to change the config. Changing a feed's `release:` or
   `channel:` in `avocado.yaml` pins that feed again from the new channel's
   pointer and prints `Re-pinned repos.<name>: ...` with the old and new
   snapshot; other feeds' pins are untouched. A pin whose host or org no longer
