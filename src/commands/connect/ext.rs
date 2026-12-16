@@ -289,10 +289,8 @@ fn is_channel_segment(s: &str) -> bool {
             .any(|token| matches!(token, "target" | "sdk" | "snap"))
 }
 
-/// A plain channel value that already starts with `orgs/` names a private channel by
-/// itself (the hand-written form `--private-channel` replaces), so it is not the public
-/// feed. The server checks its shape and that the organization is the publisher's own,
-/// so the client only has to know it is not public.
+/// A plain channel value starting with `orgs/` is the hand-written private form, not the
+/// public feed; the server checks that the organization is the publisher's own.
 fn names_private_channel(plain_channel: Option<&str>) -> bool {
     plain_channel.is_some_and(|c| c.starts_with("orgs/"))
 }
@@ -308,13 +306,8 @@ fn names_own_private_channel(distro_org: &str, plain_channel: Option<&str>) -> b
         })
 }
 
-/// The checks that depend only on the distro organization. The server reads a channel
-/// without an `orgs/<org>/` prefix as the public feed, so a publish whose build config
-/// names a private organization (`distro.org`) must either name a private target or stop
-/// here. Split out of [`resolve_publish_target`] so the unreadable-config path applies
-/// exactly these: with the config unreadable, `connect.org`, the release and the channel
-/// are unknown, and any other refusal would hide the config error behind advice about a
-/// key the file may already set.
+/// The server reads a channel without an `orgs/<org>/` prefix as the public feed, so a
+/// publish for a project with `distro.org` must name a private target or stop here.
 fn distro_org_guard(
     org: Option<&str>,
     distro_org: Option<&str>,
@@ -352,12 +345,6 @@ fn distro_org_guard(
 }
 
 /// Pure so every refusal is decided with no credentials and no network.
-///
-/// `--private-channel` is the one flag that makes publish and build config differ on
-/// purpose: it can only name a private branch of the publish organization, never a
-/// public channel or another organization's, and it sends that same organization so the
-/// channel and `organization_id` cannot disagree. A hand-written `orgs/...` channel value
-/// is the other way to reach a private channel and is published as given.
 fn resolve_publish_target(
     org: Option<&str>,
     distro_org: Option<&str>,
@@ -374,9 +361,7 @@ fn resolve_publish_target(
             is_channel_segment(branch),
             "--private-channel takes one branch name such as main: lowercase letters, digits, '.', '_' or '-', starting with a letter or digit, at most 63 characters, without '..' or a -target, -sdk or -snap token; the organization comes from --org or connect.org"
         );
-        // Connect falls back to the caller's own organization for an id it does
-        // not know, and the server spells a private channel with the lowercase
-        // hyphenated form only (36 characters; parse_str also takes others).
+        // parse_str also takes other spellings; the server wants lowercase hyphenated only.
         let uuid = uuid::Uuid::parse_str(org)
             .ok()
             .filter(|_| org.len() == 36)
@@ -438,15 +423,11 @@ impl ExtPublishCommand {
         // platform (Peridio) org, which connect fills in server-side for super-admins.
         // When given (flag or connect.org), it publishes into that tenant org and
         // selects a matching auth profile.
-        // Load the project config once: it drives the org fallback, the target machines, and
-        // the target feed (release/channel) below. A config that exists but fails to load is an
-        // error: swallowing it would hide distro.org and let a guarded publish go public. An
-        // absent file is fine, since CI publishes with environment variables alone.
+        // A config that exists but fails to load is an error, since it may hold distro.org;
+        // an absent file is fine, since CI publishes with environment variables alone.
         let (project_cfg, config_error) = match crate::utils::config::load_config(&self.config) {
             Ok(cfg) => (Some(cfg), None),
-            // `try_exists`, not `exists`: a permission error also reads as "absent" there.
-            // The loader makes that mistake and reports such a file as not found, so name
-            // the real cause.
+            // `try_exists`, not `exists`: a permission error reads as "absent" there.
             Err(e) => match Path::new(&self.config).try_exists() {
                 Ok(false) => (None, None),
                 Ok(true) => (None, Some(e)),
