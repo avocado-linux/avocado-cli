@@ -1130,12 +1130,12 @@ fn ext_publish_reserves_uploads_and_confirms_with_parsed_rpm_identity() {
     bearer(&reqs[2], "tok-env");
     let all = out.all();
     assert!(
-        all.contains("Publishing my-ext-1.2.3-rc1-r4.noarch to r1/stable via"),
+        all.contains("Publishing my-ext-1.2.3-rc1-r4.noarch to public channel r1/stable via"),
         "{all}"
     );
     assert!(all.contains("(org platform)"), "{all}");
     assert!(
-        all.contains("Published my-ext-1.2.3-rc1; ingest queued."),
+        all.contains("Published my-ext-1.2.3-rc1 to public channel r1/stable; ingest queued."),
         "{all}"
     );
     assert!(
@@ -1307,7 +1307,7 @@ fn ext_publish_without_feed_release_or_channel_fails_before_any_request() {
     assert_eq!(no_release.code, 1, "{}", no_release.all());
     assert!(
         no_release.stderr.contains(
-            "no target feed release — set distro.release in avocado.yaml (or AVOCADO_DISTRO_RELEASE)"
+            "no target feed release - set distro.release in avocado.yaml (or AVOCADO_DISTRO_RELEASE)"
         ),
         "{}",
         no_release.all()
@@ -1318,7 +1318,7 @@ fn ext_publish_without_feed_release_or_channel_fails_before_any_request() {
     assert_eq!(no_channel.code, 1, "{}", no_channel.all());
     assert!(
         no_channel.stderr.contains(
-            "no target feed channel — set distro.channel in avocado.yaml (or AVOCADO_DISTRO_CHANNEL)"
+            "no target feed channel - set distro.channel in avocado.yaml (or AVOCADO_DISTRO_CHANNEL)"
         ),
         "{}",
         no_channel.all()
