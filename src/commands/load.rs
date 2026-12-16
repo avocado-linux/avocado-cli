@@ -605,6 +605,11 @@ fn check_archive_shape(temp_path: &Path, config_path: &Path) -> Result<()> {
 /// Refuse a symlink under `dir` whose target is absolute or climbs with `..`.
 /// A relative target made of plain components stays inside the tree, whatever
 /// chain of such links it follows, so those keep round-tripping.
+///
+/// The top-level `overlay-staging` directory is not checked. It holds copies of
+/// the user's overlay trees with their symlinks verbatim (`/dev/null` masks,
+/// `../x.service` links), and the next build removes and recreates each staged
+/// label before using it, so a link there is never written through.
 fn refuse_escaping_symlinks(dir: &Path, root: &Path) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -638,6 +643,9 @@ fn refuse_escaping_symlinks(dir: &Path, root: &Path) -> Result<()> {
                 );
             }
         } else if file_type.is_dir() {
+            if dir == root && entry.file_name() == "overlay-staging" {
+                continue;
+            }
             refuse_escaping_symlinks(&path, root)?;
         }
     }
