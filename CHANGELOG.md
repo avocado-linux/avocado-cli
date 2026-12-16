@@ -77,13 +77,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `channel:` in `avocado.yaml` pins that feed again from the new channel's
   pointer and prints `Re-pinned repos.<name>: ...` with the old and new
   snapshot; other feeds' pins are untouched. The line also says package
-  versions stay locked and `avocado update` re-resolves them. It and the
-  `Pinned` line go to stderr, show under the progress display and stay quiet
-  under `--output json`. A pin whose host or org no longer matches the feed is
-  an error that names the field, says only a change of release or channel
-  re-pins by itself, and says to run `avocado update` and then
-  `avocado install` (update drops every pin of the target and re-resolves its
-  packages; install pins the feed again). The CLI will not read the snapshot pointer with `tls_verify: false`,
+  versions stay locked, that `avocado update` drops every pin and that the next
+  install re-resolves them. It and the `Pinned` line go to stderr, show under
+  the progress display and stay quiet under `--output json`. A pin whose host
+  or org no longer matches the feed is an error that names the field, says
+  only a change of release or channel re-pins by itself, and says to run
+  `avocado update` and then `avocado install` (update drops every pin of the
+  target and re-resolves its packages; install pins the feed again).
+  The CLI will not read the snapshot pointer with `tls_verify: false`,
   because it sends the feed token with that request, so an `org:` feed that sets
   it cannot be pinned (a feed already pinned is read as before). A project that
   holds a pin is written as lock version 9, which the released 1.2.0 refuses

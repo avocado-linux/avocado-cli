@@ -678,7 +678,9 @@ fn pinned_notice(name: &str, release: &str, org: &str, branch: &str, id: &str) -
 /// The line printed when an org feed is pinned again after its release or
 /// channel changed in avocado.yaml. It ends by saying the locked package
 /// versions did not move: the next install asks for those versions from the
-/// new snapshot, so `avocado update` is how they get re-resolved.
+/// new snapshot. `avocado update` is how they get re-resolved, by dropping
+/// every package, kernel and feed pin of the target (and moving the distro
+/// snapshot); the install after it resolves and locks them again.
 fn re_pinned_notice(
     name: &str,
     old: &RepoSnapshot,
@@ -688,7 +690,8 @@ fn re_pinned_notice(
 ) -> String {
     format!(
         "Re-pinned repos.{name}: {}/{} changed to {release}/{branch}, snapshot {} -> {id}. \
-         Package versions stay locked; `avocado update` re-resolves them.",
+         Package versions stay locked; `avocado update` drops every pin and the next install \
+         re-resolves them.",
         old.release, old.channel, old.snapshot
     )
 }
@@ -2136,7 +2139,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 notices,
-                ["Re-pinned repos.acme: 2026/stable changed to 2026/main, snapshot 42 -> 99. Package versions stay locked; `avocado update` re-resolves them."]
+                ["Re-pinned repos.acme: 2026/stable changed to 2026/main, snapshot 42 -> 99. Package versions stay locked; `avocado update` drops every pin and the next install re-resolves them."]
             );
 
             let notices = with_connect(
@@ -2221,7 +2224,7 @@ mod tests {
             old.channel = "stable".to_string();
             assert_eq!(
                 re_pinned_notice("acme", &old, "2026", "main", "99"),
-                "Re-pinned repos.acme: 2025/stable changed to 2026/main, snapshot 42 -> 99. Package versions stay locked; `avocado update` re-resolves them."
+                "Re-pinned repos.acme: 2025/stable changed to 2026/main, snapshot 42 -> 99. Package versions stay locked; `avocado update` drops every pin and the next install re-resolves them."
             );
         }
 
