@@ -260,6 +260,16 @@ async fn fetch_latest_at(client: &reqwest::Client, url: &str) -> Result<LatestRe
             )
         );
     }
+    // Only a client that does not follow redirects sees one: the org feed
+    // pointer client refuses to, so as to keep its token with the host the mint
+    // named. Say so, rather than fail to parse the empty body of a 3xx.
+    if resp.status().is_redirection() {
+        anyhow::bail!(
+            "the feed answered {} for the snapshot pointer {url}; a redirect is not followed, \
+             so the feed token stays with the host Connect named",
+            resp.status()
+        );
+    }
     let resp = resp
         .error_for_status()
         .with_context(|| format!("Snapshot pointer request failed: {url}"))?;
@@ -759,7 +769,7 @@ async fn read_org_pointer(
             Some(status) => anyhow::bail!(no_pointer_message(feed, &url, Some(status))),
             // The feed did not answer, or answered something unreadable: say so
             // rather than guess that it has no pointer.
-            None => return Err(e),
+            None => return Err(e.context(format!("{subject}: reading the snapshot pointer"))),
         },
     };
     if !is_safe_snapshot_id(&pointer.id) {
@@ -2132,9 +2142,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let set = set_for(&org_config(""), dir.path());
 
-            with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
+            let err = with_connect(&feed.url, pin_org_feeds(&set, dir.path()))
                 .await
                 .expect_err("a redirect is not a pointer");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("redirect"), "{msg}");
+            assert!(msg.contains("repos.acme"), "{msg}");
 
             assert_eq!(
                 elsewhere.total(),

@@ -5613,8 +5613,9 @@ fn record_feed_set_in_lock(
     // Reported whenever a record existed before, empty or not. Gating on
     // `!previous.is_empty()` stayed silent when a target that had resolved no
     // feeds started resolving some — which is a change, and the message exists
-    // for exactly the changes a user would not otherwise notice.
-    if recorded {
+    // for exactly the changes a user would not otherwise notice. Not when only a
+    // stale pin is being dropped: the feed set itself did not change then.
+    if recorded && previous != locked.as_slice() {
         // A recorded value nobody reads is only half a record. The reason to write
         // it down is that reordering feeds silently changes which artifact a name
         // and version resolve to, and that is the change a user would not notice.
