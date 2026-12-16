@@ -204,6 +204,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build starts. Released binaries are unaffected.
 
 ### Fixed
+- **`avocado connect ext publish` shows the server's reason for a 403.** A 403
+  whose body carries a `message` now prints it, with the `error` code beside it,
+  for example a tenant org publishing into a public channel. It used to say the
+  publish is "super-admin only for now" for every 403, which is wrong when the
+  user is a super-admin. A 403 with no usable body keeps the old text.
 - **`avocado upgrade` fails with a non-zero exit and says why.** A lookup,
   download, checksum or apply failure now exits 1 with the cause. A release
   with no pre-built binary for the target or no `.sha256` asset, or a tag that
