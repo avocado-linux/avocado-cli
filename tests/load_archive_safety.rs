@@ -712,6 +712,10 @@ fn unreadable_directory_under_config_avocado_is_refused_and_named() {
         fs::symlink_metadata(fx.project().join(".avocado/sub")).is_err(),
         "the refused archive restored part of the tree"
     );
+    assert!(
+        fs::read_dir(fx.engine.tmp()).unwrap().next().is_none(),
+        "the rejected archive left an unreadable extraction tree behind"
+    );
 }
 
 #[test]

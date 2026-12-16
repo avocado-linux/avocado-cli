@@ -628,6 +628,16 @@ fn refuse_escaping_symlinks(dir: &Path, root: &Path) -> Result<()> {
         // or a missing directory below the top, could be hiding a link.
         Err(e) if dir == root && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
+            // Let TempDir remove the rejected directory and its contents.
+            // Only relax permissions on a real directory in the private
+            // extraction tree, never on a symlink target.
+            #[cfg(unix)]
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
             return Err(e).with_context(|| {
                 format!(
                     "Cannot read archive directory to check its symlinks: .avocado/{}",
