@@ -381,3 +381,100 @@ fn private_channel_without_an_org_is_refused() {
     );
     assert!(!err.contains("Not logged in"), "{err}");
 }
+
+/// YAML that does not parse, so loading avocado.yaml fails.
+const GARBAGE_YAML: &str = "distro: {release: [\n";
+
+#[test]
+fn unreadable_config_does_not_hide_distro_org_from_env() {
+    let dir = project(Some(GARBAGE_YAML));
+
+    // AVOCADO_DISTRO_ORG still names the feed, so its refusal comes first, and
+    // it needs no login.
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG],
+        &[("AVOCADO_DISTRO_ORG", ORG)],
+    );
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains(&format!("distro.org is set ({ORG})")), "{err}");
+    assert!(err.contains("--private-channel"), "{err}");
+    assert_eq!(server.total(), 0);
+    let out = publish(
+        dir.path(),
+        None,
+        &["--org", ORG],
+        &[("AVOCADO_DISTRO_ORG", ORG)],
+    );
+    assert!(!stderr(&out).contains("Not logged in"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("distro.org is set"),
+        "{}",
+        stderr(&out)
+    );
+
+    // With a private target named the guard passes and the config error is
+    // what the user sees.
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[("AVOCADO_DISTRO_ORG", ORG)],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("Failed to parse"), "{}", stderr(&out));
+    assert_eq!(server.total(), 0);
+}
+
+#[test]
+fn unreadable_config_is_an_error_naming_the_file() {
+    let dir = project(Some(GARBAGE_YAML));
+    let server = FakeConnect::start();
+
+    let out = publish(dir.path(), Some(&server), &[], &[]);
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("avocado.yaml"), "{err}");
+    assert!(err.contains("Failed to parse"), "{err}");
+    assert_eq!(server.total(), 0);
+
+    // An empty AVOCADO_DISTRO_ORG counts as none: the parse error alone.
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &[],
+        &[("AVOCADO_DISTRO_ORG", "")],
+    );
+    let err = stderr(&out);
+    assert!(err.contains("Failed to parse"), "{err}");
+    assert!(!err.contains("distro.org"), "{err}");
+    assert_eq!(server.total(), 0);
+}
+
+#[test]
+fn absent_config_stays_silent() {
+    let server = FakeConnect::start();
+    let dir = project(None);
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &[],
+        &[
+            ("AVOCADO_DISTRO_RELEASE", "2026"),
+            ("AVOCADO_DISTRO_CHANNEL", "edge"),
+        ],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["target_channel"], "edge");
+    assert_eq!(sent[0]["organization_id"], serde_json::Value::Null);
+    assert!(!stderr(&out).contains("config"), "{}", stderr(&out));
+}

@@ -393,14 +393,36 @@ impl ExtPublishCommand {
         // When given (flag or connect.org), it publishes into that tenant org and
         // selects a matching auth profile.
         // Load the project config once: it drives the org fallback, the target machines, and
-        // the target feed (release/channel) below.
-        let project_cfg = crate::utils::config::load_config(&self.config).ok();
+        // the target feed (release/channel) below. A config that exists but fails to load is an
+        // error: swallowing it would hide distro.org and let a guarded publish go public. An
+        // absent file is fine, since CI publishes with environment variables alone.
+        let (project_cfg, config_error) = match crate::utils::config::load_config(&self.config) {
+            Ok(cfg) => (Some(cfg), None),
+            Err(_) if !Path::new(&self.config).exists() => (None, None),
+            Err(e) => (None, Some(e)),
+        };
         let org = self.org.clone().or_else(|| {
             project_cfg
                 .as_ref()
                 .and_then(|c| c.connect.as_ref())
                 .and_then(|c| c.org.clone())
         });
+        if let Some(config_error) = config_error {
+            // With the config unreadable only the environment can name a distro
+            // organization, and its refusals still come before the config error. A target
+            // built from the environment alone is not the one the config would give, so a
+            // success here is discarded and only the refusal matters.
+            if let Some(distro_org) = env_distro_org() {
+                resolve_publish_target(
+                    org.as_deref(),
+                    Some(&distro_org),
+                    self.private_channel.as_deref(),
+                    &std::env::var("AVOCADO_DISTRO_RELEASE").unwrap_or_default(),
+                    std::env::var("AVOCADO_DISTRO_CHANNEL").ok().as_deref(),
+                )?;
+            }
+            return Err(config_error);
+        }
 
         // Target feed release/channel: AVOCADO_DISTRO_RELEASE/CHANNEL env > distro.release/channel
         // in avocado.yaml. The target is resolved before login so every refusal needs no
