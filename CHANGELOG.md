@@ -77,8 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   target, so each `distro.target-<machine>` block that sets an organization is
   checked together with the default target's and with the base `distro.org`
   that every machine without a block inherits, even when the default target's
-  block clears it, and a `supported_targets` list
-  holding `*` counts as all targets. A config piped in with `-C /dev/stdin` is
+  block clears it. A `supported_targets` list holding an entry of exactly `*`
+  counts as all targets; any other entry, `imx*` included, is a machine name
+  matched literally. A config piped in with `-C /dev/stdin` is
   not re-read for those blocks. A `repos:` entry with
   `org:` is not read: it names a feed the project reads, not where it
   publishes. Config warnings can repeat once per published machine.

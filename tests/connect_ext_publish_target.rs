@@ -1405,3 +1405,39 @@ fn an_all_targets_publish_keeps_the_base_org_when_avocado_target_selects_a_clear
         assert_eq!(server.total(), 0, "{cleared}: nothing may be sent");
     }
 }
+
+/// Only a `supported_targets` entry that is exactly `*` means all targets. The rest of
+/// the CLI matches entries literally (`Config::is_target_supported`), so `imx*` is one
+/// machine name that matches no block, and the per-machine guard sees only it.
+#[test]
+fn a_supported_targets_glob_entry_is_a_machine_name_not_all_targets() {
+    let server = FakeConnect::start();
+    let yaml = format!(
+        "distro:\n  release: \"2026\"\n  channel: next\n  target-imx93:\n    org: {ORG}\nsupported_targets: [\"imx*\"]\n"
+    );
+    let dir = project(Some(&yaml));
+
+    let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["target_machines"], serde_json::json!(["imx*"]));
+}
+
+/// A list that holds an entry of exactly `*` is all targets, as `package` records it
+/// (`avocado-target(*)`), so the block scan runs whatever else the list names.
+#[test]
+fn a_supported_targets_list_holding_a_bare_wildcard_is_all_targets() {
+    let server = FakeConnect::start();
+    let yaml = format!(
+        "distro:\n  release: \"2026\"\n  channel: next\n  target-rpi5:\n    org: {ORG}\nsupported_targets: [\"qemux86-64\", \"*\"]\n"
+    );
+    let dir = project(Some(&yaml));
+
+    let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    assert!(stderr(&out).contains("rpi5"), "{}", stderr(&out));
+    assert_eq!(server.total(), 0);
+}

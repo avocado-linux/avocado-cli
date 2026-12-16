@@ -565,9 +565,11 @@ impl ExtPublishCommand {
                         !listed.is_empty(),
                         "supported_targets names no machine: list the machines, or use '*' for all targets"
                     );
-                    // A list holding `*` is read as all targets, not as a machine named `*`
-                    // that matches no per-machine block.
-                    if listed.iter().any(|m| m.contains('*')) {
+                    // An entry of exactly `*` makes the list all targets (`package` records
+                    // it as `avocado-target(*)`), not a machine named `*` that matches no
+                    // per-machine block. Any other entry is a machine name, matched literally
+                    // as `Config::is_target_supported` does, so `imx*` is not a glob.
+                    if listed.iter().any(|m| m == "*") {
                         Vec::new()
                     } else {
                         listed
