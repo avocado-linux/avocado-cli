@@ -590,6 +590,47 @@ fn check_archive_shape(temp_path: &Path, config_path: &Path) -> Result<()> {
             );
         }
     }
+    // Both trees land in the project's `.avocado/`, where later runs create
+    // directories and write files (the feed set under `.avocado/feeds`). A
+    // symlink there that leaves the tree would be written through.
+    for dir in [
+        archive_config_dir.join(".avocado"),
+        archive_src_dir.join(".avocado"),
+    ] {
+        refuse_escaping_symlinks(&dir, &dir)?;
+    }
+    Ok(())
+}
+
+/// Refuse a symlink under `dir` whose target is absolute or climbs with `..`.
+/// A relative target made of plain components stays inside the tree, whatever
+/// chain of such links it follows, so those keep round-tripping.
+fn refuse_escaping_symlinks(dir: &Path, root: &Path) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            let target = fs::read_link(&path)?;
+            if target.is_absolute()
+                || target
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                anyhow::bail!(
+                    "Archive symlink leaves the project: .avocado/{} -> {}",
+                    path.strip_prefix(root).unwrap_or(&path).display(),
+                    target.display()
+                );
+            }
+        } else if file_type.is_dir() {
+            refuse_escaping_symlinks(&path, root)?;
+        }
+    }
     Ok(())
 }
 

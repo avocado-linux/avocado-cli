@@ -317,6 +317,64 @@ fn in_root_symlink_loads_and_is_recreated_as_a_symlink() {
 }
 
 #[test]
+fn nested_symlink_to_outside_the_project_under_config_avocado_is_refused() {
+    let fx = Fixture::new();
+    let outside = fx.outside_dir();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::Symlink(
+                "avocado-state/config/.avocado/feeds",
+                outside.to_str().unwrap(),
+            ),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert!(
+        combined(&out).contains(".avocado/feeds"),
+        "the error must name the symlink: {}",
+        combined(&out)
+    );
+    assert!(
+        fs::symlink_metadata(fx.project().join(".avocado/feeds")).is_err(),
+        "the archive planted a symlink under the project's .avocado"
+    );
+}
+
+#[test]
+fn nested_symlink_that_climbs_out_under_src_avocado_is_refused() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/src", 0o755),
+            Item::Dir("avocado-state/src/.avocado", 0o755),
+            Item::Dir("avocado-state/src/.avocado/sub", 0o755),
+            Item::Symlink("avocado-state/src/.avocado/sub/feeds", "../../../outside"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert!(
+        combined(&out).contains(".avocado/sub/feeds"),
+        "the error must name the symlink: {}",
+        combined(&out)
+    );
+    assert!(
+        fs::symlink_metadata(fx.project().join(".avocado/sub/feeds")).is_err(),
+        "the archive planted a symlink under the project's .avocado"
+    );
+}
+
+#[test]
 fn symlinked_avocado_yaml_is_not_copied_into_the_project() {
     let fx = Fixture::new();
     let secret = fx.sentinel_file();
