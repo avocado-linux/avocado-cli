@@ -1034,3 +1034,27 @@ fn a_config_that_fails_for_one_machine_is_an_error_naming_it() {
     assert!(err.contains("bad"), "{err}");
     assert_eq!(server.total(), 0, "no machine may be skipped");
 }
+
+/// Characterization: a `repos:` entry with `org:` names a feed the project reads,
+/// not where it publishes, so it is no signal for the guard.
+#[test]
+fn repos_entry_with_org_is_not_a_private_feed_signal() {
+    let server = FakeConnect::start();
+    let yaml = format!(
+        "distro:\n  release: \"2026\"\n  channel: edge\nrepos:\n  private:\n    org: {ORG}\n    release: \"2026\"\n    channel: next\nsupported_targets:\n  - qemux86-64\n"
+    );
+    let dir = project(Some(&yaml));
+
+    let out = publish(dir.path(), Some(&server), &["--org", ORG], &[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["organization_id"], ORG);
+    assert_eq!(sent[0]["target_channel"], "edge");
+    assert!(
+        stdout(&out).contains("public channel 2026/edge"),
+        "{}",
+        stdout(&out)
+    );
+}
