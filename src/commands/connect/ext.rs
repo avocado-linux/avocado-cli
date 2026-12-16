@@ -273,13 +273,29 @@ struct PublishTarget {
     label: String,
 }
 
+/// One channel segment as the server accepts it for a branch:
+/// `[a-z0-9][a-z0-9._-]{0,62}`.
+fn is_channel_segment(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
+        && s.len() <= 63
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+}
+
 /// Pure so every refusal is decided with no credentials and no network. The
 /// server reads a channel without an `orgs/<org>/` prefix as the public feed,
 /// so a publish whose build config names a private organization (`distro.org`)
 /// must either name a private target or stop here.
+///
+/// `--private-channel` is the one place publish and build config can differ,
+/// on purpose: it can only name a private branch of the publish organization,
+/// never a public channel or another organization's, and it sends that same
+/// organization so the channel and `organization_id` cannot disagree.
 fn resolve_publish_target(
     org: Option<&str>,
     distro_org: Option<&str>,
+    private_branch: Option<&str>,
     release: &str,
     plain_channel: Option<&str>,
 ) -> Result<PublishTarget> {
@@ -289,6 +305,33 @@ fn resolve_publish_target(
                 "publish organization {org} differs from distro.org {distro_org}: pass --org {distro_org}, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed"
             );
         }
+    }
+    if let Some(branch) = private_branch {
+        let org = org.context(
+            "--private-channel needs an organization: pass --org <org-id> or set connect.org in avocado.yaml",
+        )?;
+        anyhow::ensure!(
+            is_channel_segment(branch),
+            "--private-channel takes one branch name such as main, not a channel path; the organization comes from --org or connect.org"
+        );
+        // Connect falls back to the caller's own organization for an id it does
+        // not know, and the server spells a private channel with the lowercase
+        // hyphenated form only (36 characters; parse_str also takes others).
+        let uuid = uuid::Uuid::parse_str(org)
+            .ok()
+            .filter(|_| org.len() == 36)
+            .with_context(|| {
+                format!(
+                    "--private-channel needs an organization UUID, got '{org}': pass --org <org-uuid> or set connect.org to the organization's UUID"
+                )
+            })?;
+        let org = uuid.hyphenated().to_string();
+        let channel = format!("orgs/{org}/{branch}");
+        return Ok(PublishTarget {
+            organization_id: Some(org),
+            label: format!("private channel {release}/{channel}"),
+            channel,
+        });
     }
     if let Some(distro_org) = distro_org {
         let channel = match plain_channel {
@@ -330,6 +373,7 @@ fn env_distro_org() -> Option<String> {
 pub struct ExtPublishCommand {
     pub config: String,
     pub org: Option<String>,
+    pub private_channel: Option<String>,
     pub profile: Option<String>,
     pub rpm: String,
     pub name: Option<String>,
@@ -384,6 +428,7 @@ impl ExtPublishCommand {
         } = resolve_publish_target(
             org.as_deref(),
             distro_org.as_deref(),
+            self.private_channel.as_deref(),
             &target_release,
             plain_channel.as_deref(),
         )?;
@@ -1034,7 +1079,12 @@ mod tests {
         distro_org: Option<&str>,
         channel: Option<&str>,
     ) -> Result<PublishTarget> {
-        resolve_publish_target(org, distro_org, "2026", channel)
+        resolve_publish_target(org, distro_org, None, "2026", channel)
+    }
+
+    /// A publish that names `--private-channel <branch>`; no distro.org.
+    fn flagged(org: Option<&str>, branch: &str, channel: Option<&str>) -> Result<PublishTarget> {
+        resolve_publish_target(org, None, Some(branch), "2026", channel)
     }
 
     fn refusal(r: Result<PublishTarget>) -> String {
@@ -1130,5 +1180,99 @@ mod tests {
         ));
         assert!(msg.contains("no private target was named"), "{msg}");
         assert!(!msg.contains("differs"), "{msg}");
+    }
+
+    #[test]
+    fn publish_target_flag_builds_the_org_channel_and_ignores_the_plain_one() {
+        let channel = format!("orgs/{ORG}/main");
+        let expected = PublishTarget {
+            organization_id: Some(ORG.into()),
+            label: format!("private channel 2026/{channel}"),
+            channel,
+        };
+        assert_eq!(flagged(Some(ORG), "main", Some("edge")).unwrap(), expected);
+        assert_eq!(flagged(Some(ORG), "main", None).unwrap(), expected);
+    }
+
+    #[test]
+    fn publish_target_flag_lowercases_the_org_in_channel_and_organization_id() {
+        let lower = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
+        let t = flagged(Some(&lower.to_uppercase()), "dev", None).unwrap();
+        assert_eq!(t.organization_id.as_deref(), Some(lower));
+        assert_eq!(t.channel, format!("orgs/{lower}/dev"));
+    }
+
+    #[test]
+    fn publish_target_flag_with_the_distro_org_is_allowed() {
+        let t = resolve_publish_target(Some(ORG), Some(ORG), Some("main"), "2026", Some("next"))
+            .unwrap();
+        assert_eq!(t.channel, format!("orgs/{ORG}/main"));
+    }
+
+    #[test]
+    fn publish_target_flag_still_refuses_an_org_that_differs_from_distro_org() {
+        let msg = refusal(resolve_publish_target(
+            Some(OTHER_ORG),
+            Some(ORG),
+            Some("main"),
+            "2026",
+            None,
+        ));
+        assert!(msg.contains("differs from distro.org"), "{msg}");
+        assert!(msg.contains(ORG) && msg.contains(OTHER_ORG), "{msg}");
+    }
+
+    #[test]
+    fn publish_target_flag_without_an_org_names_where_to_set_one() {
+        assert_eq!(
+            refusal(flagged(None, "main", Some("edge"))),
+            "--private-channel needs an organization: pass --org <org-id> or set connect.org in avocado.yaml"
+        );
+    }
+
+    #[test]
+    fn publish_target_flag_takes_one_branch_segment() {
+        let branch_refusal = "--private-channel takes one branch name such as main, not a channel path; the organization comes from --org or connect.org";
+        let too_long = "a".repeat(64);
+        for bad in [
+            "",
+            "a/b",
+            "Main",
+            "..",
+            ".x",
+            "-x",
+            "a b",
+            "ä",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                refusal(flagged(Some(ORG), bad, None)),
+                branch_refusal,
+                "{bad:?}"
+            );
+        }
+        let longest = "a".repeat(63);
+        for good in ["main", "dev", "a", "0x", "release-1.2_x", longest.as_str()] {
+            assert!(flagged(Some(ORG), good, None).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn publish_target_flag_refuses_an_org_that_is_not_a_hyphenated_uuid() {
+        for bad in [
+            "acme",
+            "11111111111111111111111111111111",
+            "{11111111-1111-1111-1111-111111111111}",
+            "11111111-1111-1111-1111-11111111111g",
+        ] {
+            let msg = refusal(flagged(Some(bad), "main", None));
+            assert!(msg.contains(bad) && msg.contains("UUID"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn publish_target_flag_checks_the_branch_before_the_org_uuid() {
+        let msg = refusal(flagged(Some("acme"), "a/b", None));
+        assert!(msg.contains("takes one branch name"), "{msg}");
     }
 }

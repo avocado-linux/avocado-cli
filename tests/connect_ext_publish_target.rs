@@ -268,3 +268,116 @@ fn private_channel_in_the_env_still_publishes() {
         "{text}"
     );
 }
+
+#[test]
+fn private_channel_flag_sends_the_org_channel() {
+    let server = FakeConnect::start();
+    // distro.channel is a plain channel the flag must not use.
+    let dir = project(Some(&config("edge", None, None)));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["target_channel"],
+        format!("orgs/{ORG}/main").as_str()
+    );
+    assert_eq!(sent[0]["organization_id"], ORG);
+    assert_eq!(sent[0]["target_release"], "2026");
+    assert_eq!(
+        sent[0]["target_machines"],
+        serde_json::json!(["qemux86-64"])
+    );
+    let label = format!("private channel 2026/orgs/{ORG}/main");
+    let text = stdout(&out);
+    assert!(text.contains(&format!("to {label} via")), "{text}");
+    assert!(
+        text.contains(&format!(
+            "Published acme-ext-1.0.0 to {label}; ingest queued."
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn private_channel_flag_takes_the_org_from_connect_org() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&config("edge", None, Some(ORG))));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--private-channel", "dev"],
+        &[],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["target_channel"],
+        format!("orgs/{ORG}/dev").as_str()
+    );
+    assert_eq!(sent[0]["organization_id"], ORG);
+}
+
+#[test]
+fn private_channel_flag_needs_no_plain_channel() {
+    let server = FakeConnect::start();
+    let dir = project(Some(
+        "distro:\n  release: \"2026\"\nsupported_targets:\n  - qemux86-64\n",
+    ));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--org", ORG, "--private-channel", "main"],
+        &[],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["target_channel"],
+        format!("orgs/{ORG}/main").as_str()
+    );
+}
+
+#[test]
+fn private_channel_without_an_org_is_refused() {
+    let dir = project(Some(&config("edge", None, None)));
+
+    // With credentials, so a request would be sent if the refusal did not fire.
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--private-channel", "main"],
+        &[],
+    );
+    assert!(!out.status.success(), "stdout: {}", stdout(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("--org") && err.contains("connect.org"),
+        "{err}"
+    );
+    assert_eq!(server.total(), 0);
+
+    // Without credentials: the refusal is decided before login.
+    let out = publish(dir.path(), None, &["--private-channel", "main"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("--org") && err.contains("connect.org"),
+        "{err}"
+    );
+    assert!(!err.contains("Not logged in"), "{err}");
+}
