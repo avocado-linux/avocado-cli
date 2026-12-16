@@ -1488,3 +1488,26 @@ fn piped_config_is_refused_on_an_all_targets_publish() {
     );
     assert_eq!(server.total(), 0);
 }
+
+/// An empty AVOCADO_DISTRO_ORG clears the organization for every machine, a machine's
+/// block included, whether the machines are named or not.
+#[test]
+fn an_empty_avocado_distro_org_clears_the_org_on_both_paths() {
+    let dir = project(Some(&all_targets_config(None, &[("imx93", ORG)])));
+    for args in [
+        &["--org", ORG][..],
+        &["--org", ORG, "--targets", "imx93"][..],
+    ] {
+        let server = FakeConnect::start();
+
+        let out = publish(
+            dir.path(),
+            Some(&server),
+            args,
+            &[("AVOCADO_DISTRO_ORG", "")],
+        );
+
+        assert!(out.status.success(), "{args:?}: stderr: {}", stderr(&out));
+        assert_eq!(server.publishes().len(), 1, "{args:?}");
+    }
+}

@@ -464,12 +464,13 @@ fn resolve_publish_target(
     })
 }
 
-/// `AVOCADO_DISTRO_ORG`, an empty value counting as none (as in
-/// `Config::get_distro_org`).
-fn env_distro_org() -> Option<String> {
+/// `AVOCADO_DISTRO_ORG` as `Config::get_distro_org` reads it: `None` when the variable is
+/// unset, `Some(None)` when it is empty (it clears the organization, a block's included),
+/// `Some(Some(org))` otherwise.
+fn env_distro_org_override() -> Option<Option<String>> {
     std::env::var("AVOCADO_DISTRO_ORG")
         .ok()
-        .filter(|o| !o.is_empty())
+        .map(|o| Some(o).filter(|o| !o.is_empty()))
 }
 
 /// The config is read again after it was loaded, so it has to be readable more than once:
@@ -637,8 +638,8 @@ impl ExtPublishCommand {
         } else if let Some(cfg) = project_cfg.as_ref() {
             // No machine is named, so the publish covers every target: the default target's
             // organization, the base organization that each machine without a block inherits,
-            // and that of each machine with its own block all govern it.
-            // AVOCADO_DISTRO_ORG wins for every machine, as in the per-machine load.
+            // and that of each machine with its own block all govern it. AVOCADO_DISTRO_ORG
+            // wins for every machine, as in the per-machine load, an empty value clearing it.
             ensure_regular_config(
                 &self.config,
                 "publishing for all targets reads it again to check every target's block",
@@ -650,8 +651,8 @@ impl ExtPublishCommand {
             if blocks.is_empty() {
                 cfg.get_distro_org()
             } else {
-                let env_org = env_distro_org();
-                let resolved = |org: Option<String>| env_org.clone().or(org);
+                let env_org = env_distro_org_override();
+                let resolved = |org: Option<String>| env_org.clone().unwrap_or(org);
                 let mut machine_orgs = vec![
                     ("the default target".to_string(), cfg.get_distro_org()),
                     ("machines without a block".to_string(), resolved(base_org)),
@@ -669,7 +670,7 @@ impl ExtPublishCommand {
                 )?
             }
         } else {
-            env_distro_org()
+            env_distro_org_override().flatten()
         };
         let PublishTarget {
             organization_id,
