@@ -150,8 +150,19 @@ fn publish(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> Output {
+    publish_rpm(dir, "acme-ext-1.0.0-r0.noarch.rpm", connect, args, env)
+}
+
+/// `publish` for an RPM file other than the default.
+fn publish_rpm(
+    dir: &Path,
+    file: &str,
+    connect: Option<&FakeConnect>,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_avocado"));
-    cmd.args(["connect", "ext", "publish", "acme-ext-1.0.0-r0.noarch.rpm"])
+    cmd.args(["connect", "ext", "publish", file])
         .args(args)
         .current_dir(dir)
         .env_clear()
@@ -1594,6 +1605,7 @@ fn unreadable_rpm_header_cannot_skip_a_private_target() {
 #[test]
 fn an_empty_avocado_distro_org_clears_the_org_on_both_paths() {
     let dir = project(Some(&all_targets_config(None, &[("imx93", ORG)])));
+    write_rpm(dir.path(), &["imx93"]);
     for args in [
         &["--org", ORG][..],
         &["--org", ORG, "--targets", "imx93"][..],
@@ -1620,6 +1632,7 @@ fn a_templated_block_org_is_resolved_on_an_all_targets_publish() {
         "distro:\n  release: \"2026\"\n  channel: next\n  org: {ORG}\n  target-imx93:\n    org: \"{{{{ env.BLOCK_ORG }}}}\"\n"
     );
     let dir = project(Some(&yaml));
+    write_rpm(dir.path(), &["imx93"]);
     for args in [
         &["--org", ORG, "--private-channel", "main"][..],
         &[
@@ -1679,7 +1692,7 @@ fn a_target_can_change_an_inherited_org_through_interpolation() {
     );
     let dir = project(Some(&yaml));
     write_rpm(dir.path(), &MACHINES);
-    for extra in [&[][..], &["--targets", "qemux86-64"]] {
+    for extra in [&[][..], &["--targets", "qemux86-64,imx93"]] {
         let server = FakeConnect::start();
         let mut args = vec!["--org", ORG, "--private-channel", "main"];
         args.extend_from_slice(extra);
@@ -1692,4 +1705,270 @@ fn a_target_can_change_an_inherited_org_through_interpolation() {
         );
         assert_eq!(server.total(), 0);
     }
+}
+
+const RPM_FILE: &str = "acme-ext-1.0.0-r0.noarch.rpm";
+
+/// A real RPM from `rpmbuild` (see the spec beside it) providing
+/// `avocado-target(qemux86-64)` and `avocado-target(imx93)`. It is stored as base64
+/// text: every RPM header starts with a 0x01 byte, which the public-names push check
+/// cannot scan in a patch.
+const REAL_RPM_B64: &str = include_str!("fixtures/rpm-two-targets.rpm.b64");
+
+fn real_rpm() -> Vec<u8> {
+    use base64::Engine;
+    let joined: String = REAL_RPM_B64.split_whitespace().collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(joined)
+        .expect("fixture is valid base64")
+}
+
+fn publish_config() -> String {
+    config("edge", None, None)
+}
+
+fn assert_refused_without_request(out: &Output, server: &FakeConnect) {
+    assert!(!out.status.success(), "stdout: {}", stdout(out));
+    assert_eq!(server.total(), 0, "a refused publish must send nothing");
+}
+
+#[test]
+fn targets_narrower_than_the_rpm_provides_is_refused_naming_both_lists() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&publish_config()));
+    write_rpm(dir.path(), &["qemux86-64", "imx93"]);
+
+    let out = publish(dir.path(), Some(&server), &["--targets", "qemux86-64"], &[]);
+
+    assert_refused_without_request(&out, &server);
+    let err = stderr(&out);
+    assert!(err.contains("RPM provides [imx93, qemux86-64]"), "{err}");
+    assert!(err.contains("--targets asked for [qemux86-64]"), "{err}");
+    assert!(err.contains("narrower"), "{err}");
+}
+
+#[test]
+fn targets_naming_a_machine_the_rpm_lacks_is_refused_naming_both_lists() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&publish_config()));
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--targets", "qemux86-64,imx93"],
+        &[],
+    );
+
+    assert_refused_without_request(&out, &server);
+    let err = stderr(&out);
+    assert!(err.contains("RPM provides [qemux86-64]"), "{err}");
+    assert!(
+        err.contains("--targets asked for [qemux86-64, imx93]"),
+        "{err}"
+    );
+    assert!(err.contains("does not provide: imx93"), "{err}");
+}
+
+#[test]
+fn targets_equal_to_the_rpm_provides_publish() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&publish_config()));
+    write_rpm(dir.path(), &["qemux86-64", "imx93"]);
+
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--targets", "imx93,qemux86-64"],
+        &[],
+    );
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(server.publishes().len(), 1);
+}
+
+#[test]
+fn a_wildcard_rpm_is_accepted_for_any_targets_and_says_so() {
+    let dir = project(Some(&publish_config()));
+    write_rpm(dir.path(), &["*"]);
+    for args in [&["--targets", "imx93"][..], &[]] {
+        let server = FakeConnect::start();
+
+        let out = publish(dir.path(), Some(&server), args, &[]);
+
+        assert!(out.status.success(), "{args:?}: stderr: {}", stderr(&out));
+        assert_eq!(server.publishes().len(), 1, "{args:?}");
+        let text = stdout(&out);
+        assert!(
+            text.contains("avocado-target(*) (wildcard)"),
+            "{args:?}: {text}"
+        );
+    }
+    // An all-targets config yields an empty list, as before.
+    let server = FakeConnect::start();
+    let yaml = "distro:\n  release: \"2026\"\n  channel: edge\nsupported_targets: '*'\n";
+    fs::write(dir.path().join("avocado.yaml"), yaml).unwrap();
+    let out = publish(dir.path(), Some(&server), &[], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        server.publishes()[0]["target_machines"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn the_real_rpm_fixture_is_read_by_the_guard() {
+    let dir = project(Some(&publish_config()));
+    fs::write(dir.path().join(RPM_FILE), real_rpm()).unwrap();
+
+    let server = FakeConnect::start();
+    let out = publish(dir.path(), Some(&server), &["--targets", "qemux86-64"], &[]);
+    assert_refused_without_request(&out, &server);
+    let err = stderr(&out);
+    assert!(err.contains("RPM provides [imx93, qemux86-64]"), "{err}");
+
+    let server = FakeConnect::start();
+    let out = publish(
+        dir.path(),
+        Some(&server),
+        &["--targets", "qemux86-64,imx93"],
+        &[],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(server.publishes().len(), 1);
+}
+
+/// Byte offset of the main header in an RPM: the 96-byte lead, then the signature header
+/// padded to 8 bytes.
+fn main_header_at(rpm: &[u8]) -> usize {
+    let entries = u32::from_be_bytes(rpm[96 + 8..96 + 12].try_into().unwrap()) as usize;
+    let data = u32::from_be_bytes(rpm[96 + 12..96 + 16].try_into().unwrap()) as usize;
+    (96 + 16 + entries * 16 + data).next_multiple_of(8)
+}
+
+/// Each corruption of a valid RPM, named for the failure it stands for.
+fn corrupt_rpms() -> Vec<(&'static str, Vec<u8>)> {
+    let good = real_rpm();
+    let main = main_header_at(&good);
+    let mut cases = Vec::new();
+    cases.push((
+        "truncated inside the main header",
+        good[..main + 40].to_vec(),
+    ));
+    cases.push(("truncated inside the lead", good[..50].to_vec()));
+    let mut bad = good.clone();
+    bad[main] = 0;
+    cases.push(("bad header magic", bad));
+    let mut bad = good.clone();
+    bad[main + 8..main + 12].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+    cases.push(("index count past the end", bad));
+    let mut bad = good.clone();
+    // The first index entry's offset field.
+    bad[main + 16 + 8..main + 16 + 12].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+    cases.push(("tag offset past the end", bad));
+    let mut bad = good.clone();
+    // PROVIDENAME claims far more strings than the store holds, so the last one has no
+    // terminator. Find its index entry by tag (1047) and set the count field.
+    let entries = u32::from_be_bytes(good[main + 8..main + 12].try_into().unwrap()) as usize;
+    let entry = (0..entries)
+        .map(|i| main + 16 + i * 16)
+        .find(|&at| bad[at..at + 4] == 1047u32.to_be_bytes())
+        .expect("fixture has PROVIDENAME");
+    bad[entry + 12..entry + 16].copy_from_slice(&1000u32.to_be_bytes());
+    cases.push(("unterminated provide string", bad));
+    cases
+}
+
+#[test]
+fn a_corrupt_rpm_header_is_refused_before_any_request() {
+    let dir = project(Some(&publish_config()));
+    for (what, bytes) in corrupt_rpms() {
+        fs::write(dir.path().join(RPM_FILE), bytes).unwrap();
+        for args in [&[][..], &["--targets", "qemux86-64,imx93"]] {
+            let server = FakeConnect::start();
+
+            let out = publish(dir.path(), Some(&server), args, &[]);
+
+            assert!(!out.status.success(), "{what} {args:?}: {}", stdout(&out));
+            assert!(
+                stderr(&out).contains("cannot read RPM"),
+                "{what}: {}",
+                stderr(&out)
+            );
+            assert_eq!(server.total(), 0, "{what} {args:?}");
+        }
+    }
+}
+
+#[test]
+fn rpm_file_names_with_an_r0_release_publish_their_arch() {
+    for arch in ["noarch", "aarch64"] {
+        let server = FakeConnect::start();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("avocado.yaml"), publish_config()).unwrap();
+        let file = format!("acme-ext-1.0.0-r0.{arch}.rpm");
+        let mut package = rpm::PackageBuilder::new("acme-ext", "1.0.0", "MIT", arch, "test");
+        package.provides(rpm::Dependency::any("avocado-target(qemux86-64)"));
+        package
+            .build()
+            .unwrap()
+            .write_file(dir.path().join(&file))
+            .unwrap();
+
+        let out = publish_rpm(dir.path(), &file, Some(&server), &[], &[]);
+
+        assert!(out.status.success(), "{arch}: stderr: {}", stderr(&out));
+        let sent = server.publishes();
+        assert_eq!(sent.len(), 1, "{arch}");
+        assert_eq!(sent[0]["arch"], arch);
+        assert_eq!(sent[0]["release"], "r0");
+        assert_eq!(sent[0]["name"], "acme-ext");
+    }
+}
+
+#[test]
+fn a_corrupt_rpm_header_prints_no_panic_text() {
+    let dir = project(Some(&publish_config()));
+    for (what, bytes) in corrupt_rpms() {
+        fs::write(dir.path().join(RPM_FILE), bytes).unwrap();
+        let server = FakeConnect::start();
+
+        let out = publish(dir.path(), Some(&server), &[], &[]);
+
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}");
+        assert!(!err.contains("panicked"), "{what}: {err}");
+        assert!(err.contains("cannot read RPM"), "{what}: {err}");
+    }
+}
+
+#[test]
+fn a_wildcard_rpm_with_targets_warns_and_still_sends_the_list() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&publish_config()));
+    write_rpm(dir.path(), &["*"]);
+
+    let out = publish(dir.path(), Some(&server), &["--targets", "imx93"], &[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(text.contains("[WARNING]"), "{text}");
+    assert!(
+        text.contains("--targets imx93 is sent as target_machines"),
+        "{text}"
+    );
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["target_machines"], serde_json::json!(["imx93"]));
+}
+
+#[test]
+fn a_wildcard_rpm_without_targets_prints_no_warning() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&publish_config()));
+    write_rpm(dir.path(), &["*"]);
+
+    let out = publish(dir.path(), Some(&server), &[], &[]);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(!stdout(&out).contains("[WARNING]"), "{}", stdout(&out));
 }
