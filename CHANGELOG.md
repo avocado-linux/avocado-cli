@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0-rc.1] - 2026-12-16
+
 ### Added
 - **An `org:` feed is pinned in `avocado.lock`.** The first time a command uses
   an `org:` feed, the CLI reads `snapshots-latest.json` from the feed's channel
@@ -2251,6 +2253,7 @@ are made now, in the RC, precisely so 1.0.0 can commit to the contract above.
 - **`ext-paths.json`.** Extension path mounts are now derived from config; the
   sidecar file is no longer written or read.
 
+[1.3.0-rc.1]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.3.0-rc.1
 [1.2.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.2.0
 [1.1.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.1.0
 [1.0.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.0.0
