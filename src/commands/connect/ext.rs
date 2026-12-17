@@ -559,7 +559,8 @@ fn rpm_targets(bytes: &[u8]) -> Result<RpmTargets> {
             .strip_suffix(')')
             .filter(|s| !s.is_empty())
             .context("invalid avocado-target provide in RPM")?;
-        if machine.contains('*') {
+        // Ingest treats only an exact `*` as the wildcard; `imx*` is a literal machine name.
+        if machine == "*" {
             targets.wildcard = true;
         } else if !targets.machines.iter().any(|m| m == machine) {
             targets.machines.push(machine.to_string());
@@ -568,52 +569,44 @@ fn rpm_targets(bytes: &[u8]) -> Result<RpmTargets> {
     Ok(targets)
 }
 
-/// Ingest routes by the RPM's provides, so an explicit `--targets` that differs from them
-/// does not do what it says: a narrower list would still publish for every provided
-/// machine. Refuse it, naming both lists. A wildcard RPM and a legacy RPM with no target
-/// provide go to every target whatever the list, and stay accepted.
-fn check_targets_match_rpm(requested: &[String], rpm: &RpmTargets) -> Result<()> {
+/// Ingest routes by the RPM's provides, and `--targets` is only recorded in the request.
+/// A machine the RPM does not provide has no routing at all, so it is refused, naming
+/// both lists. A list narrower than the provides is the shape the shared release
+/// workflow runs (one matrix leg per machine against an RPM stamped for all of them), so
+/// it publishes and the returned warning says the package still goes to every provided
+/// machine. A wildcard RPM is not compared: ingest routes it to every target. An RPM
+/// with no target provide never reaches this check: `execute` refuses it first.
+fn check_targets_match_rpm(requested: &[String], rpm: &RpmTargets) -> Result<Option<String>> {
     if rpm.wildcard || rpm.machines.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let unprovided: Vec<&str> = requested
         .iter()
         .filter(|m| !rpm.machines.contains(m))
         .map(String::as_str)
         .collect();
-    let omitted: Vec<&str> = rpm
-        .machines
-        .iter()
-        .filter(|m| !requested.contains(m))
-        .map(String::as_str)
-        .collect();
-    if unprovided.is_empty() && omitted.is_empty() {
-        return Ok(());
-    }
-    let mut problems = Vec::new();
-    if !omitted.is_empty() {
-        problems.push(format!(
-            "--targets is narrower than the RPM, which would still publish for: {}",
-            omitted.join(", ")
-        ));
-    }
     if !unprovided.is_empty() {
-        problems.push(format!(
-            "the RPM does not provide: {}",
+        anyhow::bail!(
+            "--targets does not match the RPM's avocado-target provides: the RPM provides [{}], --targets asked for [{}] (the RPM does not provide: {}). List only machines the RPM provides, or repackage the RPM for the machines you want",
+            rpm.machines.join(", "),
+            requested.join(", "),
             unprovided.join(", ")
-        ));
+        );
     }
-    anyhow::bail!(
-        "--targets does not match the RPM's avocado-target provides: the RPM provides [{}], --targets asked for [{}] ({}). List every machine the RPM provides, or repackage the RPM for the machines you want",
+    if rpm.machines.iter().all(|m| requested.contains(m)) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "--targets is narrower than the RPM: the RPM provides [{}], --targets asked for [{}]; the package is still routed to every machine the RPM provides, because ingest routes by the RPM's provides and --targets is only recorded",
         rpm.machines.join(", "),
-        requested.join(", "),
-        problems.join("; ")
-    )
+        requested.join(", ")
+    )))
 }
 
 /// Ingest routes by the RPM's provides. The request's target_machines is only
 /// a record of the request, so it cannot narrow the set checked here.
-/// An empty result denotes all targets, including legacy RPMs with no target.
+/// An empty result means the RPM names no machine: a wildcard (`execute` has already
+/// refused an RPM with no target provide, which ingest rejects after the upload).
 fn guarded_machines(listed: &[String], bytes: &[u8]) -> Result<Vec<String>> {
     let provided = rpm_targets(bytes)?;
     if provided.wildcard || provided.machines.is_empty() {
@@ -751,11 +744,18 @@ impl ExtPublishCommand {
         // Read before the target is resolved, so a corrupt header or a --targets the RPM
         // contradicts is refused with no credentials and no request.
         let provided = rpm_targets(&bytes)?;
+        anyhow::ensure!(
+            provided.wildcard || !provided.machines.is_empty(),
+            "{} has no avocado-target provide: ingest rejects such an RPM after the upload and marks the version failed. Repackage it with `avocado ext package` so it carries one",
+            self.rpm
+        );
         // Only an explicit --targets is compared. A list derived from supported_targets is
         // exempt: about a dozen existing org-guard tests use one longer than the RPM's
         // provides, and checking it is a separate change.
         if self.targets.is_some() {
-            check_targets_match_rpm(&machines, &provided)?;
+            if let Some(warning) = check_targets_match_rpm(&machines, &provided)? {
+                print_warning(&warning, OutputLevel::Normal);
+            }
         }
         if provided.wildcard {
             print_info(
@@ -2061,31 +2061,45 @@ mod tests {
     }
 
     #[test]
-    fn target_check_accepts_the_same_machines_in_any_order() {
+    fn target_check_accepts_the_same_machines_in_any_order_without_a_warning() {
         let rpm = targets(&["a", "b"], false);
-        assert!(check_targets_match_rpm(&listed(&["b", "a"]), &rpm).is_ok());
+        assert_eq!(
+            check_targets_match_rpm(&listed(&["b", "a"]), &rpm).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn target_check_accepts_a_wildcard_rpm_for_any_list() {
         let rpm = targets(&[], true);
-        assert!(check_targets_match_rpm(&listed(&["a"]), &rpm).is_ok());
-        assert!(check_targets_match_rpm(&[], &rpm).is_ok());
+        assert_eq!(
+            check_targets_match_rpm(&listed(&["a"]), &rpm).unwrap(),
+            None
+        );
+        assert_eq!(check_targets_match_rpm(&[], &rpm).unwrap(), None);
     }
 
     #[test]
-    fn target_check_accepts_a_legacy_rpm_with_no_target_provide() {
-        assert!(check_targets_match_rpm(&listed(&["a"]), &targets(&[], false)).is_ok());
+    fn target_check_leaves_an_rpm_with_no_target_provide_to_the_caller() {
+        // `execute` refuses it before this check runs.
+        assert_eq!(
+            check_targets_match_rpm(&listed(&["a"]), &targets(&[], false)).unwrap(),
+            None
+        );
     }
 
     #[test]
-    fn target_check_refuses_a_list_narrower_than_the_provides_naming_both() {
-        let err = check_targets_match_rpm(&listed(&["a"]), &targets(&["a", "b"], false))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("RPM provides [a, b]"), "{err}");
-        assert!(err.contains("--targets asked for [a]"), "{err}");
-        assert!(err.contains("narrower"), "{err}");
+    fn target_check_warns_on_a_list_narrower_than_the_provides_naming_both() {
+        let warning = check_targets_match_rpm(&listed(&["a"]), &targets(&["a", "b"], false))
+            .unwrap()
+            .expect("a narrower list warns");
+        assert!(warning.contains("RPM provides [a, b]"), "{warning}");
+        assert!(warning.contains("--targets asked for [a]"), "{warning}");
+        assert!(warning.contains("narrower"), "{warning}");
+        assert!(
+            warning.contains("still routed to every machine the RPM provides"),
+            "{warning}"
+        );
     }
 
     #[test]
@@ -2096,6 +2110,26 @@ mod tests {
         assert!(err.contains("RPM provides [a]"), "{err}");
         assert!(err.contains("--targets asked for [a, c]"), "{err}");
         assert!(err.contains("does not provide: c"), "{err}");
+    }
+
+    #[test]
+    fn target_check_refuses_an_unknown_machine_even_when_the_list_is_also_narrower() {
+        let err = check_targets_match_rpm(&listed(&["c"]), &targets(&["a", "b"], false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not provide: c"), "{err}");
+    }
+
+    #[test]
+    fn rpm_targets_takes_only_an_exact_star_as_the_wildcard() {
+        assert_eq!(
+            rpm_targets(&minimal_rpm(&["avocado-target(imx*)"])).unwrap(),
+            targets(&["imx*"], false)
+        );
+        assert_eq!(
+            rpm_targets(&minimal_rpm(&["avocado-target(*)"])).unwrap(),
+            targets(&[], true)
+        );
     }
 
     #[test]

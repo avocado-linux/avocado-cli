@@ -1573,7 +1573,9 @@ fn request_cannot_hide_a_private_rpm_target() {
         &[("imx93", ORG)],
         &["qemux86-64"],
     )));
-    for targets in [&MACHINES[..], &["*"], &["imx*"], &[]] {
+    // `imx*` is a literal machine, and an RPM with no provide is refused earlier; both have
+    // their own tests.
+    for targets in [&MACHINES[..], &["*"]] {
         write_rpm(dir.path(), targets);
         for args in [&["--org", ORG][..], &["--org", ORG, "--targets", "IMX93"]] {
             let server = FakeConnect::start();
@@ -1733,18 +1735,70 @@ fn assert_refused_without_request(out: &Output, server: &FakeConnect) {
 }
 
 #[test]
-fn targets_narrower_than_the_rpm_provides_is_refused_naming_both_lists() {
+fn targets_narrower_than_the_rpm_provides_warns_naming_both_lists_and_publishes() {
     let server = FakeConnect::start();
     let dir = project(Some(&publish_config()));
     write_rpm(dir.path(), &["qemux86-64", "imx93"]);
 
     let out = publish(dir.path(), Some(&server), &["--targets", "qemux86-64"], &[]);
 
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(text.contains("[WARNING]"), "{text}");
+    assert!(text.contains("RPM provides [imx93, qemux86-64]"), "{text}");
+    assert!(text.contains("--targets asked for [qemux86-64]"), "{text}");
+    assert!(
+        text.contains("still routed to every machine the RPM provides"),
+        "{text}"
+    );
+    let sent = server.publishes();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["target_machines"],
+        serde_json::json!(["qemux86-64"])
+    );
+}
+
+#[test]
+fn targets_that_are_narrower_and_name_an_unknown_machine_are_refused() {
+    let server = FakeConnect::start();
+    let dir = project(Some(&publish_config()));
+    write_rpm(dir.path(), &["qemux86-64", "imx93"]);
+
+    let out = publish(dir.path(), Some(&server), &["--targets", "rpi5"], &[]);
+
+    assert_refused_without_request(&out, &server);
+    assert!(
+        stderr(&out).contains("does not provide: rpi5"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// Ingest takes only an exact `avocado-target(*)` as the wildcard; `imx*` is a literal
+/// machine name that no feed matches.
+#[test]
+fn a_star_inside_a_machine_name_is_a_literal_machine_not_the_wildcard() {
+    let dir = project(Some(&publish_config()));
+    write_rpm(dir.path(), &["imx*"]);
+
+    let server = FakeConnect::start();
+    let out = publish(dir.path(), Some(&server), &["--targets", "imx93"], &[]);
     assert_refused_without_request(&out, &server);
     let err = stderr(&out);
-    assert!(err.contains("RPM provides [imx93, qemux86-64]"), "{err}");
-    assert!(err.contains("--targets asked for [qemux86-64]"), "{err}");
-    assert!(err.contains("narrower"), "{err}");
+    assert!(err.contains("RPM provides [imx*]"), "{err}");
+    assert!(err.contains("does not provide: imx93"), "{err}");
+
+    let server = FakeConnect::start();
+    let out = publish(dir.path(), Some(&server), &["--targets", "imx*"], &[]);
+    // --targets takes no wildcard, so the literal name is refused there first.
+    assert!(!out.status.success());
+    assert_eq!(server.total(), 0);
+
+    let server = FakeConnect::start();
+    let out = publish(dir.path(), Some(&server), &[], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(!stdout(&out).contains("wildcard"), "{}", stdout(&out));
 }
 
 #[test]
@@ -1822,6 +1876,12 @@ fn the_real_rpm_fixture_is_read_by_the_guard() {
 
     let server = FakeConnect::start();
     let out = publish(dir.path(), Some(&server), &["--targets", "qemux86-64"], &[]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(text.contains("RPM provides [imx93, qemux86-64]"), "{text}");
+
+    let server = FakeConnect::start();
+    let out = publish(dir.path(), Some(&server), &["--targets", "rpi5"], &[]);
     assert_refused_without_request(&out, &server);
     let err = stderr(&out);
     assert!(err.contains("RPM provides [imx93, qemux86-64]"), "{err}");
@@ -1971,4 +2031,33 @@ fn a_wildcard_rpm_without_targets_prints_no_warning() {
 
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert!(!stdout(&out).contains("[WARNING]"), "{}", stdout(&out));
+}
+
+/// Ingest rejects an RPM with no `avocado-target` provide after the upload, so the CLI
+/// refuses it before any request, with or without `--targets`.
+#[test]
+fn an_rpm_with_no_target_provide_is_refused_before_any_request() {
+    let dir = project(Some(&publish_config()));
+    write_rpm(dir.path(), &[]);
+    for args in [&[][..], &["--targets", "qemux86-64"]] {
+        let server = FakeConnect::start();
+
+        let out = publish(dir.path(), Some(&server), args, &[]);
+
+        assert_refused_without_request(&out, &server);
+        let err = stderr(&out);
+        assert!(err.contains("no avocado-target provide"), "{args:?}: {err}");
+        assert!(err.contains("ingest rejects"), "{args:?}: {err}");
+    }
+    // An empty supported_targets list (all targets) does not change that.
+    let server = FakeConnect::start();
+    let yaml = "distro:\n  release: \"2026\"\n  channel: edge\nsupported_targets: '*'\n";
+    fs::write(dir.path().join("avocado.yaml"), yaml).unwrap();
+    let out = publish(dir.path(), Some(&server), &[], &[]);
+    assert_refused_without_request(&out, &server);
+    assert!(
+        stderr(&out).contains("no avocado-target provide"),
+        "{}",
+        stderr(&out)
+    );
 }

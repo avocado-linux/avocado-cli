@@ -10,17 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **`connect ext publish` checks `--targets` against the RPM before any
   request.** The feed routes a package by the `avocado-target(<machine>)`
-  provides in the RPM header, so a `--targets` list that differs from them did
-  not do what it said: a narrower list still published for every machine the RPM
-  provides. The publish now reads the header first and refuses a `--targets`
-  that omits a machine the RPM provides or names one it does not, printing both
-  lists. An RPM that provides `avocado-target(*)` is accepted for any list and
-  the output says it is a wildcard. A header that cannot be read (truncated,
-  bad magic, offsets past the end, an unterminated string) is refused, so a
-  corrupt RPM is no longer treated as one with no targets.
-  A `supported_targets`-derived list is not checked; only an explicit
-  `--targets` is. A wildcard RPM with `--targets` prints a warning and publishes
-  as before.
+  provides in the RPM header, so `--targets` only records the request. The
+  publish now reads the header first and refuses a `--targets` that names a
+  machine the RPM does not provide, printing both lists. A `--targets` narrower
+  than the provides prints a warning naming both lists and publishes, since the
+  package is still routed to every provided machine. An RPM that provides
+  `avocado-target(*)` is accepted for any list and the output says it is a
+  wildcard; only that exact provide is the wildcard, so `avocado-target(imx*)`
+  is a literal machine name. A header that cannot be read (truncated, bad magic,
+  offsets past the end, an unterminated string) is refused, so a corrupt RPM is
+  no longer uploaded unread, and so is an RPM with no `avocado-target` provide,
+  which ingest rejects after the upload. A `supported_targets`-derived list is not checked;
+  only an explicit `--targets` is. A wildcard RPM with `--targets` prints a
+  warning and publishes as before.
 
 ## [1.3.0-rc.1] - 2026-12-16
 
