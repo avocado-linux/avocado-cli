@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::commands::sbom::generate::stage_kab_sboms;
 use crate::utils::{
     config::{get_ext_image_args, get_ext_image_type, get_post_install, Config},
     container::{RunConfig, SdkContainer},
@@ -459,6 +460,16 @@ impl InitramfsImageCommand {
             let args = image_args
                 .as_deref()
                 .context("initramfs.image.type is `kab` but initramfs.image.args is missing")?;
+            stage_kab_sboms(
+                &container_helper,
+                &self.config_path,
+                &composed,
+                &target_arch,
+                self.container_args.clone(),
+                self.sdk_arch.clone(),
+                &[("initramfs", format!("/{target_arch}/initramfs"))],
+            )
+            .await?;
             generate_kab_wrap_script(
                 "initramfs",
                 "AVOCADO_INITRAMFS_IMAGE",

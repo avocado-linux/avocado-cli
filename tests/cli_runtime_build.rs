@@ -916,7 +916,9 @@ fn build_kab_image_with_a_missing_keyset_file_is_refused() {
 
 #[test]
 fn build_kab_image_mounts_the_keyset_read_only_and_points_the_container_at_it() {
-    let proj = Proj::new(&kab_rootfs_config());
+    let mut proj = Proj::new(&kab_rootfs_config());
+    let scan = format!("##SCOPE\trootfs\t/opt/_avocado/{TARGET}/rootfs\n");
+    proj.rule("query_root", 0, &scan, "");
     proj.write("kab.keyset", "keys");
     let keyset = proj.path().join("kab.keyset");
     let keyset = keyset.to_str().unwrap();
@@ -946,6 +948,8 @@ fn build_kab_image_mounts_the_keyset_read_only_and_points_the_container_at_it() 
         call_text(build).contains("kabtool") || call_text(build).contains("kab"),
         "the rootfs is wrapped as a kab"
     );
+    let staged = std::fs::read_dir(proj.path().join(".avocado/kab-sbom")).unwrap();
+    assert_eq!(staged.count(), 1, "only the rootfs gets an SBOM");
 }
 
 #[test]

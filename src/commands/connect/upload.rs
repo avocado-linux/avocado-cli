@@ -662,7 +662,7 @@ impl ConnectUploadCommand {
             None,
             OutputFormat::Human,
         );
-        let (scopes, target, snapshot) = cmd.scan(print_warning_above).await?;
+        let (scopes, target, snapshot) = cmd.scan(&[], print_warning_above).await?;
         Ok(cmd.build_fragments(
             &scopes,
             manifest,

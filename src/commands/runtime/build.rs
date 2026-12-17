@@ -3,12 +3,14 @@ use crate::commands::rootfs::image::{generate_rootfs_build_script, NAMESPACE_UUI
 use crate::commands::rootfs::install::{
     compute_sysroot_install_inputs, sysroot_packages, SysrootStampContext,
 };
+use crate::commands::sbom::generate::stage_kab_sboms;
 use crate::commands::sdk::SdkCompileCommand;
 use crate::utils::config::{get_post_install, rootfs_filesystem};
 use crate::utils::snapshot::pinned_releasever;
 use crate::utils::{
     config::{ComposedConfig, Config, ImageConfig},
     container::{RunConfig, SdkContainer, TuiContext},
+    kab_wrap::sbom_path,
     lockfile::{LockFile, SysrootType},
     output::{print_error, print_info, print_success, print_warning, OutputLevel},
     permissions::{mapping_from_map, render_users_groups_script},
@@ -405,7 +407,7 @@ impl RuntimeBuildCommand {
         &self,
         config: &crate::utils::config::Config,
         parsed: &serde_yaml::Value,
-        composed: &ComposedConfig,
+        composed: &Arc<ComposedConfig>,
         container_image: &str,
         target_arch: &str,
         merged_container_args: &Option<Vec<String>>,
@@ -1040,6 +1042,25 @@ impl RuntimeBuildCommand {
             kab_keyset_host_path.as_deref(),
             fit_keydir_host_path.as_deref(),
         );
+
+        // The KABs this script wraps are the ones it picks up an SBOM for.
+        let kabs: Vec<_> = ["rootfs", "initramfs"]
+            .into_iter()
+            .filter(|name| build_script.contains(&sbom_path(name)))
+            .map(|name| (name, format!("/{target_arch}/{name}")))
+            .collect();
+        if !kabs.is_empty() {
+            stage_kab_sboms(
+                container_helper,
+                &self.config_path,
+                composed,
+                target_arch,
+                self.container_args.clone(),
+                self.sdk_arch.clone(),
+                &kabs,
+            )
+            .await?;
+        }
 
         let run_config = RunConfig {
             container_image: container_image.to_string(),

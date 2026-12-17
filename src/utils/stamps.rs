@@ -2319,6 +2319,8 @@ pub fn compute_ext_image_input_hash(
             .and_then(|t| t.as_str())
             == Some("kab");
         if is_kab {
+            // Re-wraps the KABs built before they carried an SBOM.
+            hash_data.insert(key("kab_sbom"), serde_yaml::Value::Bool(true));
             if let Ok(keyset) = std::env::var("KAB_KEYSET_FILE") {
                 // Empty is an error, not "unset". `path_content_digest` would be
                 // handed an empty relative path and digest `/` itself, so the

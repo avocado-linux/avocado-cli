@@ -138,6 +138,19 @@ fn simple(yaml: String, args: &[&str]) -> Ran {
     )
 }
 
+/// What the SBOM scan finds: `mypkg` in `myext`, next to an unrelated
+/// extension whose RPM database cannot be read.
+const SCAN: &[(&str, i32, &str, &str)] = &[(
+    "exec",
+    0,
+    "##SCOPE\trootfs\t/p/rootfs\n\
+     ##SCOPE\text:other\t/p/extensions/other\n\
+     ##FAILED\text:other\n\
+     ##SCOPE\text:myext\t/p/extensions/myext\n\
+     mypkg\t1.0\tr0\tx86_64\t(none)\tMIT\t(none)\t(none)\tmypkg-1.0-r0.src.rpm\t(none)\t0\t7\tA package\n",
+    "",
+)];
+
 fn image(extra_ext: &str, extra_args: &[&str]) -> Ran {
     let mut args = vec!["--offline", "--no-stamps", "ext", "image", "myext"];
     args.extend_from_slice(extra_args);
@@ -365,7 +378,7 @@ fn image_kab_mounts_the_keyset_and_wraps_the_image_with_default_kabtool_args() {
             yaml,
             files: &[],
             envs: &[("KAB_KEYSET_FILE", &keyset_path)],
-            rules: &[],
+            rules: SCAN,
         },
         &["--offline", "--no-stamps", "ext", "image", "myext"],
     );
@@ -396,6 +409,18 @@ fn image_kab_mounts_the_keyset_and_wraps_the_image_with_default_kabtool_args() {
     );
     assert!(script.contains("-k \"$KAB_KEYSET_FILE\""), "{script}");
     assert!(
+        script.contains("zip -Z store tmp.zip layer.img descriptor.json sbom.json"),
+        "{script}"
+    );
+    let staged = std::fs::read_dir(ran.project.path().join(".avocado/kab-sbom"));
+    let staged: Vec<_> = staged.unwrap().map(|f| f.unwrap()).collect();
+    assert_eq!(staged.len(), 1, "{staged:?}");
+    let name = staged[0].file_name().into_string().unwrap();
+    assert!(name.starts_with("myext."), "{name}");
+    assert!(script.contains(&name.replace("myext", "mv \"/opt/src/.avocado/kab-sbom/$EXT_NAME")));
+    let sbom = std::fs::read_to_string(staged[0].path()).unwrap();
+    assert!(sbom.contains("pkg:rpm/avocado/mypkg@1.0-r0"), "{sbom}");
+    assert!(
         ran.stdout
             .contains("Successfully created image for extension 'myext-1.0.0'"),
         "stdout: {}",
@@ -416,7 +441,7 @@ fn image_kab_custom_args_replace_the_default_kabtool_arguments() {
             yaml,
             files: &[],
             envs: &[("KAB_KEYSET_FILE", &keyset_path)],
-            rules: &[],
+            rules: SCAN,
         },
         &["--offline", "--no-stamps", "ext", "image", "myext"],
     );
@@ -436,7 +461,7 @@ fn image_kab_keyset_mount_is_appended_after_user_container_args() {
             yaml,
             files: &[],
             envs: &[("KAB_KEYSET_FILE", &keyset_path)],
-            rules: &[],
+            rules: SCAN,
         },
         &[
             "--offline",
@@ -452,8 +477,8 @@ fn image_kab_keyset_mount_is_appended_after_user_container_args() {
     let run = ran
         .calls
         .iter()
-        .find(|c| c.argv.iter().any(|a| a == "--cap-add=SYS_ADMIN"))
-        .expect("container start with the user's arg");
+        .find(|c| c.argv.iter().any(|a| a.ends_with(":/tmp/kab.keyset:ro")))
+        .expect("container start with the keyset");
     let cap = run.argv.iter().position(|a| a == "--cap-add=SYS_ADMIN");
     let mount = run
         .argv
@@ -464,6 +489,36 @@ fn image_kab_keyset_mount_is_appended_after_user_container_args() {
         "user arg then keyset mount expected, argv: {:?}",
         run.argv
     );
+}
+
+#[test]
+fn image_kab_without_an_rpm_database_for_its_sbom_is_refused() {
+    let keyset = tempfile::NamedTempFile::new().unwrap();
+    let ran = avocado(
+        Setup {
+            yaml: config(&ext("    image:\n      type: kab\n"), NO_RUNTIMES),
+            files: &[],
+            envs: &[("KAB_KEYSET_FILE", keyset.path().to_str().unwrap())],
+            rules: &[],
+        },
+        &["--offline", "--no-stamps", "ext", "image", "myext"],
+    );
+    assert_eq!(ran.code, Some(1));
+    assert!(
+        ran.stderr
+            .contains("No RPM database found for the SBOM of 'myext'"),
+        "stderr: {}",
+        ran.stderr
+    );
+    assert!(ran.no_script("EXT_NAME="));
+}
+
+#[test]
+fn image_raw_gets_no_sbom() {
+    let ran = image("", &[]);
+    assert_eq!(ran.code, Some(0), "stderr: {}", ran.stderr);
+    assert!(ran.no_script("##SCOPE") && ran.no_script("sbom"));
+    assert!(!ran.project.path().join(".avocado").exists());
 }
 
 #[test]

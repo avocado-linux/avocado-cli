@@ -4,8 +4,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::find_ext_in_mapping;
+use crate::commands::sbom::generate::stage_kab_sboms;
 use crate::utils::config::{ComposedConfig, Config, ExtensionLocation};
 use crate::utils::container::{RunConfig, SdkContainer, TuiContext};
+use crate::utils::kab_wrap::sbom_path;
 use crate::utils::lockfile::LockFile;
 use crate::utils::output::{print_info, print_success, print_warning, OutputLevel};
 use crate::utils::stamps::{
@@ -274,6 +276,8 @@ impl ExtImageCommand {
         // `--no-stamps`, so nothing skips.
         let mut own_stamp_current = false;
         let mut existing_outputs: Vec<String> = Vec::new();
+        let mut sysroot_tree =
+            crate::utils::stamps::ext_sysroot_tree_from_batch("", self.runtime.as_deref());
         if !self.no_stamps {
             let container_helper = SdkContainer::from_config(&self.config_path, config)?
                 .verbose(self.verbose)
@@ -351,7 +355,7 @@ impl ExtImageCommand {
             .ok();
             // Hashed against the tree this run would image, so a build stamp
             // written for another runtime's tree is stale here.
-            let sysroot_tree = crate::utils::stamps::ext_sysroot_tree_from_batch(
+            sysroot_tree = crate::utils::stamps::ext_sysroot_tree_from_batch(
                 output.as_deref().unwrap_or(""),
                 self.runtime.as_deref(),
             );
@@ -682,6 +686,20 @@ impl ExtImageCommand {
                 ),
                 OutputLevel::Normal,
             );
+        }
+
+        if image_type == "kab" && !up_to_date {
+            let tree = sysroot_tree.trim_start_matches("$AVOCADO_PREFIX");
+            stage_kab_sboms(
+                &container_helper,
+                &self.config_path,
+                &composed,
+                &target_arch,
+                self.container_args.clone(),
+                self.sdk_arch.clone(),
+                &[(&self.extension, format!("{tree}/{}", self.extension))],
+            )
+            .await?;
         }
 
         let result = up_to_date
@@ -1117,8 +1135,10 @@ cat > "$KAB_TMPDIR/descriptor.json" << DESCEOF
 {{"kos":{{"build":{{"source":"$EXT_NAME-$EXT_VERSION"}}}}}}
 DESCEOF
 
+mv "/opt/src/{sbom}" "$KAB_TMPDIR/sbom.json"
+
 # Create zip archive (store mode — image is already compressed)
-(cd "$KAB_TMPDIR" && zip -Z store tmp.zip layer.img descriptor.json)
+(cd "$KAB_TMPDIR" && zip -Z store tmp.zip layer.img descriptor.json sbom.json)
 
 # Run kabtool to sign and package
 KAB_OUTPUT="$OUTPUT_DIR/$EXT_NAME-$EXT_VERSION.kab"
@@ -1135,7 +1155,8 @@ rm -rf "$KAB_TMPDIR"
 trap - EXIT
 
 echo "Created KAB extension image: $KAB_OUTPUT"
-"#
+"#,
+                sbom = sbom_path("$EXT_NAME"),
             )
         } else {
             String::new()

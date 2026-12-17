@@ -22,8 +22,9 @@ use crate::utils::config::{ComposedConfig, Config};
 use crate::utils::container::{RunConfig, SdkContainer};
 use crate::utils::ext_deps::DependencyGraph;
 use crate::utils::interpolation::interpolate_name;
+use crate::utils::kab_wrap::sbom_path;
 use crate::utils::lockfile::{LockFile, RepoSnapshot, RPM_SBOM_FIELDS, RPM_SBOM_FORMAT};
-use crate::utils::output::{print_info, print_success, OutputLevel};
+use crate::utils::output::{print_info, print_success, print_warning_above, OutputLevel};
 use crate::utils::output_format::{emit_json_object, JsonOutputGuard, OutputFormat};
 use crate::utils::sysroot_scan::{self, ScanRequest};
 use crate::utils::target::resolve_target_required;
@@ -509,6 +510,71 @@ enum Coverage<'a> {
     },
 }
 
+/// A KAB's name and the end of the path of the sysroot it is built from.
+pub(crate) type Kab<'a> = (&'a str, String);
+
+/// Write each KAB's `sbom.json` where its wrap script picks it up.
+pub(crate) async fn stage_kab_sboms(
+    container: &SdkContainer,
+    config_path: &str,
+    composed: &Arc<ComposedConfig>,
+    target: &str,
+    container_args: Option<Vec<String>>,
+    sdk_arch: Option<String>,
+    kabs: &[Kab<'_>],
+) -> Result<()> {
+    let cmd = SbomCommand::new(
+        config_path.to_string(),
+        Some(target.to_string()),
+        None,
+        false,
+        false,
+        container_args,
+        OutputFormat::Human,
+    )
+    .with_sdk_arch(sdk_arch)
+    .with_composed_config(Arc::clone(composed));
+    let (scopes, _, snapshot) = cmd.scan(kabs, print_warning_above).await?;
+
+    for (name, sysroot) in kabs {
+        let scope = scopes
+            .iter()
+            .rfind(|s| s.root.ends_with(sysroot))
+            .with_context(|| {
+                format!(
+                    "No RPM database found for the SBOM of '{name}'. Run 'avocado install' first."
+                )
+            })?;
+        let content = SbomCommand::namespace_digest(&[scope], None);
+        let coverage = Coverage::Image {
+            image_id: &format!("{name}-{content}"),
+            artifact_name: name,
+        };
+        let doc = cmd.build_graph(&[scope], target, snapshot.as_ref(), coverage, None);
+
+        let path = container.mounted_src_dir().join(sbom_path(name));
+        std::fs::create_dir_all(path.parent().unwrap())
+            .and_then(|()| std::fs::write(&path, format!("{doc:#}")))
+            .with_context(|| format!("Failed to write SBOM to '{}'", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Keep only the sysroots `kabs` are built from and those their RPM databases
+/// were seeded from: an unrelated one must not fail the build or warn in it.
+fn retain_kab_scopes(scopes: &mut Vec<Scope>, kabs: &[Kab<'_>]) {
+    let mut used = BTreeSet::from(["rootfs".to_string()]);
+    for scope in scopes.iter() {
+        if kabs.iter().any(|(_, root)| scope.root.ends_with(root)) {
+            used.insert(scope.name.clone());
+            if let Some(Seed::Scope { name, .. }) = &scope.seed {
+                used.insert(name.clone());
+            }
+        }
+    }
+    scopes.retain(|s| used.contains(&s.name));
+}
+
 /// Finds each runtime's active manifest.json and prints it as
 /// `##MANIFEST\t<runtime>\t<base64>`. Base64 because the manifest is
 /// pretty-printed, and raw newlines would break the line-oriented output.
@@ -973,7 +1039,7 @@ impl SbomCommand {
         let _json_guard = self.output.is_json().then(JsonOutputGuard::enable);
 
         let warn: fn(&str) = |m| eprintln!("[WARN] {m}");
-        let (scopes, target, snapshot) = self.scan(warn).await?;
+        let (scopes, target, snapshot) = self.scan(&[], warn).await?;
         let images = self.read_images(&scopes, &target, warn).await;
         let doc = self.build_document(&scopes, &target, snapshot.as_ref(), None, images.as_ref());
 
@@ -1019,8 +1085,11 @@ impl SbomCommand {
     /// `eprintln!`: `execute` owns stdout for the document, while `connect
     /// upload` owns it for its NDJSON stream and needs a `warning` event on it
     /// or a consumer reading only that stream sees an unqualified green run.
+    ///
+    /// With `kabs`, only the sysroots those depend on count.
     pub(crate) async fn scan(
         &self,
+        kabs: &[Kab<'_>],
         warn: fn(&str),
     ) -> Result<(Vec<Scope>, String, Option<RepoSnapshot>)> {
         let composed = self.composed_config()?;
@@ -1059,7 +1128,10 @@ impl SbomCommand {
         )
         .await?;
 
-        let scopes = self.parse_scopes_with(&output.stdout, &dependencies);
+        let mut scopes = self.parse_scopes_with(&output.stdout, &dependencies);
+        if !kabs.is_empty() {
+            retain_kab_scopes(&mut scopes, kabs);
+        }
 
         // A scope whose database could not be read contributes no packages. An
         // SBOM silently missing a sysroot is worse than no SBOM: it is a
@@ -1103,7 +1175,7 @@ impl SbomCommand {
             warn(&warning);
         }
 
-        if scopes.iter().all(|s| s.packages.is_empty()) {
+        if kabs.is_empty() && scopes.iter().all(|s| s.packages.is_empty()) {
             anyhow::bail!(
                 "No installed package was found in any sysroot for target '{target}'. Run \
                  `avocado install` first, and note that this command reads the state volume of \
@@ -5422,5 +5494,20 @@ extensions:
             v
         };
         assert_eq!(strip_image_props(without), strip_image_props(with));
+    }
+
+    #[test]
+    fn a_kab_depends_on_its_own_sysroot_and_its_seeds_only() {
+        let dump = "##SCOPE\trootfs\t/p/rootfs\n\
+             ##SCOPE\text:dev/base\t/p/runtimes/dev/extensions/base\n\
+             ##SCOPE\text:dev/app\t/p/runtimes/dev/extensions/app\n\
+             ##SCOPE\text:prod/app\t/p/runtimes/prod/extensions/app\n";
+        let mut scopes = cmd(false).parse_scopes_with(dump, &deps(&[("app", &["base"])]));
+        retain_kab_scopes(
+            &mut scopes,
+            &[("app", "/runtimes/dev/extensions/app".to_string())],
+        );
+        let names: Vec<&str> = scopes.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["rootfs", "ext:dev/base", "ext:dev/app"]);
     }
 }

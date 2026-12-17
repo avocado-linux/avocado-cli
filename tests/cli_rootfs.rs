@@ -57,6 +57,12 @@ const DEFAULT_OUT: &str = "kernel-6.12\n\
 avocado-pkg-rootfs 1.0-r0.x86_64\n\
 my-pkg 2.0-r0.x86_64\n\
 kernel-image-6.12 6.12-r0.x86_64\n";
+/// The SBOM scan a KAB build starts with.
+const SCAN: Reply = Reply {
+    needle: "query_root",
+    exit: 0,
+    stdout: "##SCOPE\trootfs\t/opt/_avocado/x86_64-unknown-linux-gnu/rootfs\n",
+};
 /// A reply to a non-`exec` docker call: prefix, exit, stdout.
 type Plain = (&'static str, i32, &'static str);
 
@@ -480,19 +486,20 @@ fn rootfs_image_kab_mounts_the_keyset_read_only_and_appends_the_wrap_step() {
     let r = run_in(
         project_with(&yaml),
         &["rootfs", "image"],
-        &[],
+        &[SCAN],
         &[("KAB_KEYSET_FILE", &path)],
     );
     assert_eq!(r.out.status.code(), Some(0), "stderr: {}", r.se());
-    let session = r.calls.iter().find(|c| c.argv[0] == "run").unwrap();
+    let mount = format!("{path}:/tmp/kab.keyset:ro");
     assert!(
-        session
-            .argv
+        r.calls
             .iter()
-            .any(|a| a == &format!("{path}:/tmp/kab.keyset:ro")),
+            .any(|c| c.argv[0] == "run" && c.argv.contains(&mount)),
         "the keyset is bind-mounted read-only: {:?}",
-        session.argv
+        r.calls
     );
+    let staged = std::fs::read_dir(r.project.path().join(".avocado/kab-sbom")).unwrap();
+    assert_eq!(staged.count(), 1, "its SBOM is staged");
     let exec = exec_calls(&r.calls)
         .into_iter()
         .find(|c| c.argv.iter().any(|a| a.contains(BUILD_MARK)))
@@ -1202,7 +1209,7 @@ fn rootfs_image_out_with_a_kab_wrap_copies_only_the_kab_artifact() {
     let r = run_in(
         project_with(&yaml),
         &["rootfs", "image", "--out", "dist"],
-        &[],
+        &[SCAN],
         &[("KAB_KEYSET_FILE", keyset.path().to_str().unwrap())],
     );
     assert_eq!(r.out.status.code(), Some(0), "stderr: {}", r.se());

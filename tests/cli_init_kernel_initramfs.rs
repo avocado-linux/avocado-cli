@@ -367,10 +367,14 @@ fn write_rules(engine: &FakeEngine, fail_needle: Option<&str>) {
     )
     .unwrap();
     std::fs::write(dir.join("boom.err"), "boom\n").unwrap();
+    // The SBOM scan an initramfs KAB build starts with.
+    let scan = format!("##SCOPE\tinitramfs\t/opt/_avocado/{TARGET}/initramfs\n");
+    std::fs::write(dir.join("scan.out"), scan).unwrap();
     let mut rules = String::new();
     if let Some(needle) = fail_needle {
         rules.push_str(&format!("exec\t3\t-\tboom.err\t{needle}\n"));
     }
+    rules.push_str("exec\t0\tscan.out\t-\tquery_root\n");
     rules.push_str("exec\t0\tok.out\n");
     std::fs::write(dir.join("rules"), rules).unwrap();
 }
@@ -560,6 +564,7 @@ fn initramfs_image_default_script_creates_the_init_symlink() {
         .argv
         .iter()
         .any(|a| a.contains("Created /init -> /sbin/init symlink")));
+    assert!(run_with(&calls, "query_root").is_none(), "no SBOM scan");
 }
 
 #[test]
@@ -665,10 +670,10 @@ fn initramfs_image_kab_type_mounts_the_keyset_read_only_and_wraps_the_image() {
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
 
     let build = run_with(&calls, "Building initramfs image from packages...").unwrap();
-    assert_eq!(
-        arg_after(session_run(&calls), "-v", &path),
-        Some(format!("{path}:/tmp/kab.keyset:ro").as_str())
-    );
+    let mount = format!("{path}:/tmp/kab.keyset:ro");
+    assert!(calls
+        .iter()
+        .any(|c| c.argv[0] == "run" && arg_after(c, "-v", &path) == Some(&mount)));
     assert_eq!(
         arg_after(build, "-e", "KAB_KEYSET_FILE="),
         Some("KAB_KEYSET_FILE=/tmp/kab.keyset")
@@ -677,6 +682,7 @@ fn initramfs_image_kab_type_mounts_the_keyset_read_only_and_wraps_the_image() {
         build.argv.iter().any(|a| a.contains("--layer-flag-xyz")),
         "the kab wrap script carries image.args"
     );
+    assert!(run_with(&calls, "query_root").is_some(), "the SBOM scan");
 }
 
 #[test]
@@ -853,6 +859,7 @@ fn kernel_image_kab_type_mounts_the_keyset_read_only_and_wraps_the_kernel() {
         Some("KAB_KEYSET_FILE=/tmp/kab.keyset")
     );
     assert!(build.argv.iter().any(|a| a.contains("--kernel-flag-xyz")));
+    assert!(build.argv.iter().any(|a| a.contains("Placeholder")));
 }
 
 #[test]

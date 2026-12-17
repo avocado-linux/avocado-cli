@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::commands::sbom::generate::stage_kab_sboms;
 use crate::utils::{
     config::{
         get_ext_image_args, get_ext_image_type, get_ext_image_verity, get_post_install,
@@ -804,6 +805,16 @@ impl RootfsImageCommand {
             let args = image_args
                 .as_deref()
                 .context("rootfs.image.type is `kab` but rootfs.image.args is missing")?;
+            stage_kab_sboms(
+                &container_helper,
+                &self.config_path,
+                &composed,
+                &target_arch,
+                self.container_args.clone(),
+                self.sdk_arch.clone(),
+                &[("rootfs", format!("/{target_arch}/rootfs"))],
+            )
+            .await?;
             generate_kab_wrap_script("rootfs", "AVOCADO_ROOTFS_IMAGE", args, "$RUNTIME_VERSION")
         } else {
             String::new()
