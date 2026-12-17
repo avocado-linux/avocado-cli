@@ -8,39 +8,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **An `org:` feed is pinned in `avocado.lock`.** The first time a command uses
-  an `org:` feed, the CLI reads `snapshots-latest.json` from the feed's channel
-  (`<release>/orgs/<org>/<channel>/target/<target>/`) with the feed token and
-  records the snapshot under `feed-snapshots.<name>`: release, channel,
-  snapshot id, the feed URL, the snapshot's creation time and the org. Every
-  later run reads both repositories of the feed, `<name>` and `<name>-ext`, from
-  `snapshots/<id>` and not from the channel head, so a clean and a rebuild
-  install the same packages. The pin is kept apart from the distro's
-  `repo-snapshot`, so each one drifts, and is reported, on its own, and one pin
-  covers both repositories because they are published in one snapshot. A feed
-  scoped with `stages:` is pinned by the first command whose stage reads it, so
-  an `ext fetch` of a project whose org feed is `stages: [rootfs]` neither logs
-  in for it nor reads its pointer, and `ext fetch --locked` does not fail on
-  its missing pin.
-  `avocado update` and `avocado unlock` drop it, and the next install pins the
-  latest snapshot. The lock is written as version 9 only while it holds such a
-  pin, and as version 8 otherwise.
-- **An `org:` feed also reads the organization's extension repository.** A
-  `repos:` entry with `org: <org-id>` now resolves to two repositories under the
-  entry's release and channel: `<name>` at `target/<target>` and `<name>-ext`
-  at `target/<target>-ext`. Both carry the entry's `stages`, `targets` and
-  priority, and share the one feed token. The target repository is optional
-  (`skip_if_unavailable=1`): dnf skips it when the organization publishes only
-  extensions. The extension repository is required (`skip_if_unavailable=0`).
-  Both hold whatever default the SDK image's dnf.conf sets. A `repos:` entry
-  cannot define `<name>-ext` next to an `org:` feed `<name>`. An `org:` feed
-  name cannot end in `-target`, because its `-ext` half would match the
-  built-in `*-target-ext` glob, and with `distro.org` set it cannot equal the
-  target name. The lock still records one feed per `repos:` entry.
-  An extension that must come from the extension repository alone sets
-  `source.repo_name: <name>-ext`. A project with an `org:` feed rebuilds its
-  sysroots once after upgrading, because the resolved feed set the build is
-  keyed on gained a feed.
 - **Stacks (opt-in): SDK installs shared across projects.** With
   `enabled: true` under `stacks:` in `~/.avocado/config.yaml` (or
   `AVOCADO_STACKS=on`), `sdk install` builds a project's
@@ -97,6 +64,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sees only `repomd.xml`, so an RPM replaced in place without re-indexing
   reuses the old layer. A feed re-indexed while `sdk install` runs makes that
   install commit nothing shared. See docs/layer-sharing.md.
+
+## [1.3.0-rc.1] - 2026-12-16
+
+### Added
+- **An `org:` feed is pinned in `avocado.lock`.** The first time a command uses
+  an `org:` feed, the CLI reads `snapshots-latest.json` from the feed's channel
+  (`<release>/orgs/<org>/<channel>/target/<target>/`) with the feed token and
+  records the snapshot under `feed-snapshots.<name>`: release, channel,
+  snapshot id, the feed URL, the snapshot's creation time and the org. Every
+  later run reads both repositories of the feed, `<name>` and `<name>-ext`, from
+  `snapshots/<id>` and not from the channel head, so a clean and a rebuild
+  install the same packages. The pin is kept apart from the distro's
+  `repo-snapshot`, so each one drifts, and is reported, on its own, and one pin
+  covers both repositories because they are published in one snapshot. A feed
+  scoped with `stages:` is pinned by the first command whose stage reads it, so
+  an `ext fetch` of a project whose org feed is `stages: [rootfs]` neither logs
+  in for it nor reads its pointer, and `ext fetch --locked` does not fail on
+  its missing pin.
+  `avocado update` and `avocado unlock` drop it, and the next install pins the
+  latest snapshot. The lock is written as version 9 only while it holds such a
+  pin, and as version 8 otherwise.
+- **An `org:` feed also reads the organization's extension repository.** A
+  `repos:` entry with `org: <org-id>` now resolves to two repositories under the
+  entry's release and channel: `<name>` at `target/<target>` and `<name>-ext`
+  at `target/<target>-ext`. Both carry the entry's `stages`, `targets` and
+  priority, and share the one feed token. The target repository is optional
+  (`skip_if_unavailable=1`): dnf skips it when the organization publishes only
+  extensions. The extension repository is required (`skip_if_unavailable=0`).
+  Both hold whatever default the SDK image's dnf.conf sets. A `repos:` entry
+  cannot define `<name>-ext` next to an `org:` feed `<name>`. An `org:` feed
+  name cannot end in `-target`, because its `-ext` half would match the
+  built-in `*-target-ext` glob, and with `distro.org` set it cannot equal the
+  target name. The lock still records one feed per `repos:` entry.
+  An extension that must come from the extension repository alone sets
+  `source.repo_name: <name>-ext`. A project with an `org:` feed rebuilds its
+  sysroots once after upgrading, because the resolved feed set the build is
+  keyed on gained a feed.
 - **`source_date_epoch` also pins SDK package RPMs.** With the key set,
   `avocado sdk package` exports `SOURCE_DATE_EPOCH` to the packaging step and
   builds each RPM with its build time and file times fixed to that value, so the
@@ -121,6 +125,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   organization's private channel.** It targets `orgs/<org>/<BRANCH>` of the
   publish organization (`--org`, else `connect.org`, a lowercase hyphenated
   UUID) and takes the release from `distro.release`.
+- **`avocado connect ext publish` resolves `distro.org` for each machine it
+  publishes.** The guard checks the requested machines (`--targets` or
+  `supported_targets`) and the RPM's `avocado-target(...)` provides, which
+  determine where Connect distributes the package. A narrower request cannot
+  hide a private machine. If the RPM declares a wildcard or no targets, or the
+  request covers all targets, the guard checks the default target, every
+  `distro.target-<machine>` block that can change the organization (including
+  overrides used by a templated `org`), and the base
+  `distro.org` inherited by machines without a block. A `supported_targets`
+  list containing `*`, including `[imx93, '*']`, sends `target_machines: []`.
+  The config is read once, so `-C /dev/stdin` works for multiple machines.
+  `AVOCADO_DISTRO_ORG` overrides every machine's organization. An empty
+  value clears it. An `org` in `repos` describes a feed the project reads
+  and does not affect publishing.
 
 ### Changed
 - **An `org:` feed must have a snapshot to pin, and a pinned project needs this
@@ -251,15 +269,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AVOCADO_DISTRO_ORG`) set, a script must add `--private-channel <branch>`, or
   clear `distro.org` for a public publish.
 - **`avocado connect ext publish` fails on an `avocado.yaml` that exists but
-  cannot be loaded.** A missing file is still fine.
+  cannot be loaded.** A missing default `avocado.yaml` is still fine (an
+  explicit `-C` path must exist, see below).
 - **An uppercase organization UUID in `distro.org` or an `org:` feed is
   refused.** Write it in lowercase, the form publish uses in the feed path.
+- **`avocado connect ext publish` fails on a `-C` path that does not exist.**
+  An explicit `-C`/`--config` path that does not exist, a dangling symlink
+  included, used to read as an
+  absent config, so a typo hid a `distro.org` that lives only in that file and
+  the publish went to the public channel. It is now an error that names the
+  path. The default `avocado.yaml` may still be absent, so CI that publishes
+  with environment variables alone is unaffected. A job that passes `-C` to a
+  file present only on some runners drops `-C` or creates the file.
+- **`avocado connect ext publish` refuses machines that disagree on
+  `distro.org` and an empty `--targets`.** Package machines for different
+  organizations in separate RPMs. An empty variable in `--targets "$TARGETS"`
+  now fails. Omit the flag to use `supported_targets`. A config that loads for
+  the default target but not for a listed machine stops the publish, naming the
+  machine. A `supported_targets` that is an empty list or a string other than
+  `*`, and a `--targets` wildcard, name no machine and are errors too: all
+  targets is `supported_targets: '*'` or no key, which is also how a project
+  that lists machines publishes an all-targets package.
 - **Building the CLI from source needs Rust 1.100 or newer.** `rust-version` in
   `Cargo.toml` is now 1.100. For SDK builds, check that your channel provides
   `nativesdk-rust` 1.100 or newer. Cargo rejects older compilers before the
   build starts. Released binaries are unaffected.
 
 ### Fixed
+- **`avocado connect ext publish` shows the server's reason for a 403.** A 403
+  whose body carries a `message` now prints it, with the `error` code beside it,
+  for example a tenant org publishing into a public channel. It used to say the
+  publish is "super-admin only for now" for every 403, which is wrong when the
+  user is a super-admin. A 403 with no usable body keeps the old text.
 - **`avocado upgrade` fails with a non-zero exit and says why.** A lookup,
   download, checksum or apply failure now exits 1 with the cause. A release
   with no pre-built binary for the target or no `.sha256` asset, or a tag that
@@ -2270,6 +2311,7 @@ are made now, in the RC, precisely so 1.0.0 can commit to the contract above.
 - **`ext-paths.json`.** Extension path mounts are now derived from config; the
   sidecar file is no longer written or read.
 
+[1.3.0-rc.1]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.3.0-rc.1
 [1.2.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.2.0
 [1.1.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.1.0
 [1.0.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.0.0
