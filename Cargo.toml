@@ -84,7 +84,7 @@ ed25519-compact = "2.2"
 # the tree through rustls/rcgen, so this links no new crypto library.
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 rand = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 sha2 = "0.11"
 blake3 = "1.5"
 chrono = { version = "0.4", features = ["serde"] }
