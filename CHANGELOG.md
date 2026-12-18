@@ -46,6 +46,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warning and publishes as before.
 
 ### Fixed
+- **A package extension declared with a release, such as `0.3.1-r0`, keeps
+  replaying the lock entry that holds it.** An `-rN` suffix in `avocado.yaml`
+  is read as a semver pre-release, which never matched a lock entry
+  `0.3.1-r0` or `0.3.1-r0.<arch>`, so an unchanged project was judged stale.
+  A declaration now also matches when it equals the locked version and release.
+  Versions such as `1.0.0-rc.1` keep their pre-release reading. When a
+  declaration still does not match, the `--locked` message names the form the
+  CLI requests and says to declare the version without the release, and that an
+  epoch in a declaration never matches the lock. Offline, an installed
+  extension whose declared version moved past the lock is still kept, and the
+  fetch now prints a warning saying the declared version was not applied.
 - **The lock now names a package whose name carries the kernel version.**
   An extension, runtime, rootfs or initramfs package declared with
   `{{ avocado.kernel.version }}` in its name was installed under the resolved
