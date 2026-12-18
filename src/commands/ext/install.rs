@@ -9,7 +9,7 @@ use crate::utils::container::{RunConfig, SdkContainer, TuiContext};
 use crate::utils::kernel_resolver::{
     off_kernel_dnf_excludes, resolve_and_pin_kernel_version, ResolveParams,
 };
-use crate::utils::kernel_version::substitute_kernel_version;
+use crate::utils::kernel_version::resolved_package_name;
 use crate::utils::lockfile::{build_package_spec_with_lock, LockFile, SysrootType};
 use crate::utils::output::{
     print_debug, print_error, print_info, print_success, print_warning, OutputLevel,
@@ -1849,10 +1849,7 @@ impl ExtInstallCommand {
                     None => continue, // Skip if package name is not a string
                 };
 
-                let resolved_name = match resolved_kver.as_deref() {
-                    Some(kver) => substitute_kernel_version(package_name, kver),
-                    None => package_name.to_string(),
-                };
+                let resolved_name = resolved_package_name(package_name, resolved_kver.as_deref());
 
                 // Handle different dependency types based on value format
                 match version_spec {
@@ -1867,7 +1864,7 @@ impl ExtInstallCommand {
                             version,
                         );
                         packages.push(package_spec);
-                        package_names.push(package_name.to_string());
+                        package_names.push(resolved_name.clone());
                     }
                     // Object/mapping value: need to check what type of dependency
                     serde_yaml::Value::Mapping(spec_map) => {
@@ -1933,7 +1930,7 @@ impl ExtInstallCommand {
                                 version,
                             );
                             packages.push(package_spec);
-                            package_names.push(package_name.to_string());
+                            package_names.push(resolved_name.clone());
                         }
                         // If it's a mapping without compile, ext, or version keys, skip it
                         // (unknown format)

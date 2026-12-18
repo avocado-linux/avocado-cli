@@ -2332,9 +2332,9 @@ impl LockFile {
     ///   ever written for them, even if override merging left a stray `version:`
     ///   key alongside.
     /// - A templated name (`{{ avocado.kernel.version }}`). The installer
-    ///   records the lock under the unresolved name it queries, so a resolved
-    ///   lookup never matches; such a pin can only be judged by an actual
-    ///   install, not this gate.
+    ///   records the lock under the resolved name dnf installs, while this gate
+    ///   reads the name as declared, so the lookup never matches; such a pin
+    ///   can only be judged by an actual install, not this gate.
     pub fn extension_exact_pins_match_lock(
         &self,
         target: &str,
@@ -2378,9 +2378,10 @@ impl LockFile {
             if !is_explicit_version(Some(version)) || version.contains(['*', '?', '[']) {
                 continue;
             }
-            // A templated name is recorded in the lock under the unresolved form
-            // the installer queries, so a kernel-substituted lookup would never
-            // match and would reinstall every run. Leave it to the normal path.
+            // A templated name is recorded in the lock under its resolved name
+            // (the one dnf installs), while this gate sees the name as the yaml
+            // declares it, so the lookup would miss and reinstall every run.
+            // Leave it to the normal path.
             if name.contains("{{") {
                 continue;
             }
@@ -2731,6 +2732,13 @@ pub(crate) fn config_pin_matches_locked(config_version: &str, locked_version: &s
         || config_version == &locked_version[..version_end]
 }
 
+/// The trimmed version of an exact pin: not empty, not `*`, no glob characters.
+/// `None` for a declaration that follows the feed or the lock.
+pub(crate) fn exact_version_pin(declared: &str) -> Option<&str> {
+    let v = declared.trim();
+    (is_explicit_version(Some(v)) && !v.contains(['*', '?', '['])).then_some(v)
+}
+
 /// Build a package specification for DNF install, using locked version if available
 /// Returns the package spec string (e.g., "curl" or "curl-7.88.1-r0.core2_64")
 ///
@@ -2744,11 +2752,12 @@ pub fn build_package_spec_with_lock(
     package_name: &str,
     config_version: &str,
 ) -> String {
-    let exact_pin =
-        is_explicit_version(Some(config_version)) && !config_version.contains(['*', '?', '[']);
+    let exact_pin = exact_version_pin(config_version);
+    let config_version = config_version.trim();
     match lock_file.get_locked_version(target, sysroot, package_name) {
         Some(locked_version)
-            if exact_pin && !config_pin_matches_locked(config_version, locked_version) =>
+            if exact_pin.is_some()
+                && !config_pin_matches_locked(config_version, locked_version) =>
         {
             print_info(
                 &format!(
@@ -3280,6 +3289,43 @@ wget 1.21-r0.core2_64
         assert_eq!(
             benign.build_query_all_command(RPM_SBOM_FORMAT),
             hostile.build_query_all_command(RPM_SBOM_FORMAT)
+        );
+    }
+
+    #[test]
+    fn a_query_built_from_a_resolved_templated_name_is_one_token_per_package() {
+        let names: Vec<String> = ["daemons", "kernel-module-x-{{ avocado.kernel.version }}"]
+            .iter()
+            .map(|n| crate::utils::kernel_version::resolved_package_name(n, Some("6.6.1")))
+            .collect();
+        let cmd = SysrootType::Extension("e".to_string())
+            .get_rpm_query_config()
+            .build_query_command(&names);
+        let args = cmd.split("\\n' ").nth(1).expect("package list after --qf");
+        let tokens: Vec<&str> = args
+            .split_whitespace()
+            .take(2)
+            .map(|t| t.trim_end_matches(')'))
+            .collect();
+        assert_eq!(tokens, ["daemons", "kernel-module-x-6.6.1"]);
+        assert!(!cmd.contains("{{"), "{cmd}");
+    }
+
+    #[test]
+    fn a_declared_version_with_surrounding_whitespace_is_trimmed_before_use() {
+        let target = "qemux86-64";
+        let sdk = SysrootType::Sdk("x86_64".to_string());
+        let mut lock = LockFile::new();
+        lock.set_locked_version(target, &sdk, "curl", "1.2.3-r0.x86_64");
+        // Matches the lock: replay it, not a spec carrying the blanks.
+        assert_eq!(
+            build_package_spec_with_lock(&lock, target, &sdk, "curl", " 1.2.3 "),
+            "curl-1.2.3-r0.x86_64"
+        );
+        // Moved past the lock: the yaml pin wins, trimmed.
+        assert_eq!(
+            build_package_spec_with_lock(&lock, target, &sdk, "curl", " 1.2.4\t"),
+            "curl-1.2.4"
         );
     }
 

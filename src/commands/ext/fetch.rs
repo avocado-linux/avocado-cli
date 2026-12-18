@@ -8,10 +8,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::commands::rootfs::install::is_explicit_version;
 use crate::utils::config::{ComposedConfig, Config, ExtensionSource};
 use crate::utils::ext_fetch::{ExtensionFetcher, PackageFetchEntry};
-use crate::utils::lockfile::{config_pin_matches_locked, ExtensionSourceLock, LockFile};
+use crate::utils::lockfile::{
+    config_pin_matches_locked, exact_version_pin, ExtensionSourceLock, LockFile,
+};
 use crate::utils::output::{print_info, print_success, print_warning, OutputLevel};
 use crate::utils::target::resolve_target_required;
 
@@ -835,16 +836,16 @@ fn package_source_names(extensions: &[(String, ExtensionSource)]) -> HashSet<Str
 /// on, the entry is stale and must not decide what is requested or kept.
 fn lock_pin_for_declared<'a>(declared: &str, lock_version: Option<&'a str>) -> Option<&'a str> {
     let locked = lock_version?;
-    if !is_explicit_version(Some(declared)) || declared.contains(['*', '?', '[']) {
+    let Some(pin) = exact_version_pin(declared) else {
         return Some(locked);
-    }
-    let rpm =
-        crate::utils::version::to_rpm_version(declared).unwrap_or_else(|_| declared.to_string());
+    };
+    let rpm = crate::utils::version::to_rpm_version(pin).unwrap_or_else(|_| pin.to_string());
     config_pin_matches_locked(&rpm, locked).then_some(locked)
 }
 
 /// The version a package-source extension requests from the feed.
 fn effective_package_version(declared: &str, lock_version: Option<&str>) -> String {
+    let declared = declared.trim();
     match lock_pin_for_declared(declared, lock_version) {
         Some(locked) => locked.to_string(),
         None if declared == "*" => declared.to_string(),
@@ -1167,6 +1168,18 @@ mod tests {
         assert_eq!(
             effective_package_version("1.0.0-rc.1", Some("1.0.0~rc.1-r0")),
             "1.0.0~rc.1-r0"
+        );
+    }
+
+    #[test]
+    fn a_declared_version_with_surrounding_whitespace_is_compared_trimmed() {
+        assert_eq!(
+            effective_package_version(" 0.3.1 ", Some("0.3.1-r0")),
+            "0.3.1-r0"
+        );
+        assert_eq!(
+            effective_package_version(" 0.3.2\n", Some("0.3.1-r0")),
+            "0.3.2"
         );
     }
 
