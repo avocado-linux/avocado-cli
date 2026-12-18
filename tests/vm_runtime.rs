@@ -1443,6 +1443,10 @@ async fn supervisor_run_fails_when_the_infra_port_is_taken() {
         err.contains(&format!("binding 127.0.0.1:{}", args.infra_port)),
         "{err}"
     );
+    assert!(
+        !args.pid_file.exists(),
+        "published readiness after a failed bind"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1462,6 +1466,10 @@ async fn supervisor_run_fails_when_a_docker_socket_cannot_be_bound() {
     assert!(
         err.contains(&format!("binding {}", args.docker_socket_stream.display())),
         "{err}"
+    );
+    assert!(
+        !args.pid_file.exists(),
+        "published readiness after a failed bind"
     );
 }
 
@@ -2666,6 +2674,34 @@ fn vm_start_warns_and_carries_on_when_the_docker_forwarder_dies() {
         "{}",
         text(&out)
     );
+    vm.run(&["vm", "stop"]);
+}
+
+#[test]
+fn vm_start_fails_fast_when_the_supervisor_cannot_bind_the_ssh_port() {
+    let vm = Vm::new();
+    // A listener holds the port, so the supervisor's bind fails on every
+    // platform, the state the CI flake hit when a probed port was taken
+    // before the supervisor bound it.
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    let began = Instant::now();
+    let out = vm.start(&["--ssh-port", &port.to_string()]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        stderr(&out).contains("hibernation supervisor exited before it listened"),
+        "{}",
+        text(&out)
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(60),
+        "failed after {:?}, not at once",
+        began.elapsed()
+    );
+    assert_eq!(vm.qemu_cmds("qmp").last().unwrap(), "quit");
+    assert!(!vm.state().join("qemu.pid").exists());
+    assert!(!vm.state().join("supervisor.pid").exists());
+    vm.start_ok(&[]);
     vm.run(&["vm", "stop"]);
 }
 
