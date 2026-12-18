@@ -1074,6 +1074,7 @@ fn clean_force_kills_and_removes_the_containers_holding_the_volume_first() {
     assert_eq!(order[0], ["kill", holder]);
     assert_eq!(order[1], ["rm", "-f", holder]);
     assert_eq!(order[2][..2], ["run", "--name"]);
+    assert!(order[2].iter().any(|arg| arg == "--rm"));
     let probe = order[2][2].as_str();
     assert!(probe.starts_with("avocado-mountcheck-"));
     assert!(order[2].contains(&format!("{volume}:/avocado-volume:ro")));

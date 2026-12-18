@@ -701,14 +701,58 @@ pub fn mount_erofs(image: &Path, at: &Path) -> Result<ErofsMode> {
     Ok(ErofsMode::Loop)
 }
 
+// mountinfo field five is an absolute path with octal escapes, including for backslash.
+fn mount_points(mountinfo: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
+    use std::os::unix::ffi::OsStringExt;
+    mountinfo.split(|&c| c == b'\n').filter_map(|line| {
+        let mut field = line.split(|&c| c == b' ').nth(4)?;
+        let mut path = Vec::with_capacity(field.len());
+        while let Some((&byte, rest)) = field.split_first() {
+            if byte == b'\\' {
+                let octal = std::str::from_utf8(rest.get(..3)?).ok()?;
+                path.push(u8::from_str_radix(octal, 8).ok()?);
+                field = &rest[3..];
+            } else {
+                path.push(byte);
+                field = rest;
+            }
+        }
+        Some(PathBuf::from(std::ffi::OsString::from_vec(path)))
+    })
+}
+
 pub fn is_mounted(p: &Path) -> bool {
-    let target = p.as_os_str().as_bytes();
-    fs::read("/proc/self/mountinfo")
-        .map(|mi| {
-            mi.split(|&c| c == b'\n')
-                .any(|l| l.split(|&c| c == b' ').nth(4) == Some(target))
-        })
-        .unwrap_or(false)
+    let Ok(target) = fs::canonicalize(p) else {
+        return false;
+    };
+    fs::read("/proc/self/mountinfo").is_ok_and(|mi| mount_points(&mi).any(|m| m == target))
+}
+
+fn check_mount_path(path: &Path) -> Result<()> {
+    // Path components normalize away a trailing dot, which could name the volume root.
+    if !path.is_absolute()
+        || path.parent().is_none()
+        || path
+            .to_string_lossy()
+            .split('/')
+            .any(|seg| seg == "." || seg == "..")
+    {
+        bail!(
+            "mount point {} must be an absolute path without . or .. components",
+            path.display()
+        );
+    }
+    let mut prefix = PathBuf::new();
+    for part in path.components() {
+        prefix.push(part);
+        match fs::symlink_metadata(&prefix) {
+            Ok(m) if m.is_symlink() => bail!("mount point {} contains a symlink", path.display()),
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// A view name (or name prefix) as the helper takes it: it is joined under views/ and goes
@@ -752,13 +796,8 @@ fn sync_dir(path: &Path) -> Result<()> {
 
 /// Mount points strictly under `dir`, from `/proc/self/mountinfo` content.
 fn mounts_under(mountinfo: &[u8], dir: &Path) -> Vec<PathBuf> {
-    let mut prefix = dir.as_os_str().as_bytes().to_vec();
-    prefix.push(b'/');
-    mountinfo
-        .split(|&c| c == b'\n')
-        .filter_map(|l| l.split(|&c| c == b' ').nth(4))
-        .filter(|m| m.starts_with(&prefix))
-        .map(|m| PathBuf::from(std::ffi::OsStr::from_bytes(m)))
+    mount_points(mountinfo)
+        .filter(|m| m != dir && m.starts_with(dir))
         .collect()
 }
 
@@ -1180,19 +1219,32 @@ impl Stacks {
     /// volume winning, since they were written while the view was not mounted; the rest is an
     /// SDK install the layers reproduce, and is deleted.
     fn adopt(&self, v: &ViewRecord, merged: &Path, adopt: bool) -> Result<()> {
-        if v.at.is_none() || fs::read_dir(merged).map_or(true, |mut d| d.next().is_none()) {
+        use std::os::unix::fs::OpenOptionsExt;
+        if v.at.is_none() {
             return Ok(());
         }
-        // Never through a mount: a view this process failed to see as mounted would have its
-        // whole tree deleted through the overlay.
-        let dev = |p: &Path| fs::metadata(p).map(|m| m.dev());
-        if let (Ok(d), Some(Ok(pd))) = (dev(merged), merged.parent().map(dev)) {
-            if d != pd {
-                bail!(
-                    "{} is a mount point; not adopting through it",
-                    merged.display()
-                );
-            }
+        check_mount_path(merged)?;
+        // Keep cleanup anchored to this directory even if a volume writer replaces its name.
+        // Use our PID so the copy subprocess can also resolve the handle.
+        let handle = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(merged)?;
+        let pinned = PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            handle.as_raw_fd()
+        ));
+        if fs::read_dir(&pinned)?.next().is_none() {
+            return Ok(());
+        }
+        if handle.metadata()?.dev() != fs::metadata(merged.parent().unwrap())?.dev()
+            || is_mounted(&pinned)
+        {
+            bail!(
+                "{} is a mount point; not adopting through it",
+                merged.display()
+            );
         }
         if !adopt {
             bail!(
@@ -1201,6 +1253,7 @@ impl Stacks {
                 merged.display()
             );
         }
+        let merged = &pinned;
         let upper = self.view_dir(&v.name).join("upper");
         for rel in Private::new(&v.private).present_under(merged) {
             let (from, to) = (merged.join(&rel), upper.join(&rel));
@@ -1314,23 +1367,15 @@ impl Stacks {
         adopt: bool,
     ) -> Result<ViewRecord> {
         check_view_name(name).map_err(anyhow::Error::msg)?;
-        // `Path` drops a trailing `.`, so `<volume>/.` would pass the adopt's mount-point check
-        // against its parent while naming the volume root itself: an adopt would empty it.
-        if let Some(a) = at {
-            if !a.is_absolute()
-                || a.to_string_lossy()
-                    .split('/')
-                    .any(|seg| seg == "." || seg == "..")
-            {
-                bail!(
-                    "mount point {} must be an absolute path without . or .. components",
-                    a.display()
-                );
-            }
-        }
         // Shared GC lock: GC clears tmp/ (where the staging mount lives) and must see the lease.
         let _gc = self.gc_lock(false)?;
-        let mut v = self.view(name)?.unwrap_or(ViewRecord {
+        let existing = self.view(name)?;
+        if let (Some(v), Some(l)) = (&existing, layer) {
+            if l != v.layer {
+                bail!("view {name} uses {}, not {l}; use `use` to switch", v.layer);
+            }
+        }
+        let mut v = existing.unwrap_or(ViewRecord {
             name: name.to_string(),
             layer: EMPTY_KEY.to_string(),
             private: private.to_vec(),
@@ -1346,6 +1391,9 @@ impl Stacks {
         if let Some(a) = at {
             v.at = Some(a.to_path_buf());
         }
+        if let Some(a) = &v.at {
+            check_mount_path(a)?;
+        }
         if let Some(m) = meta {
             if v.meta != m {
                 v.meta = m;
@@ -1359,14 +1407,6 @@ impl Stacks {
             // since the view was mounted must be recorded now, not at the next mount.
             if self.view(name)?.is_some_and(|r| r.private != v.private) {
                 self.save_view(&v)?;
-            }
-            if let Some(l) = layer {
-                if l != v.layer {
-                    bail!(
-                        "view {name} is mounted on {}, not {l}; use `use` to switch",
-                        v.layer
-                    );
-                }
             }
             return Ok(v);
         }
@@ -1436,6 +1476,9 @@ impl Stacks {
         let Some(v) = self.view(name)? else {
             return Ok(());
         };
+        if let Some(a) = &v.at {
+            check_mount_path(a)?;
+        }
         let merged = self.merged(&v);
         if is_mounted(&merged) {
             run(Command::new("umount").arg(&merged))?;
@@ -1593,6 +1636,9 @@ impl Stacks {
         let _gc = self.gc_lock(false)?;
         let v = self.view(name)?.ok_or_else(|| anyhow!("no view {name}"))?;
         let dir = self.view_dir(name);
+        if let Some(a) = &v.at {
+            check_mount_path(a)?;
+        }
         let merged = self.merged(&v);
         if !is_mounted(&merged) {
             bail!("view {name} is not mounted");
@@ -1711,9 +1757,9 @@ impl Stacks {
         let t = Instant::now();
         let rec = self.record(key)?;
         let name = format!("verify-{key}-{}", crate::uniq());
-        self.mount_view(&name, Some(key), &[])?;
-        let merged = self.view_dir(&name).join("merged");
         let r = (|| -> Result<String> {
+            self.mount_view(&name, Some(key), &[])?;
+            let merged = self.view_dir(&name).join("merged");
             let mut w = walk(&merged, &Private::default(), &|_, _, full| {
                 Err(Src::Copy(full.to_path_buf()))
             })?;
@@ -2596,6 +2642,84 @@ mod tests {
         let _ = fs::remove_dir_all(&st.root);
     }
 
+    #[test]
+    fn a_symlink_cannot_redirect_adoption() {
+        let st = bare_store();
+        let (mut v, _) = swap_view(&st);
+        let target = st.root.join("target");
+        let outside = st.root.join("outside");
+        put(&outside.join("keep"), b"safe");
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        v.at = Some(target.clone());
+        assert!(st.adopt(&v, &target, true).is_err());
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"safe");
+        for path in [target.clone(), target.join("missing")] {
+            let err = st
+                .mount_view_at("v", None, &[], Some(&path), None, false)
+                .unwrap_err();
+            assert!(err.to_string().contains("symlink"), "{err}");
+        }
+        assert!(st.view("v").unwrap().is_none());
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
+    fn adoption_merges_private_outputs_and_clears_only_the_plain_tree() {
+        let st = bare_store();
+        let (mut v, dir) = swap_view(&st);
+        let target = st.root.join("target");
+        v.at = Some(target.clone());
+        put(&target.join("sdk/bin/tool"), b"old");
+        put(&target.join("output/new"), b"new");
+        put(&dir.join("upper/output/keep"), b"keep");
+        assert!(st
+            .adopt(&v, &target, false)
+            .unwrap_err()
+            .to_string()
+            .contains("NEEDS_ADOPT"));
+        st.adopt(&v, &target, true).unwrap();
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+        assert_eq!(fs::read(dir.join("upper/output/new")).unwrap(), b"new");
+        assert_eq!(fs::read(dir.join("upper/output/keep")).unwrap(), b"keep");
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
+    fn mount_cannot_rebase_an_existing_upper() {
+        let st = bare_store();
+        let (v, _) = swap_view(&st);
+        st.save_view(&v).unwrap();
+        let err = st.mount_view("v", Some("other"), &[]).unwrap_err();
+        assert!(err.to_string().contains("use `use`"), "{err}");
+        assert_eq!(st.view("v").unwrap().unwrap().layer, EMPTY_KEY);
+        fs::remove_dir_all(st.root).unwrap();
+    }
+
+    #[test]
+    fn failed_verification_mount_releases_its_lease() {
+        let dir = std::env::temp_dir().join(format!("avo-stacks-test-{}", uniq()));
+        let st = Stacks::open(&dir).unwrap();
+        // Fail creation of the staging mount directory after the lease is written.
+        fs::remove_dir(dir.join("tmp")).unwrap();
+        fs::write(dir.join("tmp"), b"").unwrap();
+        let err = st.verify(EMPTY_KEY).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+        assert!(st.views().unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mount_points_decode_kernel_escapes() {
+        let mi = br"1 0 0:1 / /a\040b/x\134y rw - x x rw";
+        assert_eq!(
+            mounts_under(mi, Path::new("/a b")),
+            [PathBuf::from(r"/a b/x\y")]
+        );
+    }
+
     /// Stale mounts under tmp/ are found (deepest handled first by the caller), and only those.
     #[test]
     fn stale_mounts_under_tmp_are_found() {
@@ -3003,12 +3127,15 @@ mod tests {
     /// Integration tests: real mounts. They need root, `mkcomposefs`, kernel 6.12+ and a stacks root
     /// directory on a filesystem that can hold an overlay upper (not overlayfs or tmpfs inside
     /// a container): `tests/integration.sh` runs them in the helper image with
-    /// AVOCADO_STACKS_IT_DIR set. Without it they are skipped.
-    fn it_stacks() -> Option<(PathBuf, Stacks)> {
-        let base = std::env::var("AVOCADO_STACKS_IT_DIR").ok()?;
+    /// AVOCADO_STACKS_IT_DIR set.
+    fn it_stacks() -> (PathBuf, Stacks) {
+        let base = std::env::var("AVOCADO_STACKS_IT_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .expect("AVOCADO_STACKS_IT_DIR required: run tests/integration.sh");
         let dir = Path::new(&base).join(format!("it-{}", uniq()));
         let st = Stacks::open(&dir).unwrap();
-        Some((dir, st))
+        (dir, st)
     }
 
     fn it_cleanup(dir: &Path, st: &Stacks) {
@@ -3029,7 +3156,7 @@ mod tests {
     #[test]
     #[ignore = "needs root and real mounts: tests/integration.sh"]
     fn it_commit_use_round_trip_and_verify() {
-        let Some((dir, st)) = it_stacks() else { return };
+        let (dir, st) = it_stacks();
         let priv_ = vec!["includes".to_string(), ".stamps/ext".to_string()];
         let v = st.mount_view("v", Some(EMPTY_KEY), &priv_).unwrap();
         let m = st.merged(&v);
@@ -3075,7 +3202,7 @@ mod tests {
     #[test]
     #[ignore = "needs root and real mounts: tests/integration.sh"]
     fn it_mount_mode_and_loop_release() {
-        let Some((dir, st)) = it_stacks() else { return };
+        let (dir, st) = it_stacks();
         let v = st.mount_view("v", Some(EMPTY_KEY), &[]).unwrap();
         fs::write(st.merged(&v).join("f"), b"data").unwrap();
         st.commit_view("v", "k", serde_json::json!({})).unwrap();
@@ -3104,7 +3231,7 @@ mod tests {
     #[test]
     #[ignore = "needs root and real mounts: tests/integration.sh"]
     fn it_adopts_a_plain_install() {
-        let Some((dir, st)) = it_stacks() else { return };
+        let (dir, st) = it_stacks();
         let at = dir.join("volume/qemux86-64");
         fs::create_dir_all(at.join("sdk/bin")).unwrap();
         fs::write(at.join("sdk/bin/old"), b"plain sdk").unwrap();
@@ -3147,7 +3274,7 @@ mod tests {
     #[test]
     #[ignore = "needs root and real mounts: tests/integration.sh"]
     fn it_taint_until_the_next_switch() {
-        let Some((dir, st)) = it_stacks() else { return };
+        let (dir, st) = it_stacks();
         st.mount_view("v", Some(EMPTY_KEY), &[]).unwrap();
         st.taint("v").unwrap();
         assert!(st.view("v").unwrap().unwrap().dirty);
@@ -3161,7 +3288,7 @@ mod tests {
     #[test]
     #[ignore = "needs root and real mounts: tests/integration.sh"]
     fn it_commit_after_an_equal_size_swap_records_the_view() {
-        let Some((dir, st)) = it_stacks() else { return };
+        let (dir, st) = it_stacks();
         let v = st.mount_view("v", Some(EMPTY_KEY), &[]).unwrap();
         let m = st.merged(&v);
         fs::write(m.join("a"), vec![b'A'; 4096]).unwrap();
@@ -3188,7 +3315,7 @@ mod tests {
     #[test]
     #[ignore = "needs root and real mounts: tests/integration.sh"]
     fn it_failed_commit_leaves_the_view_on_its_parent() {
-        let Some((dir, st)) = it_stacks() else { return };
+        let (dir, st) = it_stacks();
         let v = st
             .mount_view("v", Some(EMPTY_KEY), &["includes".to_string()])
             .unwrap();
@@ -3224,7 +3351,7 @@ mod tests {
     #[test]
     #[ignore = "needs root and real mounts: tests/integration.sh"]
     fn it_a_layer_file_moved_into_a_private_path_keeps_its_content() {
-        let Some((dir, st)) = it_stacks() else { return };
+        let (dir, st) = it_stacks();
         let v = st
             .mount_view("v", Some(EMPTY_KEY), &["runtimes".to_string()])
             .unwrap();
@@ -3260,7 +3387,7 @@ mod tests {
     #[test]
     #[ignore = "needs root and real mounts: tests/integration.sh"]
     fn it_drop_refuses_a_busy_view() {
-        let Some((dir, st)) = it_stacks() else { return };
+        let (dir, st) = it_stacks();
         let v = st.mount_view("v", Some(EMPTY_KEY), &[]).unwrap();
         let m = st.merged(&v);
         fs::write(m.join("f"), b"x").unwrap();

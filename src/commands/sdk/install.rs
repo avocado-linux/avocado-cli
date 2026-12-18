@@ -4179,6 +4179,10 @@ runtimes:
             serde_json::from_value(current).expect("a filled lock deserializes");
         assert!(t.target_sysroot.contains_key("libfoo"));
         sparse["rootfs"] = serde_json::json!({"r": "1"});
+        let mut absent = serde_json::Value::Null;
+        crate::utils::stacks::fill_missing(&mut absent, &sparse);
+        assert_eq!(absent["rootfs"]["r"], "1");
+        let _: crate::utils::lockfile::TargetLocks = serde_json::from_value(absent).unwrap();
         let mut c2 = serde_json::json!({"rootfs": {}});
         crate::utils::stacks::fill_missing(&mut c2, &sparse);
         let _: crate::utils::lockfile::TargetLocks = serde_json::from_value(c2).unwrap();

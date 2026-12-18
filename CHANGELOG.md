@@ -33,7 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   environment, so a job whose inputs are untrusted (CI building pull
   requests) needs a stacks root of its own, not this setting. A project installed on a plain volume moves
   over on its next install: its outputs move into its view, and the old
-  SDK tree is deleted rather than left hidden under it. While a project on
+  SDK tree is deleted rather than left hidden under it. Adoption refuses
+  symlinked mount paths. Reusing a layer restores its pins even when the
+  target has no entry in `avocado.lock`. While a project on
   stacks runs where they cannot run (or with them turned off), `sdk install`
   and the clean commands (`sdk clean`, `rootfs clean`, `initramfs clean`,
   `clean --stamps`) refuse rather than change the empty volume and report
@@ -54,7 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   this host. The ones that change something take `--dry-run`. `gc:` limits in
   the config file run the same cleanup after each `sdk install`. The helper
   image is `ghcr.io/avocado-linux/avocado-stacks:<CLI version>` (`:edge` for
-  development builds). The helper rejects layer keys containing path
+  development builds). Each CLI build runs its own helper preflight on
+  first use. A failed verification mount releases its temporary view.
+  The helper rejects layer keys containing path
   separators or `..` before opening the store for `check`, `use`, or `commit`.
 - **Layer sharing rule documented.** SDK layers are reused across projects
   when the distro feed is pinned to a snapshot and every enabled custom feed

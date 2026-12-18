@@ -382,7 +382,7 @@ pub fn views_may_be_mounted(tool: &str, volume: &str) -> bool {
 }
 
 /// The helper's preflight (a real view mounted and dropped), remembered per docker host,
-/// kernel, image and root in `~/.avocado/stacks-preflight.json`: a day when it worked, an hour
+/// kernel, CLI build, image and root in `~/.avocado/stacks-preflight.json`: a day when it worked, an hour
 /// when the host answered no, so hosts that cannot run stacks do not pay for it on every
 /// command. Transient failures (a pull, a daemon hiccup, no answer) are not remembered. The
 /// second value says whether the check ran now (false: from the cache). The whole check,
@@ -420,6 +420,11 @@ fn host_rejection(stderr: &str) -> bool {
     .any(|m| e.contains(m))
 }
 
+// Development builds share the edge tag but can require different helper commands.
+fn preflight_key(info: &str, image: &str, root: &str, force_loop: &str, build: &str) -> String {
+    format!("{info}|{image}|{root}|{force_loop}|{build}")
+}
+
 async fn preflight_within(
     tool: &str,
     root: &str,
@@ -434,9 +439,12 @@ async fn preflight_within(
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     let image = s.helper_image();
-    let key = format!(
-        "{info}|{image}|{root}|{}",
-        std::env::var("AVOCADO_STACKS_FORCE_LOOP").unwrap_or_default()
+    let key = preflight_key(
+        &info,
+        &image,
+        root,
+        &std::env::var("AVOCADO_STACKS_FORCE_LOOP").unwrap_or_default(),
+        env!("AVOCADO_CLI_VERSION"),
     );
     let path = preflight_cache_path();
     let now = std::time::SystemTime::now()
@@ -900,6 +908,7 @@ async fn mounts_on_daemon(tool: &str, volume: &str) -> Option<Vec<String>> {
             "run",
             "--name",
             &name,
+            "--rm",
             "--pull=never",
             "--network=none",
             "-v",
@@ -912,8 +921,8 @@ async fn mounts_on_daemon(tool: &str, volume: &str) -> Option<Vec<String>> {
         .stdin(Stdio::null())
         .output()
         .await;
-    // Not `--rm`: that removal can finish after `run` returns, and the volume would read as
-    // in use. `rm` returns once the container is gone.
+    // Auto-remove also covers an interrupted CLI. Request synchronous removal on the
+    // normal path so the next volume operation need not wait for daemon cleanup.
     let _ = crate::utils::engine::command(tool)
         .args(["rm", "-f", &name])
         .output()
@@ -1220,6 +1229,10 @@ pub fn pins_missing(inputs: &Value) -> bool {
 /// built with), recursively, never overwriting: on a layer hit, the project gets the pins of
 /// what it now has, and anything it had already pinned (which the key matched) stays.
 pub fn fill_missing(lock: &mut Value, from: &Value) {
+    // A missing target serializes as null. Merge its sections just like an empty target.
+    if lock.is_null() && from.is_object() {
+        *lock = serde_json::json!({});
+    }
     match (lock, from) {
         (Value::Object(l), Value::Object(f)) => {
             for (k, fv) in f {
@@ -2487,6 +2500,12 @@ esac
                 .root,
             None
         );
+    }
+
+    #[test]
+    fn a_new_cli_build_rechecks_the_edge_helper() {
+        let key = |build| preflight_key("daemon kernel", "helper:edge", "/stacks", "", build);
+        assert_ne!(key("1.4.0-dev (abc1234)"), key("1.4.0-dev (def1234)"));
     }
 
     /// Stacks are opt-in: no file and no environment means off. `enabled: true`, a `root:` or
