@@ -34,6 +34,7 @@ enum Cmd {
     Check {
         #[arg(value_parser = avocado_stacks::check_view_name)]
         view: String,
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         key: String,
     },
     /// Exit 0 when layer KEY exists.
@@ -112,6 +113,7 @@ enum Cmd {
     Use {
         #[arg(value_parser = avocado_stacks::check_view_name)]
         view: String,
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         key: String,
         #[arg(long)]
         private: Vec<String>,
@@ -120,6 +122,7 @@ enum Cmd {
     Commit {
         #[arg(value_parser = avocado_stacks::check_view_name)]
         view: String,
+        #[arg(value_parser = avocado_stacks::check_view_name)]
         key: String,
         #[arg(long, default_value = "{}")]
         inputs: String,
@@ -423,6 +426,25 @@ fn parse_alias(s: &str) -> std::result::Result<(String, String), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn view_commands_validate_the_layer_key_separately() {
+        use clap::{error::ErrorKind, Parser};
+
+        for cmd in ["commit", "use", "check"] {
+            let parse = |key| {
+                super::Cli::try_parse_from(["avocado-stacks", "--root", "/tmp", cmd, "v", key])
+            };
+            assert!(parse("layer-1").is_ok(), "{cmd}");
+            for bad in ["../other", "/absolute", "a/b", "..", ""] {
+                assert_eq!(
+                    parse(bad).err().map(|e| e.kind()),
+                    Some(ErrorKind::ValueValidation),
+                    "{cmd} {bad:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn kernel_floor_is_overlay_data_only_lowers() {
         assert!(!super::kernel_ok("5.15.0-125-generic"));

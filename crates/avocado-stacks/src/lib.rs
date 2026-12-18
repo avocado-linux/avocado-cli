@@ -1057,6 +1057,7 @@ impl Stacks {
         new: (u64, u64),
         secs: f64,
     ) -> Result<LayerRecord> {
+        check_view_name(key).map_err(anyhow::Error::msg)?;
         if self.has_layer(key) {
             return self.record(key);
         }
@@ -1115,6 +1116,7 @@ impl Stacks {
         inputs: serde_json::Value,
         exclude: &[String],
     ) -> Result<LayerRecord> {
+        check_view_name(key).map_err(anyhow::Error::msg)?;
         let _gc = self.gc_lock(false)?;
         if self.has_layer(key) {
             return self.record(key);
@@ -1564,6 +1566,7 @@ impl Stacks {
 
     /// Switch a view to another layer, discarding its shared-path changes (private paths stay).
     pub fn use_layer(&self, name: &str, key: &str, private: &[String]) -> Result<ViewRecord> {
+        check_view_name(key).map_err(anyhow::Error::msg)?;
         let _gc = self.gc_lock(false)?;
         if !self.has_layer(key) {
             bail!("layer {key} is not stored here");
@@ -1586,6 +1589,7 @@ impl Stacks {
         key: &str,
         inputs: serde_json::Value,
     ) -> Result<LayerRecord> {
+        check_view_name(key).map_err(anyhow::Error::msg)?;
         let _gc = self.gc_lock(false)?;
         let v = self.view(name)?.ok_or_else(|| anyhow!("no view {name}"))?;
         let dir = self.view_dir(name);
@@ -2313,6 +2317,25 @@ mod tests {
         assert!(built(&st).is_empty());
         taint(built_one("k3"));
         assert_eq!(built(&st), ["k3"]);
+        let _ = fs::remove_dir_all(&st.root);
+    }
+
+    #[test]
+    fn invalid_layer_keys_are_rejected_before_store_access() {
+        let st = bare_store();
+        let bad = "a/b";
+        let expected = check_view_name(bad).unwrap_err();
+        for result in [
+            st.commit_view("v", bad, serde_json::Value::Null)
+                .map(|_| ()),
+            st.import_dir(&st.root.join("missing"), bad, serde_json::Value::Null, &[])
+                .map(|_| ()),
+            st.use_layer("v", bad, &[]).map(|_| ()),
+            st.write_layer(bad, None, &[], serde_json::Value::Null, (0, 0), 0.0)
+                .map(|_| ()),
+        ] {
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
         let _ = fs::remove_dir_all(&st.root);
     }
 

@@ -54,7 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   this host. The ones that change something take `--dry-run`. `gc:` limits in
   the config file run the same cleanup after each `sdk install`. The helper
   image is `ghcr.io/avocado-linux/avocado-stacks:<CLI version>` (`:edge` for
-  development builds).
+  development builds). The helper rejects layer keys containing path
+  separators or `..` before opening the store for `check`, `use`, or `commit`.
 - **Layer sharing rule documented.** SDK layers are reused across projects
   when the distro feed is pinned to a snapshot and every enabled custom feed
   in `repos:` is a `path:` feed, which has a content identity (the sha256 of
