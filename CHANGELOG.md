@@ -17,8 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at most 512 KiB are read per extension. An invalid file, a file that is or
   sits below a symbolic link, or a file beyond a limit is skipped with a
   warning that names it, and the scan still completes. The format has no hash
-  member, so Connect lists these packages as unkeyed. See
-  `docs/features/sbom-fragments.md`.
+  member. See `docs/features/sbom-fragments.md`.
 - **The SBOM warns about an extension that builds content and reports
   nothing.** When an extension of the configuration has a compile section or an
   install script, is part of the scan, and its scope holds no RPM package and no

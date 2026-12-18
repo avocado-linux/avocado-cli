@@ -57,11 +57,7 @@ Components of one scope that share a package URL are reported once, taking the f
 
 ## Why there is no hash member
 
-Connect takes the first SHA-256 in a package's verification list as its RPM header digest and keys the package on it. A build hash placed there would be read as an RPM digest. Format 1 therefore has no hash, and a fragment package carries no verification value.
-
-## How Connect shows them
-
-A fragment package has a non-RPM package URL and no verification value, so Connect lists it as unkeyed. It counts as incomplete coverage, not as a clean package. In the SBOM document each such package carries a comment of the form `declared by SBOM fragment <file>`.
+Format 1 has no hash member, so a fragment component carries no verification value. In the SBOM document each such component carries a comment of the form `declared by SBOM fragment <file>`.
 
 ## Declaring that there is nothing to report
 
