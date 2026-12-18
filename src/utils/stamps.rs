@@ -17,6 +17,41 @@ use std::path::Path;
 use crate::utils::container::SdkContainer;
 use crate::utils::volume::VolumeState;
 
+/// Drops every stamp in the project's volume. The sysroot install stamps record "these inputs
+/// produced this sysroot"; a feed that changed under them is not an input they can see, so a
+/// stamp that still reads current would make the next install skip dnf altogether.
+pub const DROP_STAMPS_SCRIPT: &str = r#"
+if [ -d "$AVOCADO_PREFIX/.stamps" ]; then
+    rm -rf "$AVOCADO_PREFIX/.stamps"
+fi
+"#;
+
+/// Drop every stamp of `target` (`clean --stamps`, `avocado update`): the one way to do it, so
+/// no caller can miss the stacks taint. Under stacks the install stamps sit in the view's
+/// layers, so the view is marked dirty first; otherwise the next install reads it as still on
+/// its layer, runs no step, and the stamps stay deleted (whited out in its upper). Returns
+/// whether the container run succeeded.
+pub async fn drop_all_stamps(
+    helper: &SdkContainer,
+    container_image: &str,
+    target: &str,
+    verbose: bool,
+    source_environment: bool,
+) -> Result<bool> {
+    crate::utils::stacks::taint_before_clean(&helper.container_tool, &helper.cwd, target).await?;
+    helper
+        .run_in_container(crate::utils::container::RunConfig {
+            container_image: container_image.to_string(),
+            target: target.to_string(),
+            command: DROP_STAMPS_SCRIPT.to_string(),
+            verbose,
+            source_environment,
+            interactive: false,
+            ..Default::default()
+        })
+        .await
+}
+
 /// Get the local machine's CPU architecture
 ///
 /// Returns the architecture string (e.g., "x86_64", "aarch64") for the current machine.

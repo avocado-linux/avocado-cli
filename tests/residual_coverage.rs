@@ -3340,6 +3340,7 @@ mod ext_source_reader {
             volume_name: "avo-vol".to_string(),
             source_path: "/src".to_string(),
             container_tool: tool.to_string(),
+            stacks: false,
         }
     }
 
