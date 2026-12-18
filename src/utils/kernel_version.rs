@@ -195,6 +195,20 @@ pub fn substitute_kernel_version(input: &str, kernel_version: &str) -> String {
         .replace("{{avocado.kernel.version }}", kernel_version)
 }
 
+/// The package name dnf installs and `rpm -q` reports: the declared name with
+/// the kernel template substituted once a kernel is resolved, verbatim before.
+///
+/// Every consumer that names a package to the installroot must use this, the
+/// installed-package query included. The declared name holds spaces
+/// (`{{ avocado.kernel.version }}`), so a query built from it splits into junk
+/// tokens that match nothing and the package never reaches the lock.
+pub fn resolved_package_name(name: &str, kernel_version: Option<&str>) -> String {
+    match kernel_version {
+        Some(kver) => substitute_kernel_version(name, kver),
+        None => name.to_string(),
+    }
+}
+
 /// Compare two versions using a close approximation of RPM's `rpmvercmp`
 /// algorithm: separate into runs of digits / runs of alphas split by
 /// non-alphanumeric characters, compare segment-by-segment with numeric runs
@@ -553,5 +567,29 @@ mod tests {
             "6.6.123",
         );
         assert_eq!(out, "a-6.6.123-b-6.6.123");
+    }
+
+    // --- resolved_package_name ---------------------------------------------
+
+    #[test]
+    fn resolved_package_name_substitutes_the_template_when_a_kernel_is_resolved() {
+        let out = resolved_package_name(
+            "kernel-module-host1x-{{ avocado.kernel.version }}",
+            Some("6.6.123-yocto-standard"),
+        );
+        assert_eq!(out, "kernel-module-host1x-6.6.123-yocto-standard");
+        assert!(!out.contains("{{"));
+    }
+
+    #[test]
+    fn resolved_package_name_leaves_a_plain_name_unchanged() {
+        assert_eq!(resolved_package_name("busybox", Some("6.6.123")), "busybox");
+        assert_eq!(resolved_package_name("busybox", None), "busybox");
+    }
+
+    #[test]
+    fn resolved_package_name_is_verbatim_without_a_resolved_kernel() {
+        let name = "kernel-module-host1x-{{ avocado.kernel.version }}";
+        assert_eq!(resolved_package_name(name, None), name);
     }
 }

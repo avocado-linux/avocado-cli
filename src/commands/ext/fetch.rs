@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use crate::utils::config::{ComposedConfig, Config, ExtensionSource};
 use crate::utils::ext_fetch::{ExtensionFetcher, PackageFetchEntry};
-use crate::utils::lockfile::{ExtensionSourceLock, LockFile};
+use crate::utils::lockfile::{
+    config_pin_matches_locked, exact_version_pin, ExtensionSourceLock, LockFile,
+};
 use crate::utils::output::{print_info, print_success, print_warning, OutputLevel};
 use crate::utils::target::resolve_target_required;
 
@@ -128,6 +130,10 @@ impl ExtFetchCommand {
         // visible from the start and are never picked up by a later round.
         let visible_at_start: HashSet<String> =
             remote_extensions.iter().map(|(n, _)| n.clone()).collect();
+        // Declarations the `--extension` filter below drops are still declared:
+        // a replayed pin must agree with them.
+        let declared_sources: HashMap<String, ExtensionSource> =
+            remote_extensions.iter().cloned().collect();
 
         if remote_extensions.is_empty() {
             print_info(
@@ -207,10 +213,17 @@ impl ExtFetchCommand {
         // repository. Later rounds probe again below if they reveal package
         // work.
         let first_round_packages = package_source_names(&extensions_to_fetch);
-        let replays_implied_pin = lock_file
-            .implied_extension_sources(&target)
-            .iter()
-            .any(|(name, pin)| !first_round_packages.contains(name) && pin.version.is_some());
+        let replays_implied_pin =
+            lock_file
+                .implied_extension_sources(&target)
+                .iter()
+                .any(|(name, pin)| {
+                    !first_round_packages.contains(name)
+                        && pin
+                            .version
+                            .as_deref()
+                            .is_some_and(|v| implied_pin_replayable(declared_sources.get(name), v))
+                });
         let offline = crate::utils::offline::is_offline();
         let installed_and_kept = |name: &str| {
             extensions_to_fetch
@@ -371,15 +384,12 @@ impl ExtFetchCommand {
                     // `1.0.0~rc.1`, so without conversion the generated spec
                     // matches nothing on the very first fetch — replay only
                     // worked because the rpmdb already reports the `~` form.
-                    let effective_version = match lock_file
-                        .get_extension_source(&target, ext_name)
-                        .and_then(|s| s.version.as_deref())
-                    {
-                        Some(locked) => locked.to_string(),
-                        None if version == "*" => version.clone(),
-                        None => crate::utils::version::to_rpm_version(version)
-                            .unwrap_or_else(|_| version.clone()),
-                    };
+                    let effective_version = effective_package_version(
+                        version,
+                        lock_file
+                            .get_extension_source(&target, ext_name)
+                            .and_then(|s| s.version.as_deref()),
+                    );
                     ExtensionSource::Package {
                         version: effective_version,
                         package: package.clone(),
@@ -482,6 +492,9 @@ impl ExtFetchCommand {
                 let Some(version) = pin.version.as_deref() else {
                     continue;
                 };
+                if !implied_pin_replayable(declared_sources.get(&name), version) {
+                    continue;
+                }
                 if self.verbose {
                     print_info(
                         &format!("Pinning locked dependency '{name}' to {version}"),
@@ -574,26 +587,11 @@ impl ExtFetchCommand {
                 // Report any locked dependency whose version moved. Under
                 // --locked this is fatal; otherwise it is a loud warning
                 // backed by a reviewable diff in avocado.lock.
-                let mut drift: Vec<String> = Vec::new();
-                let mut downgrades: Vec<String> = Vec::new();
-                for (name, pin) in lock_file.implied_extension_sources(&target) {
-                    let pkg = pin.package.clone().unwrap_or_else(|| name.clone());
-                    let (Some(was), Some(now)) = (
-                        pin.version.as_deref(),
-                        resolved.get(&pkg).map(|p| p.version.as_str()),
-                    ) else {
-                        continue;
-                    };
-                    if was == now {
-                        continue;
-                    }
-                    let line = format!("  {name}: {was} -> {now}");
-                    if crate::utils::ext_deps::is_rpm_downgrade(was, now) {
-                        downgrades.push(line);
-                    } else {
-                        drift.push(line);
-                    }
-                }
+                let (drift, downgrades) = classify_pin_moves(
+                    &lock_file.implied_extension_sources(&target),
+                    &resolved,
+                    &declared_sources,
+                );
 
                 // A constraint dragging a shared base *backwards* has no benign
                 // reading — it means something old was pinned against a newer
@@ -829,6 +827,76 @@ fn package_source_names(extensions: &[(String, ExtensionSource)]) -> HashSet<Str
         .collect()
 }
 
+/// The lock entry that still stands for a package-source extension's declared
+/// version.
+///
+/// A floating declaration (`*`, a glob, empty) follows the lock. An exact one
+/// keeps the lock only while it names that version: once `avocado.yaml` moves
+/// on, the entry is stale and must not decide what is requested or kept.
+fn lock_pin_for_declared<'a>(declared: &str, lock_version: Option<&'a str>) -> Option<&'a str> {
+    let locked = lock_version?;
+    let Some(pin) = exact_version_pin(declared) else {
+        return Some(locked);
+    };
+    let rpm = crate::utils::version::to_rpm_version(pin).unwrap_or_else(|_| pin.to_string());
+    config_pin_matches_locked(&rpm, locked).then_some(locked)
+}
+
+/// Whether a lock-recorded implied pin may still be replayed. An extension the
+/// yaml now declares with another exact version no longer has that pin.
+fn implied_pin_replayable(declared: Option<&ExtensionSource>, pin_version: &str) -> bool {
+    match declared {
+        Some(ExtensionSource::Package { version, .. }) => {
+            lock_pin_for_declared(version, Some(pin_version)).is_some()
+        }
+        _ => true,
+    }
+}
+
+/// Split the implied pins whose resolved version moved into plain drift and
+/// downgrades. A pin the yaml has moved past is not compared: it was not
+/// replayed, so a lower resolved version is the declared one, not a constraint
+/// dragging the dependency back.
+fn classify_pin_moves(
+    pins: &[(String, ExtensionSourceLock)],
+    resolved: &HashMap<String, crate::utils::ext_fetch::InstalledPackage>,
+    declared: &HashMap<String, ExtensionSource>,
+) -> (Vec<String>, Vec<String>) {
+    let mut drift: Vec<String> = Vec::new();
+    let mut downgrades: Vec<String> = Vec::new();
+    for (name, pin) in pins {
+        let pkg = pin.package.clone().unwrap_or_else(|| name.clone());
+        let (Some(was), Some(now)) = (
+            pin.version.as_deref(),
+            resolved.get(&pkg).map(|p| p.version.as_str()),
+        ) else {
+            continue;
+        };
+        if was == now || !implied_pin_replayable(declared.get(name), was) {
+            continue;
+        }
+        let line = format!("  {name}: {was} -> {now}");
+        if crate::utils::ext_deps::is_rpm_downgrade(was, now) {
+            downgrades.push(line);
+        } else {
+            drift.push(line);
+        }
+    }
+    (drift, downgrades)
+}
+
+/// The version a package-source extension requests from the feed.
+fn effective_package_version(declared: &str, lock_version: Option<&str>) -> String {
+    let declared = declared.trim();
+    match lock_pin_for_declared(declared, lock_version) {
+        Some(locked) => locked.to_string(),
+        None if declared == "*" => declared.to_string(),
+        None => {
+            crate::utils::version::to_rpm_version(declared).unwrap_or_else(|_| declared.to_string())
+        }
+    }
+}
+
 /// Whether an extension whose definition is already in the includes directory is
 /// kept as it is instead of fetched again.
 ///
@@ -849,6 +917,10 @@ fn cached_definition_kept(
     if force || locked || !installed {
         return false;
     }
+    let lock_version = match source {
+        ExtensionSource::Package { version, .. } => lock_pin_for_declared(version, lock_version),
+        _ => lock_version,
+    };
     let pinned = matches!(lock_version, Some(v) if v != "*");
     !matches!(source, ExtensionSource::Package { .. }) || pinned || offline
 }
@@ -856,7 +928,8 @@ fn cached_definition_kept(
 /// Declared package-source extensions the lock does not pin — the ones a
 /// fetch would resolve from the feed instead of the lock. A `"*"` entry
 /// counts: an older CLI wrote the request back instead of the resolved NEVRA,
-/// and it pins nothing. One diagnostic line each, sorted.
+/// and it pins nothing. So does an entry for a version `avocado.yaml` no longer
+/// declares. One diagnostic line each, sorted.
 fn unlocked_declared(
     declared: &[(String, ExtensionSource)],
     lock_file: &LockFile,
@@ -864,14 +937,22 @@ fn unlocked_declared(
 ) -> Vec<String> {
     let mut out: Vec<String> = declared
         .iter()
-        .filter(|(_, source)| matches!(source, ExtensionSource::Package { .. }))
-        .filter_map(|(name, _)| {
+        .filter_map(|(name, source)| {
+            let ExtensionSource::Package { version, .. } = source else {
+                return None;
+            };
             match lock_file
                 .get_extension_source(target, name)
                 .and_then(|s| s.version.as_deref())
             {
                 None => Some(format!("  {name}")),
                 Some("*") => Some(format!("  {name} (locked as \"*\", which pins nothing)")),
+                Some(locked) if lock_pin_for_declared(version, Some(locked)).is_none() => {
+                    Some(format!(
+                        "  {name} (locked as {locked}, but avocado.yaml declares {})",
+                        version.trim()
+                    ))
+                }
                 Some(_) => None,
             }
         })
@@ -1094,6 +1175,153 @@ mod tests {
         }
     }
 
+    fn pkg_source_at(version: &str) -> ExtensionSource {
+        ExtensionSource::Package {
+            version: version.to_string(),
+            package: None,
+            repo_name: None,
+            include: None,
+        }
+    }
+
+    #[test]
+    fn a_lock_pin_older_than_the_declared_version_is_not_replayed() {
+        // The yaml moved from 0.3.1 to 0.3.2: the stale lock entry must not
+        // decide the version requested from the feed.
+        assert_eq!(
+            effective_package_version("0.3.2", Some("0.3.1-r0")),
+            "0.3.2"
+        );
+        assert_eq!(
+            effective_package_version("0.3.2", Some("0.3.1-r0.aarch64")),
+            "0.3.2"
+        );
+    }
+
+    #[test]
+    fn a_lock_pin_that_matches_the_declared_version_is_replayed_untouched() {
+        // A clean reinstall must request the exact locked NEVRA so the lock
+        // comes out identical.
+        assert_eq!(
+            effective_package_version("0.3.1", Some("0.3.1-r0")),
+            "0.3.1-r0"
+        );
+        assert_eq!(
+            effective_package_version("0.3.1", Some("0.3.1-r0.aarch64")),
+            "0.3.1-r0.aarch64"
+        );
+        assert_eq!(
+            effective_package_version("1.0.0-rc.1", Some("1.0.0~rc.1-r0")),
+            "1.0.0~rc.1-r0"
+        );
+    }
+
+    #[test]
+    fn a_declared_version_with_surrounding_whitespace_is_compared_trimmed() {
+        assert_eq!(
+            effective_package_version(" 0.3.1 ", Some("0.3.1-r0")),
+            "0.3.1-r0"
+        );
+        assert_eq!(
+            effective_package_version(" 0.3.2\n", Some("0.3.1-r0")),
+            "0.3.2"
+        );
+    }
+
+    #[test]
+    fn a_declared_prerelease_is_compared_in_rpm_form() {
+        // `-` in an extension version is a semver pre-release, packaged as
+        // `~`; it is not an RPM release. `0.3.1-r0` therefore names the
+        // pre-release `r0` of 0.3.1, which is not the package the lock holds as
+        // `0.3.1-r0`.
+        assert_eq!(
+            effective_package_version("0.3.1-r0", Some("0.3.1~r0-r0.aarch64")),
+            "0.3.1~r0-r0.aarch64"
+        );
+        assert_eq!(
+            effective_package_version("0.3.1-r0", Some("0.3.1-r0.aarch64")),
+            "0.3.1~r0"
+        );
+    }
+
+    #[test]
+    fn an_implied_pin_is_replayed_unless_the_yaml_now_declares_another_exact_version() {
+        let declared = pkg_source_at("0.3.2");
+        // Undeclared: nothing in the yaml to contradict the pin.
+        assert!(implied_pin_replayable(None, "0.3.1-r0"));
+        // Declared and moved on: the old pin must not be replayed.
+        assert!(!implied_pin_replayable(Some(&declared), "0.3.1-r0"));
+        assert!(implied_pin_replayable(Some(&declared), "0.3.2-r0"));
+        // A floating declaration follows the lock.
+        assert!(implied_pin_replayable(
+            Some(&pkg_source_at("*")),
+            "0.3.1-r0"
+        ));
+        assert!(implied_pin_replayable(Some(&git_source()), "0.3.1-r0"));
+    }
+
+    #[test]
+    fn a_lowered_declared_version_is_not_a_downgrade_of_a_skipped_implied_pin() {
+        let pins = vec![("dep".to_string(), entry(Some("0.3.2-r0"), true))];
+        let resolved: HashMap<String, crate::utils::ext_fetch::InstalledPackage> = [(
+            "dep".to_string(),
+            crate::utils::ext_fetch::InstalledPackage {
+                version: "0.3.1-r0".to_string(),
+                ext_name: Some("dep".to_string()),
+                requires_exts: Vec::new(),
+            },
+        )]
+        .into();
+        // The yaml now declares 0.3.1, so the 0.3.2 pin was not replayed and
+        // 0.3.1 is the requested version, not a constraint dragging it back.
+        let declared: HashMap<String, ExtensionSource> =
+            [("dep".to_string(), pkg_source_at("0.3.1"))].into();
+        let (drift, downgrades) = classify_pin_moves(&pins, &resolved, &declared);
+        assert!(drift.is_empty() && downgrades.is_empty());
+
+        // Undeclared: it is a real downgrade of a dependency.
+        let (_, downgrades) = classify_pin_moves(&pins, &resolved, &HashMap::new());
+        assert_eq!(downgrades, ["  dep: 0.3.2-r0 -> 0.3.1-r0"]);
+    }
+
+    #[test]
+    fn a_floating_declaration_follows_the_lock() {
+        assert_eq!(effective_package_version("*", Some("0.3.1-r0")), "0.3.1-r0");
+        assert_eq!(
+            effective_package_version("0.3.*", Some("0.3.1-r0")),
+            "0.3.1-r0"
+        );
+    }
+
+    #[test]
+    fn without_a_lock_pin_the_declared_version_is_requested_in_rpm_form() {
+        assert_eq!(effective_package_version("0.3.2", None), "0.3.2");
+        assert_eq!(effective_package_version("1.0.0-rc.1", None), "1.0.0~rc.1");
+        assert_eq!(effective_package_version("*", None), "*");
+    }
+
+    #[test]
+    fn a_cached_package_definition_whose_lock_pin_is_stale_is_fetched_again() {
+        // Long-lived volume: the installed definition is the old version, so
+        // keeping it would skip the transaction that moves to the new one.
+        assert!(!cached_definition_kept(
+            false,
+            false,
+            false,
+            true,
+            &pkg_source_at("0.3.2"),
+            Some("0.3.1-r0")
+        ));
+        assert!(cached_definition_kept(
+            false,
+            false,
+            false,
+            true,
+            &pkg_source_at("0.3.1"),
+            Some("0.3.1-r0")
+        ));
+    }
+
     #[test]
     fn nothing_is_kept_that_is_not_installed() {
         assert!(!cached_definition_kept(
@@ -1216,6 +1444,36 @@ mod tests {
                 "  versionless",
                 "  wildcard (locked as \"*\", which pins nothing)",
             ]
+        );
+    }
+
+    /// `--locked` must refuse a lock entry the yaml has moved past before the
+    /// transaction runs, not after it has mutated the installroot.
+    #[test]
+    fn unlocked_declared_names_a_lock_pin_the_declared_version_moved_past() {
+        let mut lock = LockFile::new();
+        lock.set_extension_source("t", "bumped", entry(Some("0.3.1-r0"), false));
+        lock.set_extension_source("t", "same", entry(Some("0.3.1-r0"), false));
+        let declared = vec![
+            ("bumped".to_string(), pkg_source_at("0.3.2")),
+            ("same".to_string(), pkg_source_at("0.3.1")),
+        ];
+
+        assert_eq!(
+            unlocked_declared(&declared, &lock, "t"),
+            vec!["  bumped (locked as 0.3.1-r0, but avocado.yaml declares 0.3.2)"]
+        );
+    }
+
+    #[test]
+    fn the_locked_diagnostic_prints_the_declared_version_trimmed() {
+        let mut lock = LockFile::new();
+        lock.set_extension_source("t", "bumped", entry(Some("0.3.1-r0"), false));
+        let declared = vec![("bumped".to_string(), pkg_source_at(" 0.3.2 "))];
+
+        assert_eq!(
+            unlocked_declared(&declared, &lock, "t"),
+            vec!["  bumped (locked as 0.3.1-r0, but avocado.yaml declares 0.3.2)"]
         );
     }
 

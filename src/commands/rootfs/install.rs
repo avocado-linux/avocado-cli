@@ -177,8 +177,8 @@ use crate::utils::{
     config::{ComposedConfig, Config},
     container::{RunConfig, SdkContainer},
     kernel_resolver::{off_kernel_dnf_excludes, resolve_and_pin_kernel_version, ResolveParams},
-    kernel_version::substitute_kernel_version,
-    lockfile::{build_package_spec_with_lock, LockFile, SysrootType},
+    kernel_version::{resolved_package_name, substitute_kernel_version},
+    lockfile::{build_package_spec_with_lock, removed_package_names, LockFile, SysrootType},
     output::{
         print_error, print_info, print_success, print_warning, print_warning_stderr, OutputLevel,
     },
@@ -557,6 +557,7 @@ pub(crate) fn detect_sysroot_package_removals(
     sysroot_type: &SysrootType,
     target: &str,
     lock_file: &LockFile,
+    kernel_version: Option<&str>,
 ) -> Vec<String> {
     let locked_names = lock_file.get_locked_package_names(target, sysroot_type);
 
@@ -564,9 +565,11 @@ pub(crate) fn detect_sysroot_package_removals(
         return Vec::new();
     }
 
-    let mut removed: Vec<String> = locked_names.difference(effective_names).cloned().collect();
-    removed.sort();
-    removed
+    removed_package_names(
+        &locked_names,
+        effective_names.iter().map(String::as_str),
+        kernel_version,
+    )
 }
 
 /// `rm -rf` a sysroot (and its stamp) inside the SDK container.
@@ -1138,6 +1141,12 @@ pub async fn install_sysroot(params: &mut SysrootInstallParams<'_>) -> Result<()
     effective_names.extend(auto_kernel_image_pkg.iter().cloned());
     effective_names.sort();
     effective_names.dedup();
+    // The lock is keyed by the name dnf installed, so the query and the lock
+    // read the declared names after the kernel template is substituted.
+    let lock_names: Vec<String> = effective_names
+        .iter()
+        .map(|n| resolved_package_name(n, resolved_kver.as_deref()))
+        .collect();
     let effective_name_set: HashSet<String> = effective_names.iter().cloned().collect();
 
     // Decide whether this install has to start from an empty sysroot. dnf
@@ -1156,6 +1165,7 @@ pub async fn install_sysroot(params: &mut SysrootInstallParams<'_>) -> Result<()
             &params.sysroot_type,
             params.target,
             params.lock_file,
+            resolved_kver.as_deref(),
         )
     };
 
@@ -1429,7 +1439,7 @@ $DNF_SDK_HOST $DNF_SDK_TARGET_REPO_CONF \
             .container_helper
             .query_installed_packages(
                 &params.sysroot_type,
-                &effective_names,
+                &lock_names,
                 params.container_image,
                 params.target,
                 params.repo_url.map(|s| s.to_string()),
@@ -1448,10 +1458,8 @@ $DNF_SDK_HOST $DNF_SDK_TARGET_REPO_CONF \
         // stamp anyway latches the broken state: every later run reports "up to
         // date" and the user is wedged until they guess --no-stamps.
         let versions_recorded = !installed_versions.is_empty();
-        let unresolved = crate::utils::lockfile::unresolved_declared_names(
-            &effective_names,
-            &installed_versions,
-        );
+        let unresolved =
+            crate::utils::lockfile::unresolved_declared_names(&lock_names, &installed_versions);
         let mut kernel_staging_error: Option<String> = None;
         let install_is_clean = clean_ok;
 
@@ -2424,6 +2432,7 @@ mod tests {
                 &SysrootType::Rootfs,
                 TARGET,
                 &rootfs_lock,
+                None
             )
             .is_empty(),
             "steady-state rootfs must not report removals"
@@ -2447,9 +2456,58 @@ mod tests {
                 &SysrootType::Initramfs,
                 TARGET,
                 &initramfs_lock,
+                None
             )
             .is_empty(),
             "steady-state initramfs must not report removals"
+        );
+    }
+
+    #[test]
+    fn removal_detection_resolves_a_templated_declaration_against_the_locked_name() {
+        let lock = lock_with(
+            &SysrootType::Rootfs,
+            &["avocado-pkg-rootfs", &format!("kernel-module-x-{KVER}")],
+        );
+        let declared = name_set(&[
+            "avocado-pkg-rootfs",
+            "kernel-module-x-{{ avocado.kernel.version }}",
+        ]);
+
+        assert!(detect_sysroot_package_removals(
+            &declared,
+            &SysrootType::Rootfs,
+            TARGET,
+            &lock,
+            Some(KVER),
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn removal_detection_still_flags_a_dropped_package_beside_a_templated_one() {
+        let lock = lock_with(
+            &SysrootType::Initramfs,
+            &[
+                "avocado-pkg-initramfs",
+                "vim",
+                &format!("kernel-module-x-{KVER}"),
+            ],
+        );
+        let declared = name_set(&[
+            "avocado-pkg-initramfs",
+            "kernel-module-x-{{ avocado.kernel.version }}",
+        ]);
+
+        assert_eq!(
+            detect_sysroot_package_removals(
+                &declared,
+                &SysrootType::Initramfs,
+                TARGET,
+                &lock,
+                Some(KVER),
+            ),
+            vec!["vim".to_string()],
         );
     }
 
@@ -2463,7 +2521,7 @@ mod tests {
         let effective = name_set(&["avocado-pkg-rootfs", &format!("kernel-image-{KVER}")]);
 
         assert_eq!(
-            detect_sysroot_package_removals(&effective, &SysrootType::Rootfs, TARGET, &lock),
+            detect_sysroot_package_removals(&effective, &SysrootType::Rootfs, TARGET, &lock, None),
             vec!["vim".to_string()],
         );
     }
@@ -2489,7 +2547,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            detect_sysroot_package_removals(&effective, &SysrootType::Rootfs, TARGET, &lock),
+            detect_sysroot_package_removals(&effective, &SysrootType::Rootfs, TARGET, &lock, None),
             vec![
                 format!("kernel-image-{KVER}"),
                 format!("packagegroup-avocado-rootfs-modules-{KVER}"),
@@ -2504,10 +2562,14 @@ mod tests {
         let lock = LockFile::new();
         let effective = name_set(&["avocado-pkg-rootfs"]);
 
-        assert!(
-            detect_sysroot_package_removals(&effective, &SysrootType::Rootfs, TARGET, &lock)
-                .is_empty()
-        );
+        assert!(detect_sysroot_package_removals(
+            &effective,
+            &SysrootType::Rootfs,
+            TARGET,
+            &lock,
+            None
+        )
+        .is_empty());
     }
 
     /// The empty-lock case above passes for the wrong reason — it early-returns
@@ -2521,7 +2583,7 @@ mod tests {
         // `vim` dropped from config: locked but no longer effective => removed.
         let effective = name_set(&["avocado-pkg-rootfs"]);
         assert_eq!(
-            detect_sysroot_package_removals(&effective, &SysrootType::Rootfs, TARGET, &lock),
+            detect_sysroot_package_removals(&effective, &SysrootType::Rootfs, TARGET, &lock, None),
             vec!["vim".to_string()],
         );
 
@@ -2530,7 +2592,7 @@ mod tests {
         // this arm return `curl` and fail.
         let effective = name_set(&["avocado-pkg-rootfs", "vim", "curl"]);
         assert!(
-            detect_sysroot_package_removals(&effective, &SysrootType::Rootfs, TARGET, &lock)
+            detect_sysroot_package_removals(&effective, &SysrootType::Rootfs, TARGET, &lock, None)
                 .is_empty(),
             "a newly added package must not read as a removal",
         );
