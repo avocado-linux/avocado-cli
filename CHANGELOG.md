@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only an explicit `--targets` is. A wildcard RPM with `--targets` prints a
   warning and publishes as before.
 
+### Fixed
+- **`connect auth login` stops waiting when its link expires.** The browser
+  login used to wait forever after announcing a 5 minute expiry. It now exits
+  non-zero with "login expired after 5 minutes" once that passes. Logging in
+  with `--org` for an organization you are not in now sends the browser an
+  `org_not_member` error, so the login page can say why instead of showing a
+  generic failure.
+
 ## [1.3.0-rc.1] - 2026-12-16
 
 ### Added
@@ -285,12 +293,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key's files, read-only.
 - **A panicking scheduler task fails `build` and `install`.** The run exits
   with an error instead of hanging.
-- **`connect auth login` stops waiting when its link expires.** The browser
-  login used to wait forever after announcing a 5 minute expiry. It now exits
-  non-zero with "login expired after 5 minutes" once that passes. Logging in
-  with `--org` for an organization you are not in now sends the browser an
-  `org_not_member` error, so the login page can say why instead of showing a
-  generic failure.
 - **Signing out of the default Connect profile no longer leaves you signed
   out after signing in again.** `connect auth logout` of the default profile
   makes the first remaining profile by name the default, and says which
