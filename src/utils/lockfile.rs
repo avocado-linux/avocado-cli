@@ -2719,7 +2719,7 @@ pub fn parse_provides_output(output: &str) -> HashMap<String, Vec<String>> {
 /// (`x86_64`, `aarch64`, `noarch`); an all-digit segment such as the `.4` of
 /// `7.88.1-r0.4` is part of the release, so the pin `7.88.1-r0` must not
 /// match it.
-fn config_pin_matches_locked(config_version: &str, locked_version: &str) -> bool {
+pub(crate) fn config_pin_matches_locked(config_version: &str, locked_version: &str) -> bool {
     let version_end = locked_version.find('-').unwrap_or(locked_version.len());
     let release_end = locked_version[version_end..]
         .rfind('.')

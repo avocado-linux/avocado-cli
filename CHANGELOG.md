@@ -25,6 +25,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warning and publishes as before.
 
 ### Fixed
+- **`avocado install` picks up a changed `version:` of a package extension.**
+  The lock entry of a package extension decided the requested version even
+  after `avocado.yaml` declared a different one, so a bump from 0.3.1 to 0.3.2
+  kept installing 0.3.1 until the entry was deleted by hand, and `ext fetch`
+  skipped an installed extension whose lock entry was stale. An exact version
+  that the lock no longer names now resolves from the feed and the lock is
+  re-recorded; a `*` or glob declaration, and a declaration the lock still
+  matches, keep replaying the lock, so a clean reinstall gives the same lock.
+  Other extensions and the distro pin are untouched. `ext fetch --locked` now
+  refuses a stale entry before it runs a transaction.
 - **`connect auth login` stops waiting when its link expires.** The browser
   login used to wait forever after announcing a 5 minute expiry. It now exits
   non-zero with "login expired after 5 minutes" once that passes. Logging in
