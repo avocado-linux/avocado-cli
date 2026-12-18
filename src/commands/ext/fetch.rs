@@ -130,6 +130,10 @@ impl ExtFetchCommand {
         // visible from the start and are never picked up by a later round.
         let visible_at_start: HashSet<String> =
             remote_extensions.iter().map(|(n, _)| n.clone()).collect();
+        // Declarations the `--extension` filter below drops are still declared:
+        // a replayed pin must agree with them.
+        let declared_sources: HashMap<String, ExtensionSource> =
+            remote_extensions.iter().cloned().collect();
 
         if remote_extensions.is_empty() {
             print_info(
@@ -209,10 +213,17 @@ impl ExtFetchCommand {
         // repository. Later rounds probe again below if they reveal package
         // work.
         let first_round_packages = package_source_names(&extensions_to_fetch);
-        let replays_implied_pin = lock_file
-            .implied_extension_sources(&target)
-            .iter()
-            .any(|(name, pin)| !first_round_packages.contains(name) && pin.version.is_some());
+        let replays_implied_pin =
+            lock_file
+                .implied_extension_sources(&target)
+                .iter()
+                .any(|(name, pin)| {
+                    !first_round_packages.contains(name)
+                        && pin
+                            .version
+                            .as_deref()
+                            .is_some_and(|v| implied_pin_replayable(declared_sources.get(name), v))
+                });
         let offline = crate::utils::offline::is_offline();
         let installed_and_kept = |name: &str| {
             extensions_to_fetch
@@ -481,6 +492,9 @@ impl ExtFetchCommand {
                 let Some(version) = pin.version.as_deref() else {
                     continue;
                 };
+                if !implied_pin_replayable(declared_sources.get(&name), version) {
+                    continue;
+                }
                 if self.verbose {
                     print_info(
                         &format!("Pinning locked dependency '{name}' to {version}"),
@@ -843,6 +857,17 @@ fn lock_pin_for_declared<'a>(declared: &str, lock_version: Option<&'a str>) -> O
     config_pin_matches_locked(&rpm, locked).then_some(locked)
 }
 
+/// Whether a lock-recorded implied pin may still be replayed. An extension the
+/// yaml now declares with another exact version no longer has that pin.
+fn implied_pin_replayable(declared: Option<&ExtensionSource>, pin_version: &str) -> bool {
+    match declared {
+        Some(ExtensionSource::Package { version, .. }) => {
+            lock_pin_for_declared(version, Some(pin_version)).is_some()
+        }
+        _ => true,
+    }
+}
+
 /// The version a package-source extension requests from the feed.
 fn effective_package_version(declared: &str, lock_version: Option<&str>) -> String {
     let declared = declared.trim();
@@ -1197,6 +1222,22 @@ mod tests {
             effective_package_version("0.3.1-r0", Some("0.3.1-r0.aarch64")),
             "0.3.1~r0"
         );
+    }
+
+    #[test]
+    fn an_implied_pin_is_replayed_unless_the_yaml_now_declares_another_exact_version() {
+        let declared = pkg_source_at("0.3.2");
+        // Undeclared: nothing in the yaml to contradict the pin.
+        assert!(implied_pin_replayable(None, "0.3.1-r0"));
+        // Declared and moved on: the old pin must not be replayed.
+        assert!(!implied_pin_replayable(Some(&declared), "0.3.1-r0"));
+        assert!(implied_pin_replayable(Some(&declared), "0.3.2-r0"));
+        // A floating declaration follows the lock.
+        assert!(implied_pin_replayable(
+            Some(&pkg_source_at("*")),
+            "0.3.1-r0"
+        ));
+        assert!(implied_pin_replayable(Some(&git_source()), "0.3.1-r0"));
     }
 
     #[test]
