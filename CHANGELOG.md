@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The SBOM lists components an extension ships in
+  `usr/share/avocado/sbom.d`.** An install step can write one or more JSON
+  files (format 1) into that directory of the extension tree, each declaring
+  components with a name, a version and a non-RPM package URL, and
+  `avocado sbom` and `connect upload` report them as packages of the
+  extension's scope, marked with the file that declared them. Up to 16 files of
+  at most 512 KiB and at most 1,000 components are read per extension, and
+  `connect upload` warns when an image's SBOM lists more than 10,000 packages.
+  An invalid file, a file that is or
+  sits below a symbolic link, or a file beyond a limit is skipped with a
+  warning that names it, and the scan still completes. The format has no hash
+  member. See `docs/features/sbom-fragments.md`.
+- **The SBOM warns about an extension that builds content and reports
+  nothing.** When an extension of the configuration has a compile section or an
+  install script, is part of the scan, and its scope holds no RPM package and no
+  fragment component, the SBOM emits a warning that names the extension and the
+  content. A fragment with an empty `components` array records that the
+  extension has nothing to report and silences it. The warning changes neither
+  the document nor the exit status.
 - **Stacks (opt-in): SDK installs shared across projects.** With
   `enabled: true` under `stacks:` in `~/.avocado/config.yaml` (or
   `AVOCADO_STACKS=on`), `sdk install` builds a project's
@@ -81,6 +100,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which ingest rejects after the upload. A `supported_targets`-derived list is not checked;
   only an explicit `--targets` is. A wildcard RPM with `--targets` prints a
   warning and publishes as before.
+
+### Fixed
+- **`connect auth login` stops waiting when its link expires.** The browser
+  login used to wait forever after announcing a 5 minute expiry. It now exits
+  non-zero with "login expired after 5 minutes" once that passes. Logging in
+  with `--org` for an organization you are not in now sends the browser an
+  `org_not_member` error, so the login page can say why instead of showing a
+  generic failure.
 
 ## [1.3.0-rc.1] - 2026-12-16
 
@@ -916,17 +943,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the check off until the lock is refreshed. A hook can still refuse one
   declaration after the early check, since the file lists kinds and not every
   restriction.
-- **SBOM extension scopes carry a stable image id.** (ENG-2199)
+- **SBOM extension scopes carry a stable image id.**
   `ext:<runtime>/<name>` scope elements carry the image id and sha256 from the
   runtime's build manifest, and `rootfs`/`initramfs` carry
   `os_build_id`/`initramfs_build_id` once `runtime var-image` has run.
 - `avocado config schema` prints the avocado.yaml JSON Schema this CLI uses.
-  (ENG-2775)
 - `avocado config validate` checks an avocado.yaml without building: YAML
   parse errors, every schema violation, and the loader's own checks are
   errors, and keys the CLI ignores are warnings. `-c -` reads stdin, and
   `--output json` prints `{ok, errors, warnings}`. It exits 1 when there are
-  errors. (ENG-2775)
+  errors.
 - `avocado connect upload --no-sbom` skips SBOM generation.
 - `avocado connect runtimes list` gains an `SBOM` column: `indexed`,
   `pending`, `failed` or `none`, and `?` against a server that does not report
@@ -959,7 +985,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **`avocado build` and `avocado deploy` now flag when a plain, locally-signed
-  deploy will be rejected.** (ENG-2802) In a Connect project with a signing key
+  deploy will be rejected.** In a Connect project with a signing key
   whose `server_key` differs from that key, `build` bakes a Level-2 anchor that
   trusts the Connect server key for update metadata, so a key-local `deploy` is
   rejected on the device; `build` now warns and points to `--connect-sign` or a
@@ -1021,7 +1047,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hardlinks and special files as saved; before, every file came back owned by
   the user who ran `load`.
 - **A kernel `compile:` section reached through a top-level `kernel:`
-  reference is now marked active.** (ENG-2801) A runtime may set `kernel:` to a
+  reference is now marked active.** A runtime may set `kernel:` to a
   bare string that names an entry in the top-level `kernel:` map, a form the
   config schema blesses. `find_active_compile_sections` read only the inline
   `kernel.compile` mapping, so when `kernel:` was a string the section was never
@@ -1032,7 +1058,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lookup `resolve_runtime_kernel` already uses. The inline mapping form and the
   `packages.<pkg>.compile` form are unchanged.
 - **Cold `avocado install` no longer fails under session-container reuse.**
-  (ENG-2806) #343 let main and ext steps share one per-shape session container.
+  #343 let main and ext steps share one per-shape session container.
   The cold SDK host-package install runs nativesdk post-install scriptlets whose
   `update-alternatives` calls leave the container's own `/usr/bin` coreutils
   symlinks dangling, so a later step that reuses the container fails its
@@ -1042,7 +1068,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shared one; ext, runtime and build steps keep reuse. Setting
   `AVOCADO_NO_SESSION_CONTAINER=1` is no longer needed for a clean cold install.
 - **`avocado update` and `avocado fetch` now route through the avocado-vm.**
-  (ENG-2799) Both start a short-lived SDK container (`update` drops the install
+  Both start a short-lived SDK container (`update` drops the install
   stamps, `fetch` re-fetches repo metadata), but neither command was in the
   VM-routing set, so on macOS the container start went to the local Docker
   socket and failed. For `update` the snapshot pin still advanced and the
@@ -1067,7 +1093,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ids. The query now uses `--dbpath /var/lib/rpm`, the same as the rootfs. Every
   initramfs build id changes once.
 - **`avocado build -r <rt>` works right after a plain `avocado install` on a
-  project with more than one runtime.** (ENG-2791) A plain `install`
+  project with more than one runtime.** A plain `install`
   populated only the per-target extension sysroot. In rc.5 a `build -r <rt>`
   for a project with two or more runtimes then built empty extension images;
   with the package database check above, it stopped on each package extension
@@ -1387,7 +1413,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `install` with nothing changed is a no-op instead of ~26 s of redundant
   transactions. (#260)
 - **`avocado sbom` now emits a `software_Sbom` per runtime and per extension,
-  not only one for the whole device.** (ENG-2219) Connect needs something
+  not only one for the whole device.** Connect needs something
   narrower than "everything on the device" to ingest, and each SBOM now says
   whether it describes what is running or what was built.
 
@@ -2030,7 +2056,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Whether a given document can be published is the operator's call, on a
   document they can read first.
 - **`avocado connect upload` attaches the uploaded runtime's own SBOM to the
-  create-runtime request.** (ENG-2219) The runtime-scoped slice of the same
+  create-runtime request.** The runtime-scoped slice of the same
   document is sent as `runtime.sbom` on `POST .../runtimes`; `RuntimeParams`
   carries no runtime name for a server to scope an unfiltered one by. Its root
   element is named for the runtime rather than the device, and a runtime that
@@ -2040,7 +2066,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Never allowed to fail the upload. Building it is best-effort: any error
   warns and the field is left off, so a server that does not read it yet
-  (ENG-2284) sees today's request unchanged. If the server refuses the call
+  sees today's request unchanged. If the server refuses the call
   in a way that means this body was refused, the upload retries once without
   it — gated on the status, via a new HTTP status error type, rather than on
   message text. That is `400` and `413`, not any 4xx: the likeliest refusal is
