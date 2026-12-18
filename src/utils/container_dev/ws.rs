@@ -1649,9 +1649,13 @@ mod tests {
         roots
             .add(rustls::pki_types::CertificateDer::from(der))
             .expect("the session CA cert is a valid trust anchor");
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("AWS-LC supports the default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         tokio_tungstenite::Connector::Rustls(Arc::new(config))
     }
 
