@@ -2331,10 +2331,10 @@ impl LockFile {
     ///   installer checks them. Those are never repo pins, so no lock entry is
     ///   ever written for them, even if override merging left a stray `version:`
     ///   key alongside.
-    /// - A templated name (`{{ avocado.kernel.version }}`). The installer
-    ///   records the lock under the resolved name dnf installs, while this gate
-    ///   reads the name as declared, so the lookup never matches; such a pin
-    ///   can only be judged by an actual install, not this gate.
+    /// - A templated name (`{{ avocado.kernel.version }}`). The lock is keyed
+    ///   by the resolved name dnf installed, while this gate reads the name as
+    ///   declared, so it skips templated names; such a pin is judged by the
+    ///   install itself.
     pub fn extension_exact_pins_match_lock(
         &self,
         target: &str,
@@ -2378,10 +2378,9 @@ impl LockFile {
             if !is_explicit_version(Some(version)) || version.contains(['*', '?', '[']) {
                 continue;
             }
-            // A templated name is recorded in the lock under its resolved name
-            // (the one dnf installs), while this gate sees the name as the yaml
-            // declares it, so the lookup would miss and reinstall every run.
-            // Leave it to the normal path.
+            // The lock is keyed by the resolved name (the one dnf installs); this
+            // gate sees the name as the yaml declares it, so a templated name is
+            // skipped here and left to the normal path.
             if name.contains("{{") {
                 continue;
             }
@@ -2655,6 +2654,26 @@ pub fn parse_rpm_query_output(output: &str) -> HashMap<String, String> {
     }
 
     result
+}
+
+/// Locked package names that the config no longer declares, sorted.
+///
+/// The lock is keyed by the name dnf installed, so the declared names are
+/// resolved the same way the install line resolves them. Comparing raw yaml
+/// keys would read a `{{ avocado.kernel.version }}` package as removed on every
+/// run after the first and wipe the sysroot.
+pub fn removed_package_names<'a>(
+    locked: &HashSet<String>,
+    declared: impl IntoIterator<Item = &'a str>,
+    kernel_version: Option<&str>,
+) -> Vec<String> {
+    let declared: HashSet<String> = declared
+        .into_iter()
+        .map(|n| crate::utils::kernel_version::resolved_package_name(n, kernel_version))
+        .collect();
+    let mut removed: Vec<String> = locked.difference(&declared).cloned().collect();
+    removed.sort();
+    removed
 }
 
 /// The declared package names the `rpm -q` version map did not resolve: the
@@ -3309,6 +3328,45 @@ wget 1.21-r0.core2_64
             .collect();
         assert_eq!(tokens, ["daemons", "kernel-module-x-6.6.1"]);
         assert!(!cmd.contains("{{"), "{cmd}");
+    }
+
+    fn names(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_locked_resolved_name_is_not_a_removal_for_its_templated_declaration() {
+        let locked = names(&["busybox", "kernel-module-x-6.6.1"]);
+        let declared = ["busybox", "kernel-module-x-{{ avocado.kernel.version }}"];
+        assert!(removed_package_names(&locked, declared, Some("6.6.1")).is_empty());
+    }
+
+    #[test]
+    fn a_package_dropped_from_the_config_is_still_reported_as_removed() {
+        let locked = names(&[
+            "busybox",
+            "gone",
+            "kernel-module-x-6.6.1",
+            "kernel-module-y-6.6.1",
+        ]);
+        let declared = ["busybox", "kernel-module-x-{{ avocado.kernel.version }}"];
+        assert_eq!(
+            removed_package_names(&locked, declared, Some("6.6.1")),
+            ["gone", "kernel-module-y-6.6.1"]
+        );
+    }
+
+    #[test]
+    fn a_runtime_kernel_package_declared_with_the_template_is_not_a_removal() {
+        // The runtime path adds the kernel package to the declared names.
+        let locked = names(&["busybox", "kernel-image-6.6.1"]);
+        let declared = ["busybox", "kernel-image-{{ avocado.kernel.version }}"];
+        assert!(removed_package_names(&locked, declared, Some("6.6.1")).is_empty());
+        // No resolved kernel: the name stays verbatim, as the install does.
+        assert_eq!(
+            removed_package_names(&locked, declared, None),
+            ["kernel-image-6.6.1"]
+        );
     }
 
     #[test]

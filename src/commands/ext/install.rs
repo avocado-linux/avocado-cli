@@ -10,7 +10,9 @@ use crate::utils::kernel_resolver::{
     off_kernel_dnf_excludes, resolve_and_pin_kernel_version, ResolveParams,
 };
 use crate::utils::kernel_version::resolved_package_name;
-use crate::utils::lockfile::{build_package_spec_with_lock, LockFile, SysrootType};
+use crate::utils::lockfile::{
+    build_package_spec_with_lock, removed_package_names, LockFile, SysrootType,
+};
 use crate::utils::output::{
     print_debug, print_error, print_info, print_success, print_warning, OutputLevel,
 };
@@ -1423,8 +1425,8 @@ impl ExtInstallCommand {
         parsed: &serde_yaml::Value,
         extension: &str,
         ext_location: &ExtensionLocation,
-        _config: &Config,
         target: &str,
+        kernel_version: Option<&str>,
         lock_file: &mut LockFile,
     ) -> bool {
         let sysroot = self.extension_sysroot(extension);
@@ -1442,19 +1444,16 @@ impl ExtInstallCommand {
                 .cloned(),
         };
 
-        let config_names: HashSet<String> = ext_config
-            .as_ref()
-            .and_then(|ec| ec.get("packages"))
-            .and_then(|deps| deps.as_mapping())
-            .map(|deps_map| {
-                deps_map
-                    .keys()
-                    .filter_map(|k| k.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let removed: Vec<String> = locked_names.difference(&config_names).cloned().collect();
+        let removed = removed_package_names(
+            &locked_names,
+            ext_config
+                .as_ref()
+                .and_then(|ec| ec.get("packages"))
+                .and_then(|deps| deps.as_mapping())
+                .into_iter()
+                .flat_map(|deps_map| deps_map.keys().filter_map(|k| k.as_str())),
+            kernel_version,
+        );
 
         if removed.is_empty() {
             return false;
@@ -1665,8 +1664,8 @@ impl ExtInstallCommand {
             parsed,
             extension,
             ext_location,
-            config,
             target,
+            resolved_kver.as_deref(),
             lock_file,
         );
 

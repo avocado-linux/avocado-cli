@@ -1,6 +1,5 @@
 use crate::utils::feeds::FeedStage;
 use anyhow::{Context, Result};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,7 +10,9 @@ use crate::utils::kernel_resolver::{
     off_kernel_dnf_excludes, resolve_and_pin_kernel_version, ResolveParams,
 };
 use crate::utils::kernel_version::resolved_package_name;
-use crate::utils::lockfile::{build_package_spec_with_lock, LockFile, SysrootType};
+use crate::utils::lockfile::{
+    build_package_spec_with_lock, removed_package_names, LockFile, SysrootType,
+};
 use crate::utils::output::{
     print_debug, print_error, print_info, print_success, print_warning_above, OutputLevel,
 };
@@ -403,7 +404,7 @@ impl RuntimeInstallCommand {
             .ok()
             .flatten();
 
-        let mut config_names: HashSet<String> = merged_runtime
+        let mut config_names: Vec<String> = merged_runtime
             .as_ref()
             .and_then(|merged| merged.get("packages"))
             .and_then(|deps| deps.as_mapping())
@@ -423,12 +424,19 @@ impl RuntimeInstallCommand {
                     .config
             {
                 if let Some(ref kernel_package) = kernel_config.package {
-                    config_names.insert(kernel_package.clone());
+                    config_names.push(kernel_package.clone());
                 }
             }
         }
 
-        let removed: Vec<String> = locked_names.difference(&config_names).cloned().collect();
+        // The previous install's kernel pin names the packages the lock holds;
+        // the config still carries the `{{ avocado.kernel.version }}` template.
+        let pinned_kver = lock_file.get_kernel_version(target_arch, &sysroot).cloned();
+        let removed = removed_package_names(
+            &locked_names,
+            config_names.iter().map(String::as_str),
+            pinned_kver.as_deref(),
+        );
 
         if removed.is_empty() {
             return Ok(false);

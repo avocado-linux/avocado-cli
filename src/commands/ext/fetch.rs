@@ -1184,6 +1184,22 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_prerelease_is_compared_in_rpm_form() {
+        // `-` in an extension version is a semver pre-release, packaged as
+        // `~`; it is not an RPM release. `0.3.1-r0` therefore names the
+        // pre-release `r0` of 0.3.1, which is not the package the lock holds as
+        // `0.3.1-r0`.
+        assert_eq!(
+            effective_package_version("0.3.1-r0", Some("0.3.1~r0-r0.aarch64")),
+            "0.3.1~r0-r0.aarch64"
+        );
+        assert_eq!(
+            effective_package_version("0.3.1-r0", Some("0.3.1-r0.aarch64")),
+            "0.3.1~r0"
+        );
+    }
+
+    #[test]
     fn a_floating_declaration_follows_the_lock() {
         assert_eq!(effective_package_version("*", Some("0.3.1-r0")), "0.3.1-r0");
         assert_eq!(
