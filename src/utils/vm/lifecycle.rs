@@ -262,6 +262,13 @@ pub async fn start(opts: StartOptions) -> Result<VmStatus> {
         uuid: super::state::instance_id(&paths)?,
     };
 
+    // A stale readiness signal must not match a reused child PID.
+    match std::fs::remove_file(paths.supervisor_pid()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("clearing stale supervisor pidfile"),
+    }
+
     // The CLI is authoritative for the qemu lifecycle on every platform.
     // Avocado.app (when installed) observes via pidfile adoption rather
     // than owning the process — that decoupling keeps the CLI usable on
@@ -296,13 +303,28 @@ pub async fn start(opts: StartOptions) -> Result<VmStatus> {
     // On Windows its docker endpoints are loopback TCP ports rather than
     // Unix sockets (see supervisor.rs).
     let idle_after_secs = resolve_idle_after_secs(&paths);
-    let ssh_port = start_supervisor(
+    let ssh_port = match start_supervisor(
         &paths,
         (ssh_port, infra_ssh_port),
         opts.ssh_port.is_none(),
         |user, infra| spawn_supervisor(&paths, user, qemu_hostfwd_port, infra, idle_after_secs),
     )
-    .await?;
+    .await
+    {
+        Ok(port) => port,
+        Err(err) => {
+            // Without the supervisor the guest is unreachable. Check that
+            // the pidfile still identifies the VM we just launched.
+            if matches!(state::read_pid(&paths), Ok(Some(current)) if current == pid) {
+                if let Err(cleanup) = stop(false).await {
+                    return Err(err).context(format!(
+                        "VM cleanup failed ({cleanup:#}), run `avocado vm stop`"
+                    ));
+                }
+            }
+            return Err(err);
+        }
+    };
 
     // Wait for the guest to become ready — first signal wins (qga vs SSH).
     let signal = super::boot_sync::wait_for_guest_ready(&paths.qga_endpoint(), ssh_port, None)
@@ -1176,7 +1198,7 @@ where
     )
 }
 
-/// Spawns the supervisor and waits for it to listen on both ports. Returns
+/// Spawns the supervisor and waits for it to bind all listeners. Returns
 /// `false` when it exited first, and `true` otherwise, including when it is
 /// merely slow (warned about, since `vm start` carries on).
 async fn spawn_supervisor(
@@ -1246,23 +1268,18 @@ async fn spawn_supervisor(
         .with_context(|| format!("failed to spawn supervisor: {}", exe.display()))?;
     let spawn_pid = child.id().unwrap_or(0);
 
-    // Poll briefly for the supervisor's listeners to come up, which proves the
-    // proxy is ready before boot_sync starts pumping connections through.
-    // The infra port is bound after the user port, so a bind failure there
-    // shows up as an exit after the user port already answered.
+    // A TCP probe can reach an unrelated listener that won the bind
+    // race. The supervisor writes its PID only after every bind succeeds.
+    let pid_file = paths.supervisor_pid();
+    let expected = spawn_pid.to_string();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if tokio::net::TcpStream::connect(("127.0.0.1", user_port))
-            .await
-            .is_ok()
-            && tokio::net::TcpStream::connect(("127.0.0.1", infra_port))
-                .await
-                .is_ok()
-        {
-            return Ok(true);
-        }
+        let ready = std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid == expected);
         if child.try_wait()?.is_some() {
             return Ok(false);
+        }
+        if ready {
+            return Ok(true);
         }
         if std::time::Instant::now() >= deadline {
             // Don't fail the whole boot — log + carry on with whatever
@@ -1271,7 +1288,7 @@ async fn spawn_supervisor(
             // connection error.
             crate::utils::output::print_warning_stderr(
                 &format!(
-                    "hibernation supervisor (pid {spawn_pid}) didn't bind 127.0.0.1:{user_port} within 5s; \
+                    "hibernation supervisor (pid {spawn_pid}) didn't signal readiness within 5s; \
                      proxy may be down. SSH may not work until you restart with `vm stop && vm start`."
                 ),
             );
