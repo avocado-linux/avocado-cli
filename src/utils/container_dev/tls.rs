@@ -28,8 +28,8 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, Ia5String, IsCa, KeyPair,
-    KeyUsagePurpose, SanType,
+    string::Ia5String, BasicConstraints, CertificateParams, CertifiedIssuer, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
 };
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
@@ -97,8 +97,6 @@ impl TlsMaterial {
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der)?;
 
-        // The CA key (chain.ca_key) is dropped here with `chain`: nothing retains
-        // it past leaf signing, so it can never reach a payload (D8).
         Ok(Self {
             ca_cert_pem: chain.ca_cert_pem,
             server_config: Arc::new(server_config),
@@ -175,14 +173,14 @@ pub struct BootstrapPayload {
     pub read_token: String,
 }
 
-/// A freshly generated CA + CA-signed leaf and their keys, held only long enough
-/// to build the server config; the CA key is dropped with this value.
+/// The CA certificate and signed leaf with its key. The issuer and its private
+/// key are dropped before `build` returns (D8).
 struct CertChain {
     leaf_cert: rcgen::Certificate,
     leaf_key: KeyPair,
     ca_cert_pem: String,
-    // The CA key is intentionally NOT a field: it is consumed by `signed_by`
-    // inside `build` and never escapes, so it cannot be retained or serialized.
+    #[cfg(test)]
+    leaf_params: CertificateParams,
 }
 
 impl CertChain {
@@ -199,8 +197,7 @@ impl CertChain {
             DnType::CommonName,
             format!("avocado container-dev CA ({runtime_name})"),
         );
-        let ca_key = KeyPair::generate()?;
-        let ca_cert = ca_params.self_signed(&ca_key)?;
+        let issuer = CertifiedIssuer::self_signed(ca_params, KeyPair::generate()?)?;
 
         let mut leaf_params = CertificateParams::new(Vec::<String>::new())?;
         leaf_params.not_before = not_before;
@@ -237,12 +234,14 @@ impl CertChain {
             .distinguished_name
             .push(DnType::CommonName, runtime_name.to_string());
         let leaf_key = KeyPair::generate()?;
-        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key)?;
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer)?;
 
         Ok(Self {
             leaf_cert,
             leaf_key,
-            ca_cert_pem: ca_cert.pem(),
+            ca_cert_pem: issuer.pem(),
+            #[cfg(test)]
+            leaf_params,
         })
     }
 }
@@ -271,7 +270,7 @@ mod tests {
     #[test]
     fn leaf_carries_the_10_0_2_2_ip_san_and_loopback_and_runtime_name() {
         let chain = CertChain::build(RUNTIME, &[]).expect("cert chain builds");
-        let sans = &chain.leaf_cert.params().subject_alt_names;
+        let sans = &chain.leaf_params.subject_alt_names;
 
         assert!(
             sans.contains(&SanType::IpAddress(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)))),
@@ -298,7 +297,7 @@ mod tests {
         // already in the set, so nothing here failed.
         let chain =
             CertChain::build(RUNTIME, &["192.168.1.50".to_string()]).expect("cert chain builds");
-        let sans = &chain.leaf_cert.params().subject_alt_names;
+        let sans = &chain.leaf_params.subject_alt_names;
 
         assert!(
             sans.contains(&SanType::IpAddress(IpAddr::V4(Ipv4Addr::new(
@@ -315,7 +314,7 @@ mod tests {
         // classification has to be by parse, not by shape.
         let chain =
             CertChain::build(RUNTIME, &["dev-host.lan".to_string()]).expect("cert chain builds");
-        let sans = &chain.leaf_cert.params().subject_alt_names;
+        let sans = &chain.leaf_params.subject_alt_names;
 
         assert!(
             sans.contains(&SanType::DnsName(
@@ -332,7 +331,7 @@ mod tests {
         // and dropping the fixed set would break the VM path outright.
         let chain = CertChain::build(RUNTIME, &["10.0.2.2".to_string(), String::new()])
             .expect("cert chain builds");
-        let sans = &chain.leaf_cert.params().subject_alt_names;
+        let sans = &chain.leaf_params.subject_alt_names;
 
         let vm_host = SanType::IpAddress(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)));
         assert_eq!(
@@ -352,14 +351,14 @@ mod tests {
         let chain = CertChain::build(RUNTIME, &[]).expect("cert chain builds");
         let now = now_unix();
 
-        let leaf_not_before = chain.leaf_cert.params().not_before.unix_timestamp();
+        let leaf_not_before = chain.leaf_params.not_before.unix_timestamp();
         assert!(
             leaf_not_before < now,
             "leaf notBefore ({leaf_not_before}) must be backdated strictly before now ({now}), \
              not set to generation time"
         );
         assert!(
-            chain.leaf_cert.params().not_before < chain.leaf_cert.params().not_after,
+            chain.leaf_params.not_before < chain.leaf_params.not_after,
             "leaf notBefore must precede notAfter"
         );
     }
