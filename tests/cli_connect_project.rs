@@ -1044,11 +1044,19 @@ runtimes:
 // connect ext
 // ---------------------------------------------------------------------------
 
-const RPM_BYTES: &[u8] = b"rpm-payload-bytes";
+/// A real RPM providing `avocado-target(*)`: publish reads the header before any request,
+/// so arbitrary bytes are refused. Built once so every use sees the same bytes.
+static RPM_BYTES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let mut package = rpm::PackageBuilder::new("e", "1.0.0", "MIT", "noarch", "test");
+    package.provides(rpm::Dependency::any("avocado-target(*)"));
+    let mut bytes = Vec::new();
+    package.build().unwrap().write(&mut bytes).unwrap();
+    bytes
+});
 
 fn write_rpm(env: &Env, file: &str) -> String {
     let p = env.proj.join(file);
-    std::fs::write(&p, RPM_BYTES).unwrap();
+    std::fs::write(&p, &*RPM_BYTES).unwrap();
     file.to_string()
 }
 
@@ -1117,7 +1125,7 @@ fn ext_publish_reserves_uploads_and_confirms_with_parsed_rpm_identity() {
             "version": "1.2.3-rc1",
             "release": "r4",
             "arch": "noarch",
-            "sha256": sha_hex(RPM_BYTES),
+            "sha256": sha_hex(&RPM_BYTES),
             "size_bytes": RPM_BYTES.len(),
             "target_release": "r1",
             "target_channel": "stable",
@@ -1125,7 +1133,7 @@ fn ext_publish_reserves_uploads_and_confirms_with_parsed_rpm_identity() {
         })
     );
     // The RPM bytes go straight to staging, without the Connect bearer token.
-    assert_eq!(reqs[1].body, RPM_BYTES);
+    assert_eq!(reqs[1].body, *RPM_BYTES);
     assert_eq!(reqs[1].header("authorization"), None);
     bearer(&reqs[2], "tok-env");
     let all = out.all();
