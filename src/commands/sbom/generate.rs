@@ -239,6 +239,20 @@ impl Scope {
     }
 }
 
+/// Packages an image SBOM can hold before an indexer may refuse the whole
+/// image, rpm packages and fragment components alike.
+const MAX_IMAGE_PACKAGES: usize = 10_000;
+
+/// Warning for an image document holding more than `MAX_IMAGE_PACKAGES`.
+fn oversized_image_warning(artifact_name: &str, image_id: &str, count: usize) -> Option<String> {
+    (count > MAX_IMAGE_PACKAGES).then(|| {
+        format!(
+            "The SBOM of image {artifact_name} ({image_id}) lists {count} packages. An image \
+             with more than {MAX_IMAGE_PACKAGES} packages may be rejected when indexed."
+        )
+    })
+}
+
 /// Readable cause for a skip reason from the scan.
 fn fragment_skip_cause(reason: &str) -> &str {
     match reason {
@@ -1634,6 +1648,9 @@ impl SbomCommand {
                         .count()
                 })
                 .unwrap_or(0);
+            if let Some(warning) = oversized_image_warning(artifact_name, image_id, package_count) {
+                warn(&warning);
+            }
             fragments.push(Fragment {
                 image_id: image_id.to_string(),
                 artifact_name: artifact_name.to_string(),
@@ -6116,6 +6133,55 @@ extensions:
                 &format!("{}{next}", frag("ext:dev/avocado-ext-dev", "x.json", FULL)),
                 1,
             )
+        }
+
+        /// Upload warnings for a Jetson scan whose dev extension holds
+        /// `extra` more rpm packages than its one.
+        fn upload_warnings_with(extra: usize) -> (usize, Vec<String>) {
+            let next = "##SCOPE\text:dev/avocado-ext-sshd-dev";
+            let rows: String = (0..extra)
+                .map(|i| rpm(&format!("bulk{i}"), 10_000 + i as u64))
+                .collect();
+            let dump = jetson_dump("dev").replacen(next, &format!("{rows}{next}"), 1);
+            let scopes = cmd(false).parse_scopes(&dump);
+            let mut warnings = Vec::new();
+            let fragments = cmd(false).build_fragments(
+                &scopes,
+                &jetson_manifest(),
+                "jetson",
+                None,
+                "dev",
+                &mut |w| warnings.push(w.to_string()),
+            );
+            let dev = fragments.iter().find(|f| f.image_id == DEV).unwrap();
+            (dev.package_count, warnings)
+        }
+
+        #[test]
+        fn an_image_of_exactly_10000_packages_gets_no_size_warning() {
+            let (count, warnings) = upload_warnings_with(9_999);
+            assert_eq!(count, 10_000);
+            assert!(
+                !warnings.iter().any(|w| w.contains("may be rejected")),
+                "{warnings:?}"
+            );
+        }
+
+        #[test]
+        fn an_image_of_10001_packages_is_warned_about_naming_the_count() {
+            let (count, warnings) = upload_warnings_with(10_000);
+            assert_eq!(count, 10_001);
+            let sized: Vec<&String> = warnings
+                .iter()
+                .filter(|w| w.contains("may be rejected"))
+                .collect();
+            assert_eq!(sized.len(), 1, "{warnings:?}");
+            assert!(
+                sized[0].contains("avocado-ext-dev")
+                    && sized[0].contains(DEV)
+                    && sized[0].contains("10001 packages"),
+                "{sized:?}"
+            );
         }
 
         #[test]
