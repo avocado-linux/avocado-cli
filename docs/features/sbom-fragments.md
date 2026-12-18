@@ -54,6 +54,8 @@ Components of one scope that share a package URL are reported once, taking the f
 
 - At most 16 files are read per extension, in file name order.
 - A file larger than 512 KiB is ignored.
+- At most 1,000 components are read per extension. A file whose components would take the extension past that is ignored whole; files after it are still read. A component whose package URL an earlier file already reported does not count again.
+- `connect upload` warns when one image's SBOM lists more than 10,000 packages, RPM packages and components together, since an image that large may be rejected when indexed. The upload still goes ahead.
 
 ## Why there is no hash member
 
@@ -71,7 +73,7 @@ An extension that builds content but ships no RPM packages gets a warning (see b
 
 Warnings never change the document or the exit status, and the scan always completes.
 
-- **A file is refused.** The whole file is skipped and nothing from it is reported. The warning names the scope and the file, and gives the cause: not valid JSON, `format` missing or not 1, a component that breaks the rules above (it names the component index), an `rpm` package URL, a file name with other characters, a file larger than 512 KiB, a file that is or sits below a symbolic link, or a file beyond the limit of 16 files (it names the first file not read). One bad component in a file refuses all of its components.
+- **A file is refused.** The whole file is skipped and nothing from it is reported. The warning names the scope and the file, and gives the cause: not valid JSON, `format` missing or not 1, a component that breaks the rules above (it names the component index), an `rpm` package URL, a file name with other characters, a file larger than 512 KiB, a file whose components would take the extension past 1,000, a file that is or sits below a symbolic link, or a file beyond the limit of 16 files (it names the first file not read). One bad component in a file refuses all of its components.
 - **An extension builds content and reports nothing.** When an extension of the configuration has a compile section or an install script, is part of the scan, and its scope holds no RPM package and no fragment, the warning names the extension and the content and points at `usr/share/avocado/sbom.d`. An extension the scan does not hold is not flagged.
 
 `avocado sbom` prints warnings to stderr as `[WARN]` lines, keeping stdout for the document. `connect upload` prints them above its progress output, and under `--json` it also emits a `warning` event on its event stream, so a consumer that reads only the stream sees them. The per-image documents that `connect upload` sends hold the same fragment components as `avocado sbom` for the same scan.

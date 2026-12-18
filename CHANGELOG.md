@@ -14,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   components with a name, a version and a non-RPM package URL, and
   `avocado sbom` and `connect upload` report them as packages of the
   extension's scope, marked with the file that declared them. Up to 16 files of
-  at most 512 KiB are read per extension. An invalid file, a file that is or
+  at most 512 KiB and at most 1,000 components are read per extension, and
+  `connect upload` warns when an image's SBOM lists more than 10,000 packages.
+  An invalid file, a file that is or
   sits below a symbolic link, or a file beyond a limit is skipped with a
   warning that names it, and the scan still completes. The format has no hash
   member. See `docs/features/sbom-fragments.md`.
