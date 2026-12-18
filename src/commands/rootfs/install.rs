@@ -177,7 +177,7 @@ use crate::utils::{
     config::{ComposedConfig, Config},
     container::{RunConfig, SdkContainer},
     kernel_resolver::{off_kernel_dnf_excludes, resolve_and_pin_kernel_version, ResolveParams},
-    kernel_version::{resolved_package_name, substitute_kernel_version},
+    kernel_version::resolved_package_name,
     lockfile::{build_package_spec_with_lock, removed_package_names, LockFile, SysrootType},
     output::{
         print_error, print_info, print_success, print_warning, print_warning_stderr, OutputLevel,
@@ -1024,17 +1024,6 @@ pub async fn install_sysroot(params: &mut SysrootInstallParams<'_>) -> Result<()
         (kver, excludes)
     };
 
-    // Build package specs for all configured packages. When we have a
-    // resolved kernel version, substitute any `{{ avocado.kernel.version }}`
-    // templates in package keys so BSP yamls can produce fully-versioned
-    // kernel-family names without silent rewriting.
-    let resolve_name = |name: &str| -> String {
-        match resolved_kver.as_deref() {
-            Some(kver) => substitute_kernel_version(name, kver),
-            None => name.to_string(),
-        }
-    };
-
     // When the default meta-package is in the effective list and a kernel is
     // pinned, auto-append the matching per-kernel module packagegroup so
     // transitive module pulls land on the pinned kernel's modules instead of
@@ -1250,7 +1239,7 @@ pub async fn install_sysroot(params: &mut SysrootInstallParams<'_>) -> Result<()
             params.lock_file,
             params.target,
             &params.sysroot_type,
-            &resolve_name(default_pkg),
+            &resolved_package_name(default_pkg, resolved_kver.as_deref()),
             "*",
         )]
     } else {
@@ -1262,7 +1251,7 @@ pub async fn install_sysroot(params: &mut SysrootInstallParams<'_>) -> Result<()
                     params.lock_file,
                     params.target,
                     &params.sysroot_type,
-                    &resolve_name(name),
+                    &resolved_package_name(name, resolved_kver.as_deref()),
                     ver,
                 )
             })
@@ -1345,7 +1334,12 @@ pub async fn install_sysroot(params: &mut SysrootInstallParams<'_>) -> Result<()
     let mut pinned: Vec<String> = packages
         .iter()
         .filter(|(_, version)| is_explicit_version(version.as_str()))
-        .map(|(name, _)| format!("--exclude={}", resolve_name(name)))
+        .map(|(name, _)| {
+            format!(
+                "--exclude={}",
+                resolved_package_name(name, resolved_kver.as_deref())
+            )
+        })
         .collect();
     pinned.sort();
     sync_excludes.extend(pinned);
