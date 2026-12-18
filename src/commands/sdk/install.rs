@@ -3226,7 +3226,13 @@ fn target_sysroot_removals(
         .flat_map(|deps| deps.keys().cloned())
         .chain(std::iter::once(base_pkg.to_string()))
         .collect();
-    detect_sysroot_package_removals(&effective, &SysrootType::TargetSysroot, target, lock_file)
+    detect_sysroot_package_removals(
+        &effective,
+        &SysrootType::TargetSysroot,
+        target,
+        lock_file,
+        None,
+    )
 }
 
 #[cfg(test)]

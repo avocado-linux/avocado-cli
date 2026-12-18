@@ -8,25 +8,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **The SBOM lists components an extension ships in
-  `usr/share/avocado/sbom.d`.** An install step can write one or more JSON
-  files (format 1) into that directory of the extension tree, each declaring
-  components with a name, a version and a non-RPM package URL, and
-  `avocado sbom` and `connect upload` report them as packages of the
-  extension's scope, marked with the file that declared them. Up to 16 files of
-  at most 512 KiB and at most 1,000 components are read per extension, and
-  `connect upload` warns when an image's SBOM lists more than 10,000 packages.
-  An invalid file, a file that is or
-  sits below a symbolic link, or a file beyond a limit is skipped with a
-  warning that names it, and the scan still completes. The format has no hash
-  member. See `docs/features/sbom-fragments.md`.
-- **The SBOM warns about an extension that builds content and reports
-  nothing.** When an extension of the configuration has a compile section or an
-  install script, is part of the scan, and its scope holds no RPM package and no
-  fragment component, the SBOM emits a warning that names the extension and the
-  content. A fragment with an empty `components` array records that the
-  extension has nothing to report and silences it. The warning changes neither
-  the document nor the exit status.
 - **Stacks (opt-in): SDK installs shared across projects.** With
   `enabled: true` under `stacks:` in `~/.avocado/config.yaml` (or
   `AVOCADO_STACKS=on`), `sdk install` builds a project's
@@ -84,6 +65,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reuses the old layer. A feed re-indexed while `sdk install` runs makes that
   install commit nothing shared. See docs/layer-sharing.md.
 
+## [1.3.0] - 2026-12-18
+
+### Added
+- **The SBOM lists components an extension ships in
+  `usr/share/avocado/sbom.d`.** An install step can write one or more JSON
+  files (format 1) into that directory of the extension tree, each declaring
+  components with a name, a version and a non-RPM package URL, and
+  `avocado sbom` and `connect upload` report them as packages of the
+  extension's scope, marked with the file that declared them. Up to 16 files of
+  at most 512 KiB and at most 1,000 components are read per extension, and
+  `connect upload` warns when an image's SBOM lists more than 10,000 packages.
+  An invalid file, a file that is or
+  sits below a symbolic link, or a file beyond a limit is skipped with a
+  warning that names it, and the scan still completes. The format has no hash
+  member. See `docs/features/sbom-fragments.md`.
+- **The SBOM warns about an extension that builds content and reports
+  nothing.** When an extension of the configuration has a compile section or an
+  install script, is part of the scan, and its scope holds no RPM package and no
+  fragment component, the SBOM emits a warning that names the extension and the
+  content. A fragment with an empty `components` array records that the
+  extension has nothing to report and silences it. The warning changes neither
+  the document nor the exit status.
+
 ### Changed
 - **`connect ext publish` checks `--targets` against the RPM before any
   request.** The feed routes a package by the `avocado-target(<machine>)`
@@ -102,6 +106,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warning and publishes as before.
 
 ### Fixed
+- **A package extension declared with a release, such as `0.3.1-r0`, keeps
+  replaying the lock entry that holds it.** An `-rN` suffix in `avocado.yaml`
+  is read as a semver pre-release, which never matched a lock entry
+  `0.3.1-r0` or `0.3.1-r0.<arch>`, so an unchanged project was judged stale.
+  A declaration now also matches when it equals the locked version and release.
+  Versions such as `1.0.0-rc.1` keep their pre-release reading. When a
+  declaration still does not match, the `--locked` message names the form the
+  CLI requests and says to declare the version without the release, and that an
+  epoch in a declaration never matches the lock. Offline, an installed
+  extension whose declared version moved past the lock is still kept, and the
+  fetch now prints a warning saying the declared version was not applied.
+- **The lock now names a package whose name carries the kernel version.**
+  An extension, runtime, rootfs or initramfs package declared with
+  `{{ avocado.kernel.version }}` in its name was installed under the resolved
+  name but looked up in the installed-package query under the template. The
+  query split it into junk
+  tokens that match nothing, so the package got no entry in `avocado.lock`
+  while its siblings did. The query now uses the resolved name, so the lock
+  records such a package with its version and repo, and the removed-package
+  check compares the resolved names, so the package is not read as removed on
+  the next run.
+- **`avocado install` picks up a changed `version:` of a package extension.**
+  The lock entry of a package extension decided the requested version even
+  after `avocado.yaml` declared a different one, so a bump from 0.3.1 to 0.3.2
+  kept installing 0.3.1 until the entry was deleted by hand, and `ext fetch`
+  skipped an installed extension whose lock entry was stale. Only an exact
+  version is re-resolved when the yaml changes: it now resolves from the feed
+  and the lock is re-recorded. A `*` or a glob such as `0.3.*` keeps following
+  the lock, as does a declaration the lock still matches, so a clean reinstall
+  gives the same lock. Offline mode keeps an installed extension as it is,
+  without refreshing the lock. Other extensions and the distro pin are
+  untouched. A pinned dependency the yaml now declares at another exact
+  version is no longer replayed from the lock. `ext fetch --locked` now refuses
+  a stale entry before it runs a transaction.
 - **`connect auth login` stops waiting when its link expires.** The browser
   login used to wait forever after announcing a 5 minute expiry. It now exits
   non-zero with "login expired after 5 minutes" once that passes. Logging in
@@ -2354,6 +2392,7 @@ are made now, in the RC, precisely so 1.0.0 can commit to the contract above.
 - **`ext-paths.json`.** Extension path mounts are now derived from config; the
   sidecar file is no longer written or read.
 
+[1.3.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.3.0
 [1.3.0-rc.1]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.3.0-rc.1
 [1.2.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.2.0
 [1.1.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.1.0
