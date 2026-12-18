@@ -1987,10 +1987,13 @@ impl SbomCommand {
             // what. That placement is the entire reason this is one document
             // rather than five. An extension is no longer a root once its
             // runtime carries it, so listing only the roots here would leave
-            // the runtime's `contains` pointing outside the collection.
+            // the runtime's `contains` pointing outside the collection. Fragment
+            // components belong here for the same reason: an image document has
+            // no other collection to reach them through.
             "element": emitted
                 .values()
                 .cloned()
+                .chain(emitted_components.iter().map(|k| component_ids[k].clone()))
                 .chain(scope_ids.iter().map(|(_, id)| id.clone()))
                 .collect::<Vec<_>>(),
         });
@@ -5986,21 +5989,43 @@ extensions:
             assert!(contained.contains(&comp), "{contained:?}");
             // The rpm zlib of the same scope is in the same relationship.
             assert_eq!(contained.len(), 2, "{contained:?}");
-            // Both are named in the extension's own software_Sbom.
-            let sbom = graph(&doc)
+            let elements = |sbom: &serde_json::Value| -> Vec<String> {
+                sbom["element"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect()
+            };
+            let sboms: Vec<&serde_json::Value> = graph(&doc)
                 .iter()
-                .find(|e| {
-                    e["type"] == "software_Sbom"
-                        && e["name"].as_str().unwrap().contains("extension ext:dev/a")
-                })
-                .unwrap();
-            let elements: Vec<&str> = sbom["element"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap())
+                .filter(|e| e["type"] == "software_Sbom")
                 .collect();
-            assert!(elements.contains(&comp), "{elements:?}");
+            // Named in the extension's own software_Sbom.
+            let ext = sboms
+                .iter()
+                .find(|e| e["name"].as_str().unwrap().contains("extension ext:dev/a"))
+                .unwrap();
+            assert!(elements(ext).contains(&comp.to_string()));
+            // And in the device software_Sbom, the first one in the graph.
+            assert!(sboms[0]["name"].as_str().unwrap().contains("device SBOM"));
+            let device = elements(sboms[0]);
+            assert!(device.contains(&comp.to_string()), "{device:?}");
+
+            // An image document has one software_Sbom, so its components are
+            // reachable through that collection or not at all.
+            let scopes = cmd(false).parse_scopes(&jetson_with_component());
+            let fragments = upload(&scopes);
+            let dev = fragments.iter().find(|f| f.image_id == DEV).unwrap();
+            let image: serde_json::Value = serde_json::from_slice(&dev.bytes).unwrap();
+            let image_sboms: Vec<&serde_json::Value> = graph(&image)
+                .iter()
+                .filter(|e| e["type"] == "software_Sbom")
+                .collect();
+            assert_eq!(image_sboms.len(), 1);
+            let image_comp = id_of(by_purl(&image, ZLIB)).to_string();
+            let held = elements(image_sboms[0]);
+            assert!(held.contains(&image_comp), "{held:?}");
         }
 
         #[test]
