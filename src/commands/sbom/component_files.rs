@@ -106,6 +106,10 @@ fn shown(s: &str) -> String {
 const MAX_FILES: usize = 16;
 /// Component files larger than this many bytes are ignored.
 const MAX_FILE_BYTES: usize = 524288;
+/// Maximum number of components read from one scope. The byte limits above
+/// still let short entries declare far more, and each component becomes a
+/// package of every document holding the scope.
+const MAX_COMPONENTS: usize = 1000;
 
 /// Merge the raw component files of one scope. Returns the components, the
 /// warnings (without the scope name) and the number of files that parsed.
@@ -132,12 +136,22 @@ pub fn merge_scope_component_files(
         }
         match parse_component_file(name, bytes) {
             Ok(list) => {
-                parsed += 1;
+                let mut fresh: Vec<Component> = Vec::new();
+                let mut in_file = std::collections::HashSet::new();
                 for c in list {
-                    if seen.insert(c.purl.clone()) {
-                        components.push(c);
+                    if !seen.contains(&c.purl) && in_file.insert(c.purl.clone()) {
+                        fresh.push(c);
                     }
                 }
+                if components.len() + fresh.len() > MAX_COMPONENTS {
+                    warnings.push(format!(
+                        "{name}: ignored, it would take the extension past {MAX_COMPONENTS} components"
+                    ));
+                    continue;
+                }
+                parsed += 1;
+                seen.extend(fresh.iter().map(|c| c.purl.clone()));
+                components.extend(fresh);
             }
             Err(e) => warnings.push(format!("{e}: file ignored")),
         }
@@ -400,6 +414,76 @@ mod tests {
             let files = vec![f("a.json", br#"{"format":1,"components":[]}"#.to_vec())];
             let (c, w, n) = merge_scope_component_files(&files);
             assert_eq!((c.len(), w.len(), n), (0, 0, 1));
+        }
+
+        fn many(prefix: &str, n: usize) -> Vec<u8> {
+            let purls: Vec<String> = (0..n).map(|i| format!("pkg:npm/{prefix}{i}")).collect();
+            let refs: Vec<&str> = purls.iter().map(String::as_str).collect();
+            frag(&refs)
+        }
+
+        #[test]
+        fn merge_components_exactly_at_the_cap_are_all_read() {
+            let files = vec![
+                f("a.json", many("a", 600)),
+                f("b.json", many("b", MAX_COMPONENTS - 600)),
+            ];
+            let (c, w, n) = merge_scope_component_files(&files);
+            assert_eq!((c.len(), w.len(), n), (MAX_COMPONENTS, 0, 2));
+        }
+
+        #[test]
+        fn merge_file_taking_the_extension_one_past_the_cap_is_skipped_whole() {
+            let files = vec![
+                f("a.json", many("a", 600)),
+                f("b.json", many("b", MAX_COMPONENTS - 600 + 1)),
+            ];
+            let (c, w, n) = merge_scope_component_files(&files);
+            assert_eq!((c.len(), n), (600, 1));
+            assert!(c.iter().all(|c| c.source_file == "a.json"));
+            assert_eq!(w.len(), 1);
+            assert!(
+                w[0].starts_with("b.json: ignored") && w[0].contains("1000 components"),
+                "{w:?}"
+            );
+        }
+
+        #[test]
+        fn merge_files_crossing_the_cap_in_sequence_skip_only_the_crossing_ones() {
+            let files = vec![
+                f("a.json", many("a", 900)),
+                f("b.json", many("b", 200)),
+                f("c.json", many("c", 100)),
+                f("d.json", many("d", 1)),
+            ];
+            let (c, w, n) = merge_scope_component_files(&files);
+            // a fits, b would cross and is skipped, c fills to the cap, d crosses.
+            assert_eq!((c.len(), n), (MAX_COMPONENTS, 2));
+            assert_eq!(w.len(), 2, "{w:?}");
+            assert!(
+                w[0].starts_with("b.json:") && w[1].starts_with("d.json:"),
+                "{w:?}"
+            );
+        }
+
+        #[test]
+        fn merge_empty_file_at_the_cap_is_still_counted() {
+            let files = vec![
+                f("a.json", many("a", MAX_COMPONENTS)),
+                f("b.json", br#"{"format":1,"components":[]}"#.to_vec()),
+            ];
+            let (c, w, n) = merge_scope_component_files(&files);
+            assert_eq!((c.len(), w.len(), n), (MAX_COMPONENTS, 0, 2));
+        }
+
+        #[test]
+        fn merge_duplicates_do_not_count_toward_the_cap() {
+            let files = vec![
+                f("a.json", many("a", MAX_COMPONENTS)),
+                f("b.json", many("a", 10)),
+            ];
+            let (c, w, n) = merge_scope_component_files(&files);
+            assert_eq!((c.len(), w.len(), n), (MAX_COMPONENTS, 0, 2));
         }
 
         #[test]
