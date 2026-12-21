@@ -115,7 +115,7 @@ bollard = "0.21"
 # Process liveness and termination for the `avocado vm` lifecycle on Windows,
 # where there is no kill(2). Already in the dependency graph via tokio.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Console",
     "Win32_System_IO",
