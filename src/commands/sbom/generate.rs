@@ -18,6 +18,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::component_files;
+use super::empty_scopes;
 use crate::utils::config::{ComposedConfig, Config};
 use crate::utils::container::{RunConfig, SdkContainer};
 use crate::utils::ext_deps::DependencyGraph;
@@ -196,6 +198,73 @@ pub(crate) struct Scope {
     /// not the rootfs. Carried so `seeding_warnings` can say which dependency a
     /// failed subtraction was measured against.
     seed: Option<Seed>,
+    /// Components the extension declares in its component files. Never
+    /// subject to seed subtraction and never counted by `seeding_warnings`.
+    components: Vec<component_files::Component>,
+    /// Component files that parsed.
+    fragment_files: usize,
+    /// Warnings for component files that were refused or ignored, each
+    /// starting with the scope name.
+    fragment_warnings: Vec<String>,
+}
+
+impl Scope {
+    /// RPM packages the scope reports, after seed subtraction.
+    pub(crate) fn rpm_package_count(&self) -> usize {
+        self.packages.len()
+    }
+
+    /// Whether the scope reports anything the documents carry: an rpm
+    /// package or a component.
+    fn has_content(&self) -> bool {
+        !self.packages.is_empty() || !self.components.is_empty()
+    }
+
+    pub(crate) fn component_count(&self) -> usize {
+        self.components.len()
+    }
+
+    pub(crate) fn fragment_file_count(&self) -> usize {
+        self.fragment_files
+    }
+
+    pub(crate) fn fragment_warnings(&self) -> &[String] {
+        &self.fragment_warnings
+    }
+
+    /// The extension of an `ext:<runtime>/<name>` or `ext:<name>` scope.
+    pub(crate) fn extension_name(&self) -> Option<&str> {
+        let rest = self.name.strip_prefix("ext:")?;
+        Some(rest.rsplit_once('/').map_or(rest, |(_, name)| name))
+    }
+}
+
+/// Packages an image SBOM can hold before an indexer may refuse the whole
+/// image, rpm packages and fragment components alike.
+const MAX_IMAGE_PACKAGES: usize = 10_000;
+
+/// Warning for an image document holding more than `MAX_IMAGE_PACKAGES`.
+fn oversized_image_warning(artifact_name: &str, image_id: &str, count: usize) -> Option<String> {
+    (count > MAX_IMAGE_PACKAGES).then(|| {
+        format!(
+            "The SBOM of image {artifact_name} ({image_id}) lists {count} packages. An image \
+             with more than {MAX_IMAGE_PACKAGES} packages may be rejected when indexed."
+        )
+    })
+}
+
+/// Readable cause for a skip reason from the scan.
+fn fragment_skip_cause(reason: &str) -> &str {
+    match reason {
+        "symlink" => "is or is below a symbolic link",
+        "too_large" => "is larger than 512 KiB",
+        "bad_name" => {
+            "has a name with characters other than letters, digits, dot, dash and underscore"
+        }
+        "over_limit" => "is beyond the limit of 16 files",
+        "undecodable" => "could not be decoded",
+        other => other,
+    }
 }
 
 /// What an extension's declared `depends_on` resolved to in the scan.
@@ -366,7 +435,7 @@ fn groups<'a>(scopes: &[&'a Scope]) -> Vec<(Group<'a>, Vec<&'a Scope>)> {
         let Some(runtime) = scope.name.strip_prefix("runtime:") else {
             continue;
         };
-        if scope.packages.is_empty() {
+        if !scope.has_content() {
             continue;
         }
         // Same predicate `connect upload` filters with, so the attached
@@ -382,7 +451,7 @@ fn groups<'a>(scopes: &[&'a Scope]) -> Vec<(Group<'a>, Vec<&'a Scope>)> {
     for scope in scopes {
         // `includes:<n>` is a remote extension, not a project include.
         if (scope.name.starts_with("ext:") || scope.name.starts_with("includes:"))
-            && !scope.packages.is_empty()
+            && scope.has_content()
         {
             out.push((Group::Extension(&scope.name), vec![scope]));
         }
@@ -1045,6 +1114,8 @@ impl SbomCommand {
         // is read here, before the container round trip that dumps the
         // databases it is applied to.
         let dependencies = extension_dependencies_of(&composed, &target, warn);
+        // Likewise a property of the config: which extensions build content.
+        let built_content = empty_scopes::built_content_of(&composed, &target);
 
         let output = sysroot_scan::run_discovery(
             config,
@@ -1103,7 +1174,19 @@ impl SbomCommand {
             warn(&warning);
         }
 
-        if scopes.iter().all(|s| s.packages.is_empty()) {
+        // Component files that were refused or ignored, and extensions that
+        // build content but report none. Never fatal: they cost the reader a
+        // component, not the inventory.
+        for warning in scopes.iter().flat_map(|s| s.fragment_warnings()) {
+            warn(warning);
+        }
+        for warning in empty_scopes::empty_scope_warnings(&scopes, &built_content) {
+            warn(&warning);
+        }
+
+        // Components count: an extension that reports only components is a
+        // scan with content, not an empty project.
+        if !scopes.iter().any(|s| s.has_content()) {
             anyhow::bail!(
                 "No installed package was found in any sysroot for target '{target}'. Run \
                  `avocado install` first, and note that this command reads the state volume of \
@@ -1372,6 +1455,20 @@ impl SbomCommand {
 
                     packages.retain(|p| own_tids.contains(p.installtid.trim()));
                 }
+                let (components, merge_warnings, fragment_files) =
+                    component_files::merge_scope_component_files(&d.fragments);
+                let fragment_warnings = d
+                    .fragment_skips
+                    .iter()
+                    .map(|(file, reason)| {
+                        format!("{}: {file} {}", d.scope, fragment_skip_cause(reason))
+                    })
+                    .chain(
+                        merge_warnings
+                            .into_iter()
+                            .map(|w| format!("{}: {w}", d.scope)),
+                    )
+                    .collect();
                 Scope {
                     name: d.scope,
                     root: d.root,
@@ -1379,6 +1476,9 @@ impl SbomCommand {
                     failed: d.failed,
                     unreadable,
                     seed,
+                    components,
+                    fragment_files,
+                    fragment_warnings,
                 }
             })
             .collect()
@@ -1423,6 +1523,17 @@ impl SbomCommand {
                 let header = present(&pkg.sha256).unwrap_or_default();
                 lines.push(format!(
                     "{}\t{name}\t{epoch}\t{version}\t{release}\t{arch}\t{header}",
+                    scope.name
+                ));
+            }
+        }
+        // Only a scan that has components gains lines, so every other scan
+        // keeps the namespace it always had.
+        for scope in scopes {
+            for c in &scope.components {
+                let (purl, name, version, license, supplier, homepage, file) = component_key(c);
+                lines.push(format!(
+                    "{}\tcomponent\t{purl}\t{name}\t{version}\t{license}\t{supplier}\t{homepage}\t{file}",
                     scope.name
                 ));
             }
@@ -1474,7 +1585,7 @@ impl SbomCommand {
 
         let mut by_image: BTreeMap<&str, Vec<&Scope>> = BTreeMap::new();
         let mut unmapped: Vec<&str> = Vec::new();
-        for scope in scopes.iter().filter(|s| !s.packages.is_empty()) {
+        for scope in scopes.iter().filter(|s| s.has_content()) {
             if !in_runtime(&scope.name, runtime) && !scope.name.starts_with("includes:") {
                 continue;
             }
@@ -1537,6 +1648,9 @@ impl SbomCommand {
                         .count()
                 })
                 .unwrap_or(0);
+            if let Some(warning) = oversized_image_warning(artifact_name, image_id, package_count) {
+                warn(&warning);
+            }
             fragments.push(Fragment {
                 image_id: image_id.to_string(),
                 artifact_name: artifact_name.to_string(),
@@ -1654,6 +1768,28 @@ impl SbomCommand {
             };
             id_of.insert(key.clone(), id);
         }
+        // Components get ids of their own under `/component/`, so one that
+        // shares a name or package URL with an rpm package is a separate
+        // element. Keyed on everything that is emitted, so the same component
+        // in two scopes is one element and two different ones never merge.
+        let mut first_component: BTreeMap<ComponentKey, &component_files::Component> =
+            BTreeMap::new();
+        for c in scopes.iter().flat_map(|s| &s.components) {
+            first_component.entry(component_key(c)).or_insert(c);
+        }
+        let mut component_ids: BTreeMap<ComponentKey, String> = BTreeMap::new();
+        let mut component_id_set = BTreeSet::new();
+        for (key, c) in &first_component {
+            let base_id = format!("{ns}/component/{}", slug_id(&c.purl));
+            let mut id = base_id.clone();
+            let mut ordinal = 2;
+            while !component_id_set.insert(id.clone()) {
+                id = format!("{base_id}-{ordinal}");
+                ordinal += 1;
+            }
+            component_ids.insert(key.clone(), id);
+        }
+        let mut emitted_components: BTreeSet<ComponentKey> = BTreeSet::new();
         let mut licenses: BTreeMap<String, String> = BTreeMap::new();
         let mut suppliers: BTreeMap<String, String> = BTreeMap::new();
         let mut scope_ids: Vec<(String, String)> = Vec::new();
@@ -1682,7 +1818,7 @@ impl SbomCommand {
         // `includes:etc` exists and contains nothing describes a directory as
         // if it were a shipped artifact. The human summary still lists them, so
         // "scanned and empty" stays visible where it belongs.
-        for scope in scopes.iter().filter(|s| !s.packages.is_empty()) {
+        for scope in scopes.iter().filter(|s| s.has_content()) {
             let scope_id = format!("{ns}/scope/{}", slug_id(&scope.name));
             let mut scope_element = serde_json::json!({
                 "type": "software_Package",
@@ -1739,6 +1875,22 @@ impl SbomCommand {
                     );
                     id
                 });
+                members.push(id.clone());
+            }
+            for c in &scope.components {
+                let key = component_key(c);
+                let id = &component_ids[&key];
+                if emitted_components.insert(key) {
+                    emit_component(
+                        &mut graph,
+                        &ns,
+                        &creation_id,
+                        id,
+                        c,
+                        &mut licenses,
+                        &mut suppliers,
+                    );
+                }
                 members.push(id.clone());
             }
             members.sort();
@@ -1852,10 +2004,13 @@ impl SbomCommand {
             // what. That placement is the entire reason this is one document
             // rather than five. An extension is no longer a root once its
             // runtime carries it, so listing only the roots here would leave
-            // the runtime's `contains` pointing outside the collection.
+            // the runtime's `contains` pointing outside the collection. Fragment
+            // components belong here for the same reason: an image document has
+            // no other collection to reach them through.
             "element": emitted
                 .values()
                 .cloned()
+                .chain(emitted_components.iter().map(|k| component_ids[k].clone()))
                 .chain(scope_ids.iter().map(|(_, id)| id.clone()))
                 .collect::<Vec<_>>(),
         });
@@ -1979,6 +2134,9 @@ impl SbomCommand {
                         element_ids.insert(id.clone());
                     }
                 }
+                for c in &scope.components {
+                    element_ids.insert(component_ids[&component_key(c)].clone());
+                }
             }
 
             let mut root_ids: Vec<String> = members
@@ -2038,7 +2196,16 @@ impl SbomCommand {
             "include_sdk": self.include_sdk,
             "scopes": scopes
                 .iter()
-                .map(|s| serde_json::json!({ "name": s.name, "packages": s.packages.len() }))
+                .map(|s| {
+                    let mut entry =
+                        serde_json::json!({ "name": s.name, "packages": s.packages.len() });
+                    // Only a scope that has components gains the key, so a
+                    // scan without them summarises as it always did.
+                    if !s.components.is_empty() {
+                        entry["components"] = s.components.len().into();
+                    }
+                    entry
+                })
                 .collect::<Vec<_>>(),
         })
     }
@@ -2067,7 +2234,16 @@ impl SbomCommand {
         }
 
         for scope in scopes {
-            println!("{:<40} {:>6}", scope.name, scope.packages.len());
+            if scope.components.is_empty() {
+                println!("{:<40} {:>6}", scope.name, scope.packages.len());
+            } else {
+                println!(
+                    "{:<40} {:>6}  (+{} component(s))",
+                    scope.name,
+                    scope.packages.len(),
+                    scope.components.len()
+                );
+            }
         }
         if occurrences > distinct {
             print_info(
@@ -2116,6 +2292,20 @@ impl SbomCommand {
             );
         }
     }
+}
+
+type ComponentKey = (String, String, String, String, String, String, String);
+
+fn component_key(c: &component_files::Component) -> ComponentKey {
+    (
+        c.purl.clone(),
+        c.name.clone(),
+        c.version.clone(),
+        c.license.clone().unwrap_or_default(),
+        c.supplier.clone().unwrap_or_default(),
+        c.homepage.clone().unwrap_or_default(),
+        c.source_file.clone(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2176,32 +2366,96 @@ fn emit_package(
         );
     }
     if let Some(packager) = present(&pkg.packager) {
-        // The map is the record of what has been emitted; a miss is the only
-        // signal needed. Scanning the graph for the id instead would be a
-        // second source of truth, and quadratic in the package count.
-        let sup_id = match suppliers.get(packager) {
-            Some(id) => id.clone(),
-            None => {
-                // `/supplier/`, not `/agent/`: the tool's own agent is at
-                // `{ns}/agent/avocado`, and `slug_id("avocado")` is `avocado`
-                // unchanged, so a package whose PACKAGER is that bare string
-                // would land two different Agents on one spdxId.
-                let id = format!("{ns}/supplier/{}", slug_id(packager));
-                suppliers.insert(packager.to_string(), id.clone());
-                graph.push(serde_json::json!({
-                    "type": "Agent", "spdxId": id,
-                    "name": packager, "creationInfo": creation_id,
-                }));
-                id
-            }
-        };
+        let sup_id = supplier_agent(graph, ns, creation_id, packager, suppliers);
         obj.insert("suppliedBy".into(), sup_id.into());
     }
     graph.push(element);
 
+    declared_license(graph, ns, creation_id, id, &pkg.license, licenses);
+}
+
+/// The Agent element for `packager`, pushed on first use.
+fn supplier_agent(
+    graph: &mut Vec<serde_json::Value>,
+    ns: &str,
+    creation_id: &str,
+    packager: &str,
+    suppliers: &mut BTreeMap<String, String>,
+) -> String {
+    // The map is the record of what has been emitted; a miss is the only
+    // signal needed. Scanning the graph for the id instead would be a
+    // second source of truth, and quadratic in the package count.
+    match suppliers.get(packager) {
+        Some(id) => id.clone(),
+        None => {
+            // `/supplier/`, not `/agent/`: the tool's own agent is at
+            // `{ns}/agent/avocado`, and `slug_id("avocado")` is `avocado`
+            // unchanged, so a package whose PACKAGER is that bare string
+            // would land two different Agents on one spdxId.
+            let id = format!("{ns}/supplier/{}", slug_id(packager));
+            suppliers.insert(packager.to_string(), id.clone());
+            graph.push(serde_json::json!({
+                "type": "Agent", "spdxId": id,
+                "name": packager, "creationInfo": creation_id,
+            }));
+            id
+        }
+    }
+}
+
+/// A component an extension declares in a component file, as a package of
+/// its scope. It carries no verification value and no rpm package URL:
+/// Connect reads a sha256 in a package's verification list as an rpm header
+/// digest and keys on it, and an rpm purl as an rpm database row.
+fn emit_component(
+    graph: &mut Vec<serde_json::Value>,
+    ns: &str,
+    creation_id: &str,
+    id: &str,
+    component: &component_files::Component,
+    licenses: &mut BTreeMap<String, String>,
+    suppliers: &mut BTreeMap<String, String>,
+) {
+    let mut element = serde_json::json!({
+        "type": "software_Package",
+        "spdxId": id,
+        "creationInfo": creation_id,
+        "name": component.name,
+        "software_packageVersion": component.version,
+        "software_primaryPurpose": "install",
+        "software_packageUrl": component.purl,
+        "comment": format!("declared by SBOM fragment {}", component.source_file),
+    });
+    let obj = element.as_object_mut().expect("json! built an object");
+    if let Some(url) = component.homepage.as_deref().and_then(present) {
+        obj.insert("software_homePage".into(), url.into());
+    }
+    if let Some(supplier) = component.supplier.as_deref().and_then(present) {
+        let sup_id = supplier_agent(graph, ns, creation_id, supplier, suppliers);
+        obj.insert("suppliedBy".into(), sup_id.into());
+    }
+    graph.push(element);
+
+    // An absent license is no claim at all, where an rpm row with an unset
+    // tag asserts NOASSERTION.
+    if let Some(license) = component.license.as_deref().and_then(present) {
+        declared_license(graph, ns, creation_id, id, license, licenses);
+    }
+}
+
+/// The `hasDeclaredLicense` relationship from `id`, with the shared license
+/// element for `raw` pushed on first use.
+fn declared_license(
+    graph: &mut Vec<serde_json::Value>,
+    ns: &str,
+    creation_id: &str,
+    id: &str,
+    raw: &str,
+    licenses: &mut BTreeMap<String, String>,
+) {
     // Licenses are shared elements referenced by id rather than repeated: 273
     // packages draw on 31 distinct expressions on a real project.
-    let expr = spdx_license(&pkg.license);
+    let expr = spdx_license(raw);
     let lic_id = match licenses.get(&expr) {
         Some(id) => id.clone(),
         None => {
@@ -5422,5 +5676,641 @@ extensions:
             v
         };
         assert_eq!(strip_image_props(without), strip_image_props(with));
+    }
+
+    mod fragment_scope {
+        use super::*;
+
+        fn b64(s: &str) -> String {
+            BASE64_STANDARD.encode(s)
+        }
+
+        fn frag(scope: &str, file: &str, body: &str) -> String {
+            format!("##FRAGMENT\t{scope}\t{file}\t{}\n", b64(body))
+        }
+
+        fn skip(scope: &str, file: &str, reason: &str) -> String {
+            format!("##FRAGMENT_SKIP\t{scope}\t{file}\t{reason}\n")
+        }
+
+        fn comp(name: &str) -> String {
+            format!(
+                r#"{{"format":1,"components":[{{"name":"{name}","version":"1","purl":"pkg:generic/{name}@1"}}]}}"#
+            )
+        }
+
+        fn scope<'a>(scopes: &'a [Scope], name: &str) -> &'a Scope {
+            scopes
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("no scope {name}"))
+        }
+
+        fn rpm(name: &str, tid: u64) -> String {
+            row_full(name, "1.0", "r0", "cortexa57", "MIT", "(none)", tid)
+        }
+
+        #[test]
+        fn dump_without_fragment_records_leaves_scopes_empty() {
+            let dump = format!(
+                "##SCOPE\trootfs\t/rootfs\n{}##SCOPE\text:dev/a\t/a\n{}",
+                rpm("libc6", 1000),
+                rpm("x", 2000)
+            );
+            for s in cmd(false).parse_scopes(&dump) {
+                assert_eq!(s.component_count(), 0, "{}", s.name);
+                assert_eq!(s.fragment_file_count(), 0);
+                assert!(s.fragment_warnings().is_empty());
+            }
+        }
+
+        #[test]
+        fn components_and_file_count_are_filled_and_rpm_count_excludes_them() {
+            let dump = format!(
+                "##SCOPE\text:dev/a\t/a\n{}{}{}",
+                rpm("x", 2000),
+                frag(
+                    "ext:dev/a",
+                    "one.json",
+                    &comp("c1").replace(
+                        "]}",
+                        ",{\"name\":\"c3\",\"version\":\"1\",\"purl\":\"pkg:generic/c3@1\"}]}"
+                    )
+                ),
+                frag("ext:dev/a", "two.json", &comp("c2")),
+            );
+            let scopes = cmd(false).parse_scopes(&dump);
+            let a = scope(&scopes, "ext:dev/a");
+            assert_eq!(a.rpm_package_count(), 1);
+            assert_eq!(a.component_count(), 3);
+            assert_eq!(a.fragment_file_count(), 2);
+            assert!(a.fragment_warnings().is_empty());
+        }
+
+        #[test]
+        fn app_extension_keeps_own_components_while_rpm_rows_are_subtracted() {
+            let rootfs = rpm("libc6", 1000);
+            let dump = format!(
+                "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+                 ##SCOPE\text:dev/base\t/b\n{rootfs}{}{}\
+                 ##SCOPE\text:dev/app\t/p\n{rootfs}{}{}{}",
+                rpm("cuda", 2000),
+                frag("ext:dev/base", "base.json", &comp("basec")),
+                rpm("cuda", 2000),
+                rpm("myapp", 3000),
+                frag("ext:dev/app", "app.json", &comp("appc")),
+            );
+            let scopes = cmd(false).parse_scopes_with(&dump, &deps(&[("app", &["base"])]));
+            let app = scope(&scopes, "ext:dev/app");
+            let base = scope(&scopes, "ext:dev/base");
+            assert_eq!(ext_names(&scopes, "ext:dev/app"), vec!["myapp"]);
+            assert_eq!(app.rpm_package_count(), 1);
+            assert_eq!(app.components.len(), 1);
+            assert_eq!(app.components[0].name, "appc");
+            assert_eq!(base.components.len(), 1);
+            assert_eq!(base.components[0].name, "basec");
+        }
+
+        #[test]
+        fn seeding_warnings_count_rpm_rows_only() {
+            // Two rootfs rows arm the "as many as the rootfs" check; the
+            // extension has one rpm row and three components.
+            let rootfs = format!("{}{}", rpm("libc6", 1000), rpm("zlib", 1000));
+            let dump = format!(
+                "##SCOPE\trootfs\t/rootfs\n{rootfs}\
+                 ##SCOPE\text:dev/app\t/p\n{rootfs}{}{}",
+                rpm("myapp", 3000),
+                ["a", "b", "c"]
+                    .iter()
+                    .map(|n| frag("ext:dev/app", &format!("{n}.json"), &comp(n)))
+                    .collect::<String>(),
+            );
+            let scopes = cmd(false).parse_scopes(&dump);
+            assert_eq!(scope(&scopes, "ext:dev/app").component_count(), 3);
+            assert_eq!(seeding_warnings(&scopes), Vec::<String>::new());
+        }
+
+        #[test]
+        fn each_skip_reason_yields_a_warning_with_its_cause() {
+            let cases = [
+                ("symlink", "is or is below a symbolic link"),
+                ("too_large", "is larger than 512 KiB"),
+                (
+                    "bad_name",
+                    "has a name with characters other than letters, digits, dot, dash and underscore",
+                ),
+                ("over_limit", "is beyond the limit of 16 files"),
+                ("undecodable", "could not be decoded"),
+            ];
+            for (reason, cause) in cases {
+                let dump = format!(
+                    "##SCOPE\text:dev/a\t/a\n{}",
+                    skip("ext:dev/a", "f.json", reason)
+                );
+                let scopes = cmd(false).parse_scopes(&dump);
+                assert_eq!(
+                    scope(&scopes, "ext:dev/a").fragment_warnings(),
+                    [format!("ext:dev/a: f.json {cause}")],
+                    "{reason}"
+                );
+            }
+        }
+
+        #[test]
+        fn undecodable_fragment_record_warns() {
+            let dump = "##SCOPE\text:dev/a\t/a\n##FRAGMENT\text:dev/a\tf.json\t!!!\n";
+            let scopes = cmd(false).parse_scopes(dump);
+            assert_eq!(
+                scope(&scopes, "ext:dev/a").fragment_warnings(),
+                ["ext:dev/a: f.json could not be decoded"]
+            );
+        }
+
+        #[test]
+        fn invalid_file_warns_with_scope_and_text_and_does_not_fail() {
+            let dump = format!(
+                "##SCOPE\text:dev/a\t/a\n{}{}",
+                frag("ext:dev/a", "bad.json", "{not json"),
+                frag("ext:dev/a", "good.json", &comp("ok")),
+            );
+            let scopes = cmd(false).parse_scopes(&dump);
+            let a = scope(&scopes, "ext:dev/a");
+            assert_eq!(a.component_count(), 1);
+            assert_eq!(a.fragment_file_count(), 1);
+            assert_eq!(a.fragment_warnings().len(), 1);
+            let w = &a.fragment_warnings()[0];
+            assert!(w.starts_with("ext:dev/a: bad.json: not valid JSON"), "{w}");
+        }
+
+        #[test]
+        fn extension_name_for_both_scope_forms_and_others() {
+            let dump = "##SCOPE\text:dev/a\t/a\n##SCOPE\text:b\t/b\n\
+                        ##SCOPE\trootfs\t/rootfs\n##SCOPE\truntime:dev\t/r\n";
+            let scopes = cmd(false).parse_scopes(dump);
+            assert_eq!(scope(&scopes, "ext:dev/a").extension_name(), Some("a"));
+            assert_eq!(scope(&scopes, "ext:b").extension_name(), Some("b"));
+            assert_eq!(scope(&scopes, "rootfs").extension_name(), None);
+            assert_eq!(scope(&scopes, "runtime:dev").extension_name(), None);
+        }
+
+        #[test]
+        fn both_scope_forms_as_distinct_trees_each_carry_their_copy() {
+            let dump = format!(
+                "##SCOPE\text:dev/a\t/a\n{}##SCOPE\text:a\t/legacy/a\n{}",
+                frag("ext:dev/a", "f.json", &comp("c")),
+                frag("ext:a", "f.json", &comp("c")),
+            );
+            let scopes = cmd(false).parse_scopes(&dump);
+            assert_eq!(scope(&scopes, "ext:dev/a").component_count(), 1);
+            assert_eq!(scope(&scopes, "ext:a").component_count(), 1);
+        }
+    }
+
+    mod fragment_document {
+        use super::*;
+
+        fn frag(scope: &str, file: &str, body: &str) -> String {
+            format!(
+                "##FRAGMENT\t{scope}\t{file}\t{}\n",
+                BASE64_STANDARD.encode(body)
+            )
+        }
+
+        const FULL: &str = r#"{"format":1,"components":[{"name":"zlib","version":"1.3.1","purl":"pkg:generic/zlib@1.3.1","license":"Zlib","supplier":"Acme Corp","homepage":"https://zlib.net"}]}"#;
+        const MINIMAL: &str = r#"{"format":1,"components":[{"name":"tiny","version":"2","purl":"pkg:cargo/tiny@2"}]}"#;
+        const ZLIB: &str = "pkg:generic/zlib@1.3.1";
+
+        fn rpm(name: &str, tid: u64) -> String {
+            row_full(name, "1.0", "r0", "cortexa57", "MIT", "(none)", tid)
+        }
+
+        /// A rootfs, a runtime and one extension holding an rpm `zlib` plus
+        /// whatever `extra` records the caller appends.
+        fn dump_with(extra: &str) -> String {
+            format!(
+                "##SCOPE\trootfs\t/rootfs\n{}##SCOPE\truntime:dev\t/r\n{}\
+                 ##SCOPE\text:dev/a\t/a\n{}{extra}",
+                rpm("libc6", 1000),
+                rpm("avocado-runtime", 2000),
+                rpm("zlib", 3000),
+            )
+        }
+
+        fn graph(doc: &serde_json::Value) -> &Vec<serde_json::Value> {
+            doc["@graph"].as_array().unwrap()
+        }
+
+        fn build(scopes: &[Scope]) -> serde_json::Value {
+            cmd(false).build_document(scopes, "qemuarm64", None, None, None)
+        }
+
+        fn doc_for(extra: &str) -> serde_json::Value {
+            build(&cmd(false).parse_scopes(&dump_with(extra)))
+        }
+
+        fn by_purl<'a>(doc: &'a serde_json::Value, purl: &str) -> &'a serde_json::Value {
+            graph(doc)
+                .iter()
+                .find(|e| e["software_packageUrl"] == purl)
+                .unwrap_or_else(|| panic!("no package {purl}"))
+        }
+
+        fn id_of(e: &serde_json::Value) -> &str {
+            e["spdxId"].as_str().unwrap()
+        }
+
+        fn scope_element<'a>(doc: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+            graph(doc)
+                .iter()
+                .find(|e| e["type"] == "software_Package" && e["name"] == name)
+                .unwrap_or_else(|| panic!("no scope {name}"))
+        }
+
+        fn relationship_to<'a>(doc: &'a serde_json::Value, from: &str, kind: &str) -> Vec<&'a str> {
+            graph(doc)
+                .iter()
+                .filter(|e| {
+                    e["type"] == "Relationship"
+                        && e["from"] == from
+                        && e["relationshipType"] == kind
+                })
+                .flat_map(|e| e["to"].as_array().unwrap())
+                .map(|v| v.as_str().unwrap())
+                .collect()
+        }
+
+        /// The document with its one clock-driven field masked, so two builds
+        /// compare byte for byte.
+        fn masked(v: &serde_json::Value) -> String {
+            let created = v["@graph"][0]["created"].as_str().unwrap().to_string();
+            serde_json::to_string(v).unwrap().replace(&created, "T")
+        }
+
+        #[test]
+        fn a_component_carries_no_verification_value_and_no_rpm_purl() {
+            let doc = doc_for(&frag("ext:dev/a", "x.json", FULL));
+            let comp = by_purl(&doc, ZLIB);
+            assert!(comp.get("verifiedUsing").is_none(), "{comp}");
+            assert!(!comp["software_packageUrl"]
+                .as_str()
+                .unwrap()
+                .starts_with("pkg:rpm"));
+            // No element other than an rpm row holds an rpm purl, and every
+            // verification value in the document belongs to an rpm row.
+            for e in graph(&doc) {
+                let rpm_purl = e["software_packageUrl"]
+                    .as_str()
+                    .is_some_and(|p| p.starts_with("pkg:rpm/"));
+                if e["comment"]
+                    .as_str()
+                    .is_some_and(|c| c.starts_with("declared by SBOM fragment"))
+                {
+                    assert!(!rpm_purl && e.get("verifiedUsing").is_none(), "{e}");
+                }
+            }
+            // The rpm package of the same scope still has both.
+            let rpm_zlib = graph(&doc)
+                .iter()
+                .find(|e| {
+                    e["software_packageUrl"]
+                        .as_str()
+                        .is_some_and(|p| p.starts_with("pkg:rpm/") && p.contains("zlib"))
+                })
+                .unwrap();
+            assert!(rpm_zlib.get("verifiedUsing").is_some());
+        }
+
+        #[test]
+        fn a_component_comment_names_its_file() {
+            let doc = doc_for(&format!(
+                "{}{}",
+                frag("ext:dev/a", "one.json", FULL),
+                frag("ext:dev/a", "two.json", MINIMAL)
+            ));
+            assert_eq!(
+                by_purl(&doc, ZLIB)["comment"],
+                "declared by SBOM fragment one.json"
+            );
+            assert_eq!(
+                by_purl(&doc, "pkg:cargo/tiny@2")["comment"],
+                "declared by SBOM fragment two.json"
+            );
+        }
+
+        #[test]
+        fn a_component_is_contained_like_an_rpm_package_of_the_scope() {
+            let doc = doc_for(&frag("ext:dev/a", "x.json", FULL));
+            let scope = id_of(scope_element(&doc, "ext:dev/a")).to_string();
+            let contained = relationship_to(&doc, &scope, "contains");
+            let comp = id_of(by_purl(&doc, ZLIB));
+            assert!(contained.contains(&comp), "{contained:?}");
+            // The rpm zlib of the same scope is in the same relationship.
+            assert_eq!(contained.len(), 2, "{contained:?}");
+            let elements = |sbom: &serde_json::Value| -> Vec<String> {
+                sbom["element"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect()
+            };
+            let sboms: Vec<&serde_json::Value> = graph(&doc)
+                .iter()
+                .filter(|e| e["type"] == "software_Sbom")
+                .collect();
+            // Named in the extension's own software_Sbom.
+            let ext = sboms
+                .iter()
+                .find(|e| e["name"].as_str().unwrap().contains("extension ext:dev/a"))
+                .unwrap();
+            assert!(elements(ext).contains(&comp.to_string()));
+            // And in the device software_Sbom, the first one in the graph.
+            assert!(sboms[0]["name"].as_str().unwrap().contains("device SBOM"));
+            let device = elements(sboms[0]);
+            assert!(device.contains(&comp.to_string()), "{device:?}");
+
+            // An image document has one software_Sbom, so its components are
+            // reachable through that collection or not at all.
+            let scopes = cmd(false).parse_scopes(&jetson_with_component());
+            let fragments = upload(&scopes);
+            let dev = fragments.iter().find(|f| f.image_id == DEV).unwrap();
+            let image: serde_json::Value = serde_json::from_slice(&dev.bytes).unwrap();
+            let image_sboms: Vec<&serde_json::Value> = graph(&image)
+                .iter()
+                .filter(|e| e["type"] == "software_Sbom")
+                .collect();
+            assert_eq!(image_sboms.len(), 1);
+            let image_comp = id_of(by_purl(&image, ZLIB)).to_string();
+            let held = elements(image_sboms[0]);
+            assert!(held.contains(&image_comp), "{held:?}");
+        }
+
+        #[test]
+        fn a_component_sharing_a_name_with_an_rpm_package_is_its_own_element() {
+            let doc = doc_for(&frag("ext:dev/a", "x.json", FULL));
+            let named: Vec<&serde_json::Value> = graph(&doc)
+                .iter()
+                .filter(|e| {
+                    e["type"] == "software_Package"
+                        && e["name"] == "zlib"
+                        && e.get("software_packageUrl").is_some()
+                })
+                .collect();
+            assert_eq!(named.len(), 2, "{named:?}");
+            assert_ne!(id_of(named[0]), id_of(named[1]));
+            let rpm_count = named
+                .iter()
+                .filter(|e| {
+                    e["software_packageUrl"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("pkg:rpm/")
+                })
+                .count();
+            assert_eq!(rpm_count, 1);
+        }
+
+        #[test]
+        fn license_supplier_and_homepage_are_carried_when_given() {
+            let doc = doc_for(&frag("ext:dev/a", "x.json", FULL));
+            let comp = by_purl(&doc, ZLIB);
+            assert_eq!(comp["software_packageVersion"], "1.3.1");
+            assert_eq!(comp["software_homePage"], "https://zlib.net");
+            let sup = graph(&doc)
+                .iter()
+                .find(|e| e["spdxId"] == comp["suppliedBy"])
+                .unwrap();
+            assert_eq!(sup["type"], "Agent");
+            assert_eq!(sup["name"], "Acme Corp");
+            let lic = relationship_to(&doc, id_of(comp), "hasDeclaredLicense");
+            assert_eq!(lic.len(), 1);
+            let lic = graph(&doc).iter().find(|e| e["spdxId"] == lic[0]).unwrap();
+            assert_eq!(lic["simplelicensing_licenseExpression"], "Zlib");
+        }
+
+        #[test]
+        fn a_minimal_component_has_no_license_supplier_or_homepage() {
+            let doc = doc_for(&frag("ext:dev/a", "x.json", MINIMAL));
+            let comp = by_purl(&doc, "pkg:cargo/tiny@2");
+            assert_eq!(comp["name"], "tiny");
+            assert_eq!(comp["software_packageVersion"], "2");
+            assert!(comp.get("suppliedBy").is_none());
+            assert!(comp.get("software_homePage").is_none());
+            assert!(relationship_to(&doc, id_of(comp), "hasDeclaredLicense").is_empty());
+        }
+
+        #[test]
+        fn a_scope_holding_only_components_is_in_the_document() {
+            let dump = format!(
+                "##SCOPE\trootfs\t/rootfs\n{}##SCOPE\text:dev/only\t/o\n{}",
+                rpm("libc6", 1000),
+                frag("ext:dev/only", "x.json", MINIMAL)
+            );
+            let doc = build(&cmd(false).parse_scopes(&dump));
+            let scope = id_of(scope_element(&doc, "ext:dev/only")).to_string();
+            assert_eq!(
+                relationship_to(&doc, &scope, "contains"),
+                vec![id_of(by_purl(&doc, "pkg:cargo/tiny@2"))]
+            );
+        }
+
+        fn upload(scopes: &[Scope]) -> Vec<Fragment> {
+            cmd(false).build_fragments(
+                scopes,
+                &jetson_manifest(),
+                "jetson",
+                None,
+                "dev",
+                &mut |_| {},
+            )
+        }
+
+        fn jetson_with_component() -> String {
+            // A scope's fragment records follow its rows, as the script prints them.
+            let next = "##SCOPE\text:dev/avocado-ext-sshd-dev";
+            jetson_dump("dev").replacen(
+                next,
+                &format!("{}{next}", frag("ext:dev/avocado-ext-dev", "x.json", FULL)),
+                1,
+            )
+        }
+
+        /// Upload warnings for a Jetson scan whose dev extension holds
+        /// `extra` more rpm packages than its one.
+        fn upload_warnings_with(extra: usize) -> (usize, Vec<String>) {
+            let next = "##SCOPE\text:dev/avocado-ext-sshd-dev";
+            let rows: String = (0..extra)
+                .map(|i| rpm(&format!("bulk{i}"), 10_000 + i as u64))
+                .collect();
+            let dump = jetson_dump("dev").replacen(next, &format!("{rows}{next}"), 1);
+            let scopes = cmd(false).parse_scopes(&dump);
+            let mut warnings = Vec::new();
+            let fragments = cmd(false).build_fragments(
+                &scopes,
+                &jetson_manifest(),
+                "jetson",
+                None,
+                "dev",
+                &mut |w| warnings.push(w.to_string()),
+            );
+            let dev = fragments.iter().find(|f| f.image_id == DEV).unwrap();
+            (dev.package_count, warnings)
+        }
+
+        #[test]
+        fn an_image_of_exactly_10000_packages_gets_no_size_warning() {
+            let (count, warnings) = upload_warnings_with(9_999);
+            assert_eq!(count, 10_000);
+            assert!(
+                !warnings.iter().any(|w| w.contains("may be rejected")),
+                "{warnings:?}"
+            );
+        }
+
+        #[test]
+        fn an_image_of_10001_packages_is_warned_about_naming_the_count() {
+            let (count, warnings) = upload_warnings_with(10_000);
+            assert_eq!(count, 10_001);
+            let sized: Vec<&String> = warnings
+                .iter()
+                .filter(|w| w.contains("may be rejected"))
+                .collect();
+            assert_eq!(sized.len(), 1, "{warnings:?}");
+            assert!(
+                sized[0].contains("avocado-ext-dev")
+                    && sized[0].contains(DEV)
+                    && sized[0].contains("10001 packages"),
+                "{sized:?}"
+            );
+        }
+
+        #[test]
+        fn upload_documents_include_the_components_of_their_image() {
+            let scopes = cmd(false).parse_scopes(&jetson_with_component());
+            let fragments = upload(&scopes);
+            let holders: Vec<&str> = fragments
+                .iter()
+                .filter(|f| purls(f).contains(ZLIB))
+                .map(|f| f.image_id.as_str())
+                .collect();
+            assert_eq!(holders, vec![DEV]);
+            let dev = fragments.iter().find(|f| f.image_id == DEV).unwrap();
+            let doc: serde_json::Value = serde_json::from_slice(&dev.bytes).unwrap();
+            let comp = by_purl(&doc, ZLIB);
+            assert!(comp.get("verifiedUsing").is_none());
+            assert_eq!(comp["comment"], "declared by SBOM fragment x.json");
+            let scope = id_of(scope_element(&doc, "ext:dev/avocado-ext-dev")).to_string();
+            assert!(relationship_to(&doc, &scope, "contains").contains(&id_of(comp)));
+        }
+
+        #[test]
+        fn an_extension_with_only_components_still_gets_an_upload_document() {
+            let mut scopes = cmd(false).parse_scopes(&jetson_with_component());
+            scopes
+                .iter_mut()
+                .filter(|s| s.name == "ext:dev/avocado-ext-dev")
+                .for_each(|s| s.packages.clear());
+            let fragments = upload(&scopes);
+            let dev = fragments.iter().find(|f| f.image_id == DEV).unwrap();
+            assert!(purls(dev).contains(ZLIB));
+        }
+
+        #[test]
+        fn a_scan_without_components_builds_the_same_documents_as_before() {
+            let c = cmd(false);
+            // The same scan, once with a component file whose components are
+            // then removed from the scope, once never having had one.
+            let mut cleared = c.parse_scopes(&dump_with(&frag("ext:dev/a", "x.json", FULL)));
+            cleared.iter_mut().for_each(|s| s.components.clear());
+            let never = c.parse_scopes(&dump_with(""));
+            assert_eq!(masked(&build(&cleared)), masked(&build(&never)));
+            let text = masked(&build(&never));
+            assert!(!text.contains("declared by SBOM fragment"));
+            assert!(!text.contains("/component/"));
+
+            let mk = |scopes: &[Scope]| {
+                upload(scopes)
+                    .into_iter()
+                    .map(|f| {
+                        let v: serde_json::Value = serde_json::from_slice(&f.bytes).unwrap();
+                        (f.image_id, f.package_count, masked(&v))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let a = c.parse_scopes(&jetson_dump("dev"));
+            let mut b = c.parse_scopes(&jetson_with_component());
+            b.iter_mut().for_each(|s| s.components.clear());
+            assert_eq!(mk(&a), mk(&b));
+        }
+
+        #[test]
+        fn a_component_version_change_moves_the_namespace_and_none_keeps_it() {
+            let c = cmd(false);
+            let ns = |scopes: &[Scope]| {
+                let doc = build(scopes);
+                id_of(&graph(&doc)[1])
+                    .split("/agent/")
+                    .next()
+                    .unwrap()
+                    .to_string()
+            };
+            let none = ns(&c.parse_scopes(&dump_with("")));
+            let one = ns(&c.parse_scopes(&dump_with(&frag("ext:dev/a", "x.json", MINIMAL))));
+            let bumped = MINIMAL.replace("\"version\":\"2\"", "\"version\":\"3\"");
+            let two = ns(&c.parse_scopes(&dump_with(&frag("ext:dev/a", "x.json", &bumped))));
+            assert_ne!(none, one);
+            assert_ne!(one, two);
+            // Pinned: the digest of the rpm rows alone, which is what a scan
+            // without components produced before components existed.
+            assert_eq!(
+                none,
+                "https://avocadolinux.org/spdx/qemuarm64/7ec7ef2fa5ce629c"
+            );
+        }
+
+        #[test]
+        fn a_component_field_other_than_the_version_also_moves_the_namespace() {
+            // The element id comes from the whole component, so two documents
+            // that differ only in a license or supplier must not share a
+            // namespace and an element id.
+            let c = cmd(false);
+            let ns = |body: &str| {
+                let doc = build(&c.parse_scopes(&dump_with(&frag("ext:dev/a", "x.json", body))));
+                id_of(&graph(&doc)[1])
+                    .split("/agent/")
+                    .next()
+                    .unwrap()
+                    .to_string()
+            };
+            let base = r#"{"format":1,"components":[{"name":"z","version":"2","purl":"pkg:generic/z@2","license":"MIT","supplier":"A","homepage":"https://a"}]}"#;
+            let same = ns(base);
+            assert_ne!(same, ns(&base.replace("MIT", "Apache-2.0")));
+            assert_ne!(same, ns(&base.replace("\"A\"", "\"B\"")));
+            assert_ne!(same, ns(&base.replace("https://a", "https://b")));
+        }
+
+        #[test]
+        fn a_component_in_two_scopes_is_one_element_with_two_containments() {
+            let dump = format!(
+                "{}##SCOPE\text:a\t/legacy/a\n{}{}",
+                dump_with(&frag("ext:dev/a", "x.json", FULL)),
+                rpm("zlib", 3000),
+                frag("ext:a", "x.json", FULL),
+            );
+            let doc = build(&cmd(false).parse_scopes(&dump));
+            let count = graph(&doc)
+                .iter()
+                .filter(|e| e["software_packageUrl"] == ZLIB)
+                .count();
+            assert_eq!(count, 1);
+            let comp = id_of(by_purl(&doc, ZLIB));
+            for name in ["ext:dev/a", "ext:a"] {
+                let scope = id_of(scope_element(&doc, name)).to_string();
+                assert!(
+                    relationship_to(&doc, &scope, "contains").contains(&comp),
+                    "{name}"
+                );
+            }
+        }
     }
 }

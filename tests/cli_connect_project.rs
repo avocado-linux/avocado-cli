@@ -1044,11 +1044,19 @@ runtimes:
 // connect ext
 // ---------------------------------------------------------------------------
 
-const RPM_BYTES: &[u8] = b"rpm-payload-bytes";
+/// A real RPM providing `avocado-target(*)`: publish reads the header before any request,
+/// so arbitrary bytes are refused. Built once so every use sees the same bytes.
+static RPM_BYTES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let mut package = rpm::PackageBuilder::new("e", "1.0.0", "MIT", "noarch", "test");
+    package.provides(rpm::Dependency::any("avocado-target(*)"));
+    let mut bytes = Vec::new();
+    package.build().unwrap().write(&mut bytes).unwrap();
+    bytes
+});
 
 fn write_rpm(env: &Env, file: &str) -> String {
     let p = env.proj.join(file);
-    std::fs::write(&p, RPM_BYTES).unwrap();
+    std::fs::write(&p, &*RPM_BYTES).unwrap();
     file.to_string()
 }
 
@@ -1117,7 +1125,7 @@ fn ext_publish_reserves_uploads_and_confirms_with_parsed_rpm_identity() {
             "version": "1.2.3-rc1",
             "release": "r4",
             "arch": "noarch",
-            "sha256": sha_hex(RPM_BYTES),
+            "sha256": sha_hex(&RPM_BYTES),
             "size_bytes": RPM_BYTES.len(),
             "target_release": "r1",
             "target_channel": "stable",
@@ -1125,17 +1133,17 @@ fn ext_publish_reserves_uploads_and_confirms_with_parsed_rpm_identity() {
         })
     );
     // The RPM bytes go straight to staging, without the Connect bearer token.
-    assert_eq!(reqs[1].body, RPM_BYTES);
+    assert_eq!(reqs[1].body, *RPM_BYTES);
     assert_eq!(reqs[1].header("authorization"), None);
     bearer(&reqs[2], "tok-env");
     let all = out.all();
     assert!(
-        all.contains("Publishing my-ext-1.2.3-rc1-r4.noarch to r1/stable via"),
+        all.contains("Publishing my-ext-1.2.3-rc1-r4.noarch to public channel r1/stable via"),
         "{all}"
     );
     assert!(all.contains("(org platform)"), "{all}");
     assert!(
-        all.contains("Published my-ext-1.2.3-rc1; ingest queued."),
+        all.contains("Published my-ext-1.2.3-rc1 to public channel r1/stable; ingest queued."),
         "{all}"
     );
     assert!(
@@ -1297,6 +1305,92 @@ fn ext_publish_maps_api_error_statuses_to_actionable_messages() {
 }
 
 #[test]
+fn ext_publish_403_prints_the_servers_message_and_error_code() {
+    let message = "Only the platform org may publish to a public channel. Publish to your org's own channel instead: `orgs/<organization-id>/<branch>`.";
+    let body = json!({
+        "error": "public_channel_requires_platform_org",
+        "message": message,
+    })
+    .to_string();
+    let api = FakeConnect::start();
+    api.on(
+        "POST",
+        "/api/admin/extensions/publish",
+        Reply::raw(403, body.as_str()),
+    );
+    let env = Env::new();
+    env.write_yaml(BASE_YAML);
+    let rpm = write_rpm(&env, "e-1.0.0-r0.noarch.rpm");
+    let out = run_ext(&env, &api, &["connect", "ext", "publish", &rpm]);
+    assert_eq!(out.code, 1, "{}", out.all());
+    assert!(out.stderr.contains(message), "{}", out.all());
+    assert!(
+        out.stderr.contains("public_channel_requires_platform_org"),
+        "{}",
+        out.all()
+    );
+    assert!(!out.stderr.contains("super-admin"), "{}", out.all());
+}
+
+#[test]
+fn ext_publish_403_message_cannot_write_control_characters_or_flood_the_terminal() {
+    let body = json!({
+        "error": "bad\u{1b}[31mcode",
+        "message": format!("\u{1b}[2J\u{1b}[1;1Hfake prompt\nsecond line {}", "x".repeat(2000)),
+    })
+    .to_string();
+    let api = FakeConnect::start();
+    api.on(
+        "POST",
+        "/api/admin/extensions/publish",
+        Reply::raw(403, body.as_str()),
+    );
+    let env = Env::new();
+    env.write_yaml(BASE_YAML);
+    let rpm = write_rpm(&env, "e-1.0.0-r0.noarch.rpm");
+    let out = run_ext(&env, &api, &["connect", "ext", "publish", &rpm]);
+    assert_eq!(out.code, 1, "{}", out.all());
+    assert!(!out.stderr.contains('\u{1b}'), "{:?}", out.stderr);
+    assert!(out.stderr.contains("fake prompt"), "{}", out.all());
+    assert!(
+        out.stderr.len() < 1000,
+        "{} bytes of stderr",
+        out.stderr.len()
+    );
+}
+
+#[test]
+fn ext_publish_403_without_a_usable_body_keeps_the_generic_text() {
+    for body in [
+        "",
+        "forbidden",
+        "{}",
+        r#"{"error":"public_channel_requires_platform_org"}"#,
+        r#"{"message":""}"#,
+        r#"{"message":42}"#,
+        r#"["message"]"#,
+    ] {
+        let api = FakeConnect::start();
+        api.on(
+            "POST",
+            "/api/admin/extensions/publish",
+            Reply::raw(403, body),
+        );
+        let env = Env::new();
+        env.write_yaml(BASE_YAML);
+        let rpm = write_rpm(&env, "e-1.0.0-r0.noarch.rpm");
+        let out = run_ext(&env, &api, &["connect", "ext", "publish", &rpm]);
+        assert_eq!(out.code, 1, "{body:?}: {}", out.all());
+        assert!(
+            out.stderr
+                .contains("not authorized — extension publish is super-admin only for now"),
+            "{body:?}: {}",
+            out.all()
+        );
+    }
+}
+
+#[test]
 fn ext_publish_without_feed_release_or_channel_fails_before_any_request() {
     let api = FakeConnect::start();
     let env = Env::new();
@@ -1307,7 +1401,7 @@ fn ext_publish_without_feed_release_or_channel_fails_before_any_request() {
     assert_eq!(no_release.code, 1, "{}", no_release.all());
     assert!(
         no_release.stderr.contains(
-            "no target feed release — set distro.release in avocado.yaml (or AVOCADO_DISTRO_RELEASE)"
+            "no target feed release - set distro.release in avocado.yaml (or AVOCADO_DISTRO_RELEASE)"
         ),
         "{}",
         no_release.all()
@@ -1318,7 +1412,7 @@ fn ext_publish_without_feed_release_or_channel_fails_before_any_request() {
     assert_eq!(no_channel.code, 1, "{}", no_channel.all());
     assert!(
         no_channel.stderr.contains(
-            "no target feed channel — set distro.channel in avocado.yaml (or AVOCADO_DISTRO_CHANNEL)"
+            "no target feed channel - set distro.channel in avocado.yaml (or AVOCADO_DISTRO_CHANNEL)"
         ),
         "{}",
         no_channel.all()

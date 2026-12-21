@@ -379,8 +379,8 @@ fn import_archive(
     Ok((manifest, volume_name))
 }
 
-/// Unpack every entry except the volume's into `temp_path`, and say whether the
-/// archive has volume entries. Those are not unpacked here: they stream into the
+/// Unpack host entries except generated overlay staging into `temp_path`.
+/// Return whether the archive has volume entries. Those stream into the
 /// volume from the archive itself (`stream_volume_entries`), which keeps their
 /// owners, hardlinks and special files as `save` wrote them.
 fn unpack_host_entries<R: Read>(archive: &mut tar::Archive<R>, temp_path: &Path) -> Result<bool> {
@@ -417,6 +417,22 @@ fn unpack_host_entries<R: Read>(archive: &mut tar::Archive<R>, temp_path: &Path)
                     path.display()
                 );
             }
+        }
+        // Both restore passes write into the same project. Omit generated
+        // staging before either pass can copy it, including any verbatim
+        // overlay symlinks. The staging root itself must be a directory.
+        let relative = path.strip_prefix(".").unwrap_or(&path);
+        if let Some(rest) = [
+            "avocado-state/config/.avocado/overlay-staging",
+            "avocado-state/src/.avocado/overlay-staging",
+        ]
+        .into_iter()
+        .find_map(|root| relative.strip_prefix(root).ok())
+        {
+            if rest.as_os_str().is_empty() && !entry_type.is_dir() {
+                anyhow::bail!("Expected an overlay staging directory: {}", path.display());
+            }
+            continue;
         }
         // The restore reads these directories with `read_dir`, which follows a
         // symlink, so one of them as a symlink entry would pull whatever it
@@ -608,7 +624,27 @@ fn check_archive_shape(temp_path: &Path, config_path: &Path) -> Result<()> {
 fn refuse_escaping_symlinks(dir: &Path, root: &Path) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(_) => return Ok(()),
+        // An archive without the tree has nothing to check. Any other failure,
+        // or a missing directory below the top, could be hiding a link.
+        Err(e) if dir == root && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            // Let TempDir remove the rejected directory and its contents.
+            // Only relax permissions on a real directory in the private
+            // extraction tree, never on a symlink target.
+            #[cfg(unix)]
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+            return Err(e).with_context(|| {
+                format!(
+                    "Cannot read archive directory to check its symlinks: .avocado/{}",
+                    dir.strip_prefix(root).unwrap_or(dir).display()
+                )
+            });
+        }
     };
     for entry in entries {
         let entry = entry?;
@@ -616,6 +652,20 @@ fn refuse_escaping_symlinks(dir: &Path, root: &Path) -> Result<()> {
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
             let target = fs::read_link(&path)?;
+            // Existing project staging can contain arbitrary overlay links.
+            // A restored link must not make it reachable from another name.
+            if dir == root
+                && target
+                    .components()
+                    .next()
+                    .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("overlay-staging"))
+            {
+                anyhow::bail!(
+                    "Archive symlink points into overlay staging: .avocado/{} -> {}",
+                    entry.file_name().to_string_lossy(),
+                    target.display()
+                );
+            }
             if target.is_absolute()
                 || target
                     .components()

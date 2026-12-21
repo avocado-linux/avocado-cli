@@ -60,11 +60,25 @@ the feed is an error under `--locked`.
 
 Editing a feed's `release:` or `channel:` in `avocado.yaml` pins that feed again
 from the new channel's pointer and prints a `Re-pinned` line with the old and
-new snapshot; other feeds' pins are untouched. A changed org or feed host is an
-error that names the field, because a snapshot id from another deployment or
-tenant is not comparable. Run `avocado update`, then `avocado install`: update
-drops every pin of the target, not just that feed's, and re-resolves every
-package of it, and install pins the feed again.
+new snapshot; other feeds' pins are untouched. The package versions the lock
+resolved from the old channel stay locked, and the line says so. When the new
+snapshot does not carry a locked version and no other enabled repo does
+either, an install into an empty sysroot, such as a new checkout or CI, fails
+with a dnf error such as `No match for argument`. If the locked version is
+already in the sysroot, dnf can report `already installed` instead. The same
+project can therefore pass on a development machine and fail on a clean
+checkout.
+
+A changed org or feed host is an error that names the field, because a
+snapshot id from another deployment or tenant is not comparable. Run
+`avocado update`, then `avocado install`.
+
+`avocado update` clears the target's package, kernel and feed pins, including
+the other feeds' pins. It pins the channel's latest distro snapshot if the
+lookup finds one. If the distro feed serves no snapshots or `releasever` is
+overridden, update leaves the distro unpinned. The next `avocado install`
+resolves and locks the package versions and pins the org feed again when it
+uses that feed.
 
 A pinned project sees a newly published extension after the render that
 publishes it moves the channel's pointer and `avocado update` is run. In a
@@ -75,8 +89,10 @@ itself.
 
 ## Commands that need the network
 
-- `avocado update` looks up the channel's latest snapshot, so it fails under
-  `--offline` with an error saying so.
+- `avocado update` fails under `--offline` when it needs to look up the
+  channel's latest snapshot. If you override `releasever` or the distro
+  lacks a release or channel, update skips the lookup and clears the
+  target's pins even under `--offline`.
 - A private `org:` feed needs a short-lived Connect token minted over HTTPS.
   When an enabled `org:` feed has no token yet, `--offline` fails naming the
   feed instead of opening a connection.

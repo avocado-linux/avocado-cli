@@ -67,6 +67,9 @@ jobs:
     env:
       AVOCADO_DISTRO_RELEASE: ${{ matrix.distro-release }}
       AVOCADO_DISTRO_CHANNEL: ${{ matrix.distro-channel }}
+      # Whether the Docker Hub login below can run. A flag, not the token itself, so
+      # the secret stays out of every other step's environment.
+      HAVE_DOCKERHUB_LOGIN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
@@ -95,6 +98,19 @@ jobs:
           fi
           echo "Program version (Cargo.toml): $v"
           echo "AVOCADO_EXT_VERSION=$v" >> "$GITHUB_ENV"
+
+      # `sdk install` pulls the SDK image from Docker Hub. Anonymous pulls from shared
+      # runner IPs hit Docker Hub's rate limit, which comes back as a 429 or as a
+      # misleading "incorrect username or password". A read-only token gets the
+      # higher authenticated limit. Fork PRs, and Dependabot PRs unless the same
+      # secrets are also set for Dependabot, receive no secrets: they skip the
+      # login and pull anonymously, as before.
+      - name: Log in to Docker Hub
+        if: env.HAVE_DOCKERHUB_LOGIN == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       # Explicit install sequence. -f is required: CI has no TTY to answer the dnf
       # y/n prompts. --no-tui streams plain sequential output into the job log, and
