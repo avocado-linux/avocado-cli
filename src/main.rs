@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -1037,7 +1037,13 @@ enum ConnectExtCommands {
         /// Publish into the organization's private channel `orgs/<org>/<BRANCH>`
         /// instead of the distro channel. The organization comes from --org or
         /// connect.org; the release still comes from distro.release. Command
-        /// line only: no environment variable or avocado.yaml key sets it
+        /// line only: no environment variable or avocado.yaml key sets it.
+        /// Needed, unless the channel already names `orgs/<org>/...`, when a
+        /// published machine resolves a distro.org. Checks requested machines
+        /// and the RPM's avocado-target provides. For all targets, checks the
+        /// default target, inherited distro.org and every target block that can
+        /// change it. An org under repos describes a read-only source and does
+        /// not affect this check.
         #[arg(long, value_name = "BRANCH")]
         private_channel: Option<String>,
         /// Extension name (default: parsed from the RPM filename)
@@ -1052,11 +1058,15 @@ enum ConnectExtCommands {
         /// Extension arch (default: parsed, else noarch)
         #[arg(long)]
         arch: Option<String>,
-        /// Override the target machines (comma-separated). Defaults to the project's
-        /// `supported_targets` from avocado.yaml; only pass this to override that.
+        /// Override the requested machines (comma-separated, default: supported_targets).
+        /// Ingest routes by the RPM's avocado-target provides, so this only records the
+        /// request: a list narrower than the provides warns and the package still goes to
+        /// every provided machine, a machine the RPM does not provide is refused, and an
+        /// RPM that provides avocado-target(*) is accepted for any list.
         #[arg(long)]
         targets: Option<String>,
-        /// Path to avocado.yaml configuration file
+        /// Path to avocado.yaml configuration file. A path given here must exist;
+        /// only the default avocado.yaml may be absent
         #[arg(short = 'C', long, default_value = "avocado.yaml")]
         config: String,
         /// Profile name (defaults to the active default profile)
@@ -2284,6 +2294,18 @@ fn cli_command_with_completers() -> clap::Command {
     attach_completers(Cli::command())
 }
 
+/// Whether `-C`/`--config` was typed on the `connect ext publish` command line, as
+/// opposed to the default `avocado.yaml` clap fills in. Only the parser knows: comparing
+/// the string to the default would read a hand-typed `-C avocado.yaml` as the default.
+fn publish_config_is_explicit(matches: &clap::ArgMatches) -> bool {
+    matches
+        .subcommand_matches("connect")
+        .and_then(|m| m.subcommand_matches("ext"))
+        .and_then(|m| m.subcommand_matches("publish"))
+        .and_then(|m| m.value_source("config"))
+        == Some(clap::parser::ValueSource::CommandLine)
+}
+
 fn needs_vm_routing(cmd: &Commands) -> bool {
     matches!(
         cmd,
@@ -2386,7 +2408,12 @@ async fn main() -> Result<()> {
     // immediately and we fall through to normal CLI dispatch.
     clap_complete::CompleteEnv::with_factory(cli_command_with_completers).complete();
 
-    let cli = Cli::parse();
+    // `Parser::parse` without discarding the matches: the value source of an option is only
+    // readable from them. `from_arg_matches` borrows them, where the `_mut` variant would
+    // take the values out and hide where each came from.
+    let matches = Cli::command().get_matches();
+    let cli =
+        Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.format(&mut Cli::command()).exit());
 
     // Set AVOCADO_NO_TUI env var so all should_use_tui() calls respect --no-tui
     if cli.no_tui {
@@ -4277,6 +4304,7 @@ async fn main() -> Result<()> {
                 } => {
                     let cmd = commands::connect::ext::ExtPublishCommand {
                         config,
+                        config_explicit: publish_config_is_explicit(&matches),
                         org,
                         private_channel,
                         profile,
@@ -6871,5 +6899,36 @@ mod tests {
         );
         assert_eq!(private_channel_source(&[]), Some(None));
         assert_eq!(private_channel_source(&["--private-channel"]), None);
+    }
+
+    /// What `publish_config_is_explicit` says for a full command line.
+    fn config_is_explicit(argv: Vec<&'static str>) -> bool {
+        use clap::CommandFactory;
+        on_big_stack(move || {
+            let matches = Cli::command().try_get_matches_from(argv).unwrap();
+            publish_config_is_explicit(&matches)
+        })
+    }
+
+    #[test]
+    fn ext_publish_config_is_explicit_only_when_typed() {
+        let publish = vec!["avocado", "connect", "ext", "publish", "x.rpm"];
+        let with = |extra: &[&'static str]| [publish.clone(), extra.to_vec()].concat();
+        // Every spelling is typed, and so is the default value typed by hand.
+        for extra in [
+            &["-C", "x.yaml"][..],
+            &["-Cx.yaml"],
+            &["--config", "x.yaml"],
+            &["--config=x.yaml"],
+            &["-C", "avocado.yaml"],
+        ] {
+            assert!(config_is_explicit(with(extra)), "{extra:?}");
+        }
+        // Omitted: clap fills in the default, which is not typed.
+        assert!(!config_is_explicit(publish.clone()));
+        // `-C` on another subcommand is not the publish command's.
+        assert!(!config_is_explicit(vec![
+            "avocado", "connect", "ext", "list", "-C", "x.yaml"
+        ]));
     }
 }
