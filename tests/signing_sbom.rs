@@ -2411,4 +2411,204 @@ fn a_project_without_an_sdk_image_cannot_be_scanned() {
 }
 
 #[allow(dead_code)]
+/// A config whose extensions each build content with an install script, so the
+/// empty-scope check applies to them.
+fn fragments_config() -> String {
+    let ext = |name: &str| {
+        format!(
+            "  {name}:
+    version: 1.0.0
+    types:
+      - sysext
+    packages:
+      built:
+        install: build-{name}.sh
+"
+        )
+    };
+    let names = ["fragext", "installext", "badext", "emptyext", "rpmext"];
+    let mut cfg = format!(
+        "default_target: {TARGET}
+distro:
+  channel: apollo-edge
+  version: 0.1.0
+sdk:
+  image: ghcr.io/avocado-framework/avocado-sdk:latest
+  packages:
+    avocado-sdk-toolchain: '*'
+runtimes:
+  default:
+    target: {TARGET}
+    extensions:
+"
+    );
+    for n in names {
+        cfg.push_str(&format!("      - {n}\n"));
+    }
+    cfg.push_str("extensions:\n");
+    for n in names {
+        cfg.push_str(&ext(n));
+    }
+    cfg
+}
+
+fn fragment_record(scope: &str, file: &str, body: &str) -> String {
+    format!(
+        "##FRAGMENT\t{scope}\t{file}\t{}\n",
+        BASE64_STANDARD.encode(body)
+    )
+}
+
+fn fragments_dump() -> String {
+    let ext_root = |n: &str| format!("/opt/_avocado/runtimes/default/extensions/{n}");
+    let mut dump = scope("rootfs", "/opt/_avocado/rootfs", &base_rows());
+    // The scan script prints a scope's fragment records right after its rows.
+    let fragments = [
+        (
+            "fragext",
+            Some((
+                "vendor.json",
+                r#"{"format":1,"components":[{"name":"zlib-vendored","version":"1.3.1","purl":"pkg:generic/zlib-vendored@1.3.1"}]}"#,
+            )),
+        ),
+        ("installext", None),
+        ("badext", Some(("broken.json", "{ this is not json"))),
+        (
+            "emptyext",
+            Some(("none.json", r#"{"format":1,"components":[]}"#)),
+        ),
+    ];
+    for (n, file) in fragments {
+        let name = format!("ext:default/{n}");
+        dump.push_str(&scope(&name, &ext_root(n), &[]));
+        if let Some((file, body)) = file {
+            dump.push_str(&fragment_record(&name, file, body));
+        }
+    }
+    dump.push_str(&scope(
+        "ext:default/rpmext",
+        &ext_root("rpmext"),
+        &[rpm("rpmpkg", "300")],
+    ));
+    dump
+}
+
+fn fragments_run(extra: &[&str]) -> SbomRun {
+    let dump = fragments_dump();
+    run_sbom(Scenario {
+        config: Some(fragments_config()),
+        dump: &dump,
+        args: extra,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn sbom_fragments_list_the_component_and_warn_about_each_problem_extension() {
+    let run = fragments_run(&[]);
+    let stderr = run.stderr();
+    assert_eq!(run.code(), Some(0), "stderr: {stderr}");
+
+    // stdout is still exactly the JSON document, and it lists the component.
+    let doc = run.doc();
+    assert!(
+        of_type(&doc, "software_Package")
+            .iter()
+            .any(|e| e["name"] == "zlib-vendored"),
+        "{}",
+        run.stdout()
+    );
+
+    // The malformed fragment names its extension and file, once.
+    assert_eq!(
+        stderr.matches("ext:default/badext: broken.json").count(),
+        1,
+        "{stderr}"
+    );
+    // The extension with install content and nothing reported is named.
+    assert!(
+        stderr.contains("Extension 'installext' has install script 'build-installext.sh'"),
+        "{stderr}"
+    );
+    // The scope name is the warning's own prefix, not added a second time.
+    assert!(!stderr.contains("badext: ext:default/badext"), "{stderr}");
+    // A refused fragment reports nothing, so its extension is named too.
+    assert!(stderr.contains("Extension 'badext' has"), "{stderr}");
+    // The valid-fragment, empty-fragment and RPM-only extensions are not.
+    for n in ["fragext", "emptyext", "rpmext"] {
+        assert!(
+            !stderr.contains(&format!("Extension '{n}' has")),
+            "{n}: {stderr}"
+        );
+    }
+    assert_eq!(
+        stderr
+            .matches("builds content but reports no components")
+            .count(),
+        2,
+        "{stderr}"
+    );
+    // A fragment problem is not an unreadable rpm row.
+    assert!(
+        !stderr.contains("could not be read and are missing"),
+        "{stderr}"
+    );
+    // Warnings reach stderr only.
+    assert!(!run.stdout().contains("[WARN]"), "{}", run.stdout());
+}
+
+#[test]
+fn sbom_fragments_warnings_leave_the_json_summary_stream_parseable() {
+    let run = fragments_run(&["--output", "json"]);
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+    assert!(run.stderr().contains("ext:default/badext: broken.json"));
+    // The document is valid JSON on stdout.
+    let _ = run.doc();
+}
+
+#[test]
+fn sbom_fragments_a_scan_with_components_and_no_rpm_row_is_not_empty() {
+    let mut dump = scope("rootfs", "/opt/_avocado/rootfs", &[]);
+    dump.push_str(&scope(
+        "ext:default/fragext",
+        "/opt/_avocado/runtimes/default/extensions/fragext",
+        &[],
+    ));
+    dump.push_str(&fragment_record(
+        "ext:default/fragext",
+        "vendor.json",
+        r#"{"format":1,"components":[{"name":"zlib-vendored","version":"1.3.1","purl":"pkg:generic/zlib-vendored@1.3.1"}]}"#,
+    ));
+    let run = run_sbom(Scenario {
+        config: Some(fragments_config()),
+        dump: &dump,
+        ..Default::default()
+    });
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+    assert!(!run.stderr().contains("No installed package"));
+    assert!(of_type(&run.doc(), "software_Package")
+        .iter()
+        .any(|e| e["name"] == "zlib-vendored"));
+}
+
+#[test]
+fn sbom_fragments_the_json_summary_counts_components_only_where_there_are_some() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("sbom.json");
+    let out_arg = out.to_str().unwrap();
+    let dump = fragments_dump();
+    let run = run_sbom(Scenario {
+        config: Some(fragments_config()),
+        dump: &dump,
+        args: &["--output", "json", "-o", out_arg],
+        ..Default::default()
+    });
+    assert_eq!(run.code(), Some(0), "stderr: {}", run.stderr());
+    let summary: serde_json::Value = serde_json::from_str(&run.stdout()).unwrap();
+    let scopes = summary["scopes"].as_array().unwrap();
+    let by = |n: &str| scopes.iter().find(|s| s["name"] == n).unwrap().clone();
+    assert_eq!(by("ext:default/fragext")["components"], 1);
+    assert!(by("rootfs").get("components").is_none());
+}
+
 fn _unused(_: PathBuf) {}
