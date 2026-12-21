@@ -1059,7 +1059,10 @@ enum ConnectExtCommands {
         #[arg(long)]
         arch: Option<String>,
         /// Override the requested machines (comma-separated, default: supported_targets).
-        /// This cannot restrict distribution to fewer machines than the RPM provides.
+        /// Ingest routes by the RPM's avocado-target provides, so this only records the
+        /// request: a list narrower than the provides warns and the package still goes to
+        /// every provided machine, a machine the RPM does not provide is refused, and an
+        /// RPM that provides avocado-target(*) is accepted for any list.
         #[arg(long)]
         targets: Option<String>,
         /// Path to avocado.yaml configuration file. A path given here must exist;
