@@ -11,13 +11,49 @@ use std::time::Duration;
 
 use crate::commands::connect::client;
 use crate::utils::config::Config;
-use crate::utils::output::{print_info, print_success, OutputLevel};
+use crate::utils::output::{print_info, print_success, print_warning, OutputLevel};
 
 fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .use_rustls_tls()
         .build()
         .context("Failed to build HTTP client")
+}
+
+/// Longest server message printed. A gateway page or a runaway body must not flood the terminal.
+const MAX_REASON_CHARS: usize = 300;
+
+/// The body comes from the network: a control character (an ANSI escape, a newline) must not
+/// reach the terminal, and the length is capped.
+fn printable(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let flat = flat.trim();
+    match flat.char_indices().nth(MAX_REASON_CHARS) {
+        Some((cut, _)) => format!("{}...", &flat[..cut]),
+        None => flat.to_string(),
+    }
+}
+
+/// The server's own reason from a JSON error body (`{"error": code, "message": text}`),
+/// with the code beside it. `None` when the body has no usable `message`.
+fn server_reason(body: &str) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_str(body).ok()?;
+    let message = printable(doc.get("message")?.as_str()?);
+    if message.is_empty() {
+        return None;
+    }
+    match doc
+        .get("error")
+        .and_then(|e| e.as_str())
+        .map(printable)
+        .filter(|e| !e.is_empty())
+    {
+        Some(code) => Some(format!("{message} ({code})")),
+        None => Some(message),
+    }
 }
 
 /// Map connect API errors to plain, actionable messages.
@@ -28,7 +64,12 @@ fn api_error(status: u16, body: &str) -> anyhow::Error {
         }
         422 => format!("the request was rejected as invalid: {body}"),
         401 => "not authenticated — run 'avocado connect auth login'".to_string(),
-        403 => "not authorized — extension publish is super-admin only for now".to_string(),
+        // A 403 is not always "not a super-admin": the server states its own reason, for
+        // example a tenant org publishing into a public channel.
+        403 => match server_reason(body) {
+            Some(reason) => format!("not authorized: {reason}"),
+            None => "not authorized — extension publish is super-admin only for now".to_string(),
+        },
         404 => "not found".to_string(),
         _ => format!("HTTP {status}: {body}"),
     };
@@ -467,13 +508,46 @@ fn env_distro_org() -> Option<String> {
         .filter(|o| !o.is_empty())
 }
 
-/// Ingest routes by the RPM's provides. The request's target_machines is only
-/// a record of the request, so it cannot narrow the set checked here.
-/// An empty result denotes all targets, including legacy RPMs with no target.
-fn guarded_machines(listed: &[String], mut bytes: &[u8]) -> Result<Vec<String>> {
-    let metadata = rpm::PackageMetadata::parse(&mut bytes).context("cannot read RPM header")?;
-    let mut machines = listed.to_vec();
-    let mut found = false;
+/// Serializes the panic hook swap in `rpm_targets`.
+static PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The `avocado-target(<machine>)` provides of an RPM.
+#[derive(Debug, PartialEq, Eq)]
+struct RpmTargets {
+    /// Machine names, in provide order, without repeats.
+    machines: Vec<String>,
+    /// The RPM provides `avocado-target(*)`: the feed server expands it to every target.
+    wildcard: bool,
+}
+
+/// Read the RPM header's provides. A header the crate cannot parse is an error, never
+/// "no provides": a refused read must not look like a legacy RPM that targets everything.
+fn rpm_targets(bytes: &[u8]) -> Result<RpmTargets> {
+    // rpm 0.30.2 slices the header store at an entry's stored offset without a bounds
+    // check, so an offset past the end panics instead of returning an error. The file is
+    // untrusted input; turn that panic into the same refusal as any other bad header.
+    // The panic hook is process-global: it is silenced for the parse so the default
+    // hook does not print the panic text, and restored once catch_unwind returns, on the
+    // unwind path too. PANIC_HOOK_LOCK serializes the swap, so parallel callers (the
+    // test harness) never take another caller's silent hook as the original. A poisoned
+    // lock is recovered: a panic under it is what this code expects.
+    let _lock = PANIC_HOOK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let parsed = std::panic::catch_unwind(|| {
+        let mut input = bytes;
+        rpm::PackageMetadata::parse(&mut input)
+    });
+    std::panic::set_hook(hook);
+    let metadata = parsed
+        .map_err(|_| anyhow::anyhow!("cannot read RPM header: malformed header offsets"))?
+        .context("cannot read RPM header")?;
+    let mut targets = RpmTargets {
+        machines: Vec::new(),
+        wildcard: false,
+    };
     for provide in metadata
         .get_provides()
         .context("cannot read RPM provides")?
@@ -485,15 +559,66 @@ fn guarded_machines(listed: &[String], mut bytes: &[u8]) -> Result<Vec<String>> 
             .strip_suffix(')')
             .filter(|s| !s.is_empty())
             .context("invalid avocado-target provide in RPM")?;
-        if machine.contains('*') {
-            return Ok(Vec::new());
-        }
-        found = true;
-        if !machines.iter().any(|m| m == machine) {
-            machines.push(machine.to_string());
+        // Ingest treats only an exact `*` as the wildcard; `imx*` is a literal machine name.
+        if machine == "*" {
+            targets.wildcard = true;
+        } else if !targets.machines.iter().any(|m| m == machine) {
+            targets.machines.push(machine.to_string());
         }
     }
-    Ok(if found { machines } else { Vec::new() })
+    Ok(targets)
+}
+
+/// Ingest routes by the RPM's provides, and `--targets` is only recorded in the request.
+/// A machine the RPM does not provide has no routing at all, so it is refused, naming
+/// both lists. A list narrower than the provides is the shape the shared release
+/// workflow runs (one matrix leg per machine against an RPM stamped for all of them), so
+/// it publishes and the returned warning says the package still goes to every provided
+/// machine. A wildcard RPM is not compared: ingest routes it to every target. An RPM
+/// with no target provide never reaches this check: `execute` refuses it first.
+fn check_targets_match_rpm(requested: &[String], rpm: &RpmTargets) -> Result<Option<String>> {
+    if rpm.wildcard || rpm.machines.is_empty() {
+        return Ok(None);
+    }
+    let unprovided: Vec<&str> = requested
+        .iter()
+        .filter(|m| !rpm.machines.contains(m))
+        .map(String::as_str)
+        .collect();
+    if !unprovided.is_empty() {
+        anyhow::bail!(
+            "--targets does not match the RPM's avocado-target provides: the RPM provides [{}], --targets asked for [{}] (the RPM does not provide: {}). List only machines the RPM provides, or repackage the RPM for the machines you want",
+            rpm.machines.join(", "),
+            requested.join(", "),
+            unprovided.join(", ")
+        );
+    }
+    if rpm.machines.iter().all(|m| requested.contains(m)) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "--targets is narrower than the RPM: the RPM provides [{}], --targets asked for [{}]; the package is still routed to every machine the RPM provides, because ingest routes by the RPM's provides and --targets is only recorded",
+        rpm.machines.join(", "),
+        requested.join(", ")
+    )))
+}
+
+/// Ingest routes by the RPM's provides. The request's target_machines is only
+/// a record of the request, so it cannot narrow the set checked here.
+/// An empty result means the RPM names no machine: a wildcard (`execute` has already
+/// refused an RPM with no target provide, which ingest rejects after the upload).
+fn guarded_machines(listed: &[String], bytes: &[u8]) -> Result<Vec<String>> {
+    let provided = rpm_targets(bytes)?;
+    if provided.wildcard || provided.machines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut machines = listed.to_vec();
+    for machine in provided.machines {
+        if !machines.contains(&machine) {
+            machines.push(machine);
+        }
+    }
+    Ok(machines)
 }
 
 pub struct ExtPublishCommand {
@@ -616,6 +741,39 @@ impl ExtPublishCommand {
             .or_else(|| std::env::var("AVOCADO_DISTRO_CHANNEL").ok());
         let path = Path::new(&self.rpm);
         let bytes = std::fs::read(path).with_context(|| format!("Failed to read {}", self.rpm))?;
+        // Read before the target is resolved, so a corrupt header or a --targets the RPM
+        // contradicts is refused with no credentials and no request.
+        let provided = rpm_targets(&bytes)?;
+        anyhow::ensure!(
+            provided.wildcard || !provided.machines.is_empty(),
+            "{} has no avocado-target provide: ingest rejects such an RPM after the upload and marks the version failed. Repackage it with `avocado ext package` so it carries one",
+            self.rpm
+        );
+        // Only an explicit --targets is compared. A list derived from supported_targets is
+        // exempt: about a dozen existing org-guard tests use one longer than the RPM's
+        // provides, and checking it is a separate change.
+        if self.targets.is_some() {
+            if let Some(warning) = check_targets_match_rpm(&machines, &provided)? {
+                print_warning(&warning, OutputLevel::Normal);
+            }
+        }
+        if provided.wildcard {
+            print_info(
+                "RPM provides avocado-target(*) (wildcard): it publishes for every target",
+                OutputLevel::Normal,
+            );
+            if self.targets.is_some() {
+                // The list still goes out as target_machines, so it is not ignored, but
+                // the wildcard provide decides where ingest routes the package.
+                print_warning(
+                    &format!(
+                        "--targets {} is sent as target_machines, but the RPM's avocado-target(*) provide routes it to every target",
+                        machines.join(", ")
+                    ),
+                    OutputLevel::Normal,
+                );
+            }
+        }
         let distro_org = if let (Some(content), Some(cfg)) = (yaml.as_deref(), project_cfg.as_ref())
         {
             let blocks = target_block_machines(content)
@@ -1695,5 +1853,298 @@ mod tests {
                 "publish organization {OTHER_ORG} differs from distro.org {ORG}: pass --org {ORG}, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed (distro.org resolved for machines: imx93)"
             )
         );
+    }
+
+    /// An RPM header block: magic, reserved, entry count, data size, index, data.
+    /// Each entry is `(tag, type, count, data)`; data is laid out in the order given.
+    fn header_block(entries: &[(u32, u32, u32, Vec<u8>)]) -> Vec<u8> {
+        let mut index = Vec::new();
+        let mut data = Vec::new();
+        for (tag, ty, count, bytes) in entries {
+            index.extend_from_slice(&tag.to_be_bytes());
+            index.extend_from_slice(&ty.to_be_bytes());
+            index.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            index.extend_from_slice(&count.to_be_bytes());
+            data.extend_from_slice(bytes);
+        }
+        let mut out = vec![0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0];
+        out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend(index);
+        out.extend(data);
+        out
+    }
+
+    /// A minimal RPM: 96-byte lead, an empty signature header, and a main header
+    /// holding only the provides tags (PROVIDENAME 1047, PROVIDEFLAGS 1112,
+    /// PROVIDEVERSION 1113).
+    fn minimal_rpm(provides: &[&str]) -> Vec<u8> {
+        let mut lead = vec![0xed, 0xab, 0xee, 0xdb, 3, 0, 0, 0, 0, 0];
+        lead.resize(96, 0);
+        let n = provides.len() as u32;
+        let flags: Vec<u8> = provides.iter().flat_map(|_| 0u32.to_be_bytes()).collect();
+        let names: Vec<u8> = provides
+            .iter()
+            .flat_map(|p| p.bytes().chain(std::iter::once(0)))
+            .collect();
+        let versions: Vec<u8> = provides.iter().map(|_| 0u8).collect();
+        let mut out = lead;
+        out.extend(header_block(&[]));
+        // PROVIDENAME's data goes last, so its final NUL is the last byte of the store.
+        out.extend(header_block(&[
+            (1112, 4, n, flags),
+            (1113, 8, n, versions),
+            (1047, 8, n, names),
+        ]));
+        out
+    }
+
+    const MAIN_HEADER: usize = 96 + 16;
+
+    fn targets(machines: &[&str], wildcard: bool) -> RpmTargets {
+        RpmTargets {
+            machines: machines.iter().map(|m| m.to_string()).collect(),
+            wildcard,
+        }
+    }
+
+    fn listed(machines: &[&str]) -> Vec<String> {
+        machines.iter().map(|m| m.to_string()).collect()
+    }
+
+    #[test]
+    fn rpm_targets_collects_the_avocado_target_provides_of_a_minimal_rpm() {
+        let rpm = minimal_rpm(&[
+            "acme-ext",
+            "avocado-target(qemux86-64)",
+            "avocado-target(imx93)",
+        ]);
+        assert_eq!(
+            rpm_targets(&rpm).unwrap(),
+            targets(&["qemux86-64", "imx93"], false)
+        );
+    }
+
+    #[test]
+    fn rpm_targets_flags_the_wildcard_provide() {
+        let rpm = minimal_rpm(&["acme-ext", "avocado-target(*)"]);
+        assert_eq!(rpm_targets(&rpm).unwrap(), targets(&[], true));
+    }
+
+    #[test]
+    fn rpm_targets_of_an_rpm_with_no_target_provide_is_empty() {
+        let rpm = minimal_rpm(&["acme-ext"]);
+        assert_eq!(rpm_targets(&rpm).unwrap(), targets(&[], false));
+    }
+
+    #[test]
+    fn rpm_targets_refuses_an_empty_machine_name() {
+        let rpm = minimal_rpm(&["avocado-target()"]);
+        assert!(rpm_targets(&rpm).is_err());
+    }
+
+    #[test]
+    fn rpm_targets_refuses_bad_lead_magic() {
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        rpm[0] = 0;
+        assert!(rpm_targets(&rpm).is_err());
+    }
+
+    #[test]
+    fn rpm_targets_refuses_bad_main_header_magic() {
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        rpm[MAIN_HEADER] = 0;
+        assert!(rpm_targets(&rpm).is_err());
+    }
+
+    #[test]
+    fn rpm_targets_refuses_every_truncation_of_the_header() {
+        let rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        for len in 0..rpm.len() {
+            assert!(
+                rpm_targets(&rpm[..len]).is_err(),
+                "a header cut at {len} of {} bytes was accepted",
+                rpm.len()
+            );
+        }
+    }
+
+    #[test]
+    fn rpm_targets_refuses_an_index_count_past_the_end() {
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        rpm[MAIN_HEADER + 8..MAIN_HEADER + 12].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+        assert!(rpm_targets(&rpm).is_err());
+    }
+
+    #[test]
+    fn rpm_targets_refuses_a_data_size_past_the_end() {
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        rpm[MAIN_HEADER + 12..MAIN_HEADER + 16].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+        assert!(rpm_targets(&rpm).is_err());
+    }
+
+    #[test]
+    fn rpm_targets_refuses_a_provide_offset_past_the_end() {
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        // The third index entry is PROVIDENAME; its offset is the third field.
+        let at = MAIN_HEADER + 16 + 2 * 16 + 8;
+        rpm[at..at + 4].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+        // Pins the caught-panic path: the crate returns no Err for this header.
+        let err = format!("{:#}", rpm_targets(&rpm).unwrap_err());
+        assert!(err.contains("malformed header offsets"), "{err}");
+    }
+
+    static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Parallel callers must leave the hook that was installed before them in place. Two
+    /// overlapping swaps used to leave the silent hook behind for the whole process.
+    #[test]
+    fn rpm_targets_restores_the_panic_hook_under_parallel_callers() {
+        use std::sync::atomic::Ordering;
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        let at = MAIN_HEADER + 16 + 2 * 16 + 8;
+        rpm[at..at + 4].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+
+        let original = {
+            let _lock = PANIC_HOOK_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let original = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|info| {
+                if info.payload().downcast_ref::<&str>() == Some(&"hook-probe") {
+                    PROBES.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+            original
+        };
+
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..200 {
+                        assert!(rpm_targets(&rpm).is_err());
+                    }
+                });
+            }
+        });
+
+        // Probe under the lock: another test's parse may be mid-swap, with the silent
+        // hook installed, until it releases it.
+        let (before, after) = {
+            let _lock = PANIC_HOOK_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = PROBES.load(Ordering::SeqCst);
+            let _ = std::panic::catch_unwind(|| panic!("hook-probe"));
+            let after = PROBES.load(Ordering::SeqCst);
+            std::panic::set_hook(original);
+            (before, after)
+        };
+        assert_eq!(
+            after,
+            before + 1,
+            "the hook installed before the parses was lost"
+        );
+    }
+
+    #[test]
+    fn rpm_targets_refuses_an_unterminated_provide_string() {
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        // The store ends with the provide name's NUL; overwrite it.
+        let last = rpm.len() - 1;
+        assert_eq!(rpm[last], 0);
+        rpm[last] = b'x';
+        let err = format!("{:#}", rpm_targets(&rpm).unwrap_err());
+        assert!(err.contains("unterminated"), "{err}");
+    }
+
+    #[test]
+    fn target_check_accepts_the_same_machines_in_any_order_without_a_warning() {
+        let rpm = targets(&["a", "b"], false);
+        assert_eq!(
+            check_targets_match_rpm(&listed(&["b", "a"]), &rpm).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn target_check_accepts_a_wildcard_rpm_for_any_list() {
+        let rpm = targets(&[], true);
+        assert_eq!(
+            check_targets_match_rpm(&listed(&["a"]), &rpm).unwrap(),
+            None
+        );
+        assert_eq!(check_targets_match_rpm(&[], &rpm).unwrap(), None);
+    }
+
+    #[test]
+    fn target_check_leaves_an_rpm_with_no_target_provide_to_the_caller() {
+        // `execute` refuses it before this check runs.
+        assert_eq!(
+            check_targets_match_rpm(&listed(&["a"]), &targets(&[], false)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn target_check_warns_on_a_list_narrower_than_the_provides_naming_both() {
+        let warning = check_targets_match_rpm(&listed(&["a"]), &targets(&["a", "b"], false))
+            .unwrap()
+            .expect("a narrower list warns");
+        assert!(warning.contains("RPM provides [a, b]"), "{warning}");
+        assert!(warning.contains("--targets asked for [a]"), "{warning}");
+        assert!(warning.contains("narrower"), "{warning}");
+        assert!(
+            warning.contains("still routed to every machine the RPM provides"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn target_check_refuses_a_machine_the_rpm_lacks_naming_both() {
+        let err = check_targets_match_rpm(&listed(&["a", "c"]), &targets(&["a"], false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("RPM provides [a]"), "{err}");
+        assert!(err.contains("--targets asked for [a, c]"), "{err}");
+        assert!(err.contains("does not provide: c"), "{err}");
+    }
+
+    #[test]
+    fn target_check_refuses_an_unknown_machine_even_when_the_list_is_also_narrower() {
+        let err = check_targets_match_rpm(&listed(&["c"]), &targets(&["a", "b"], false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not provide: c"), "{err}");
+    }
+
+    #[test]
+    fn rpm_targets_takes_only_an_exact_star_as_the_wildcard() {
+        assert_eq!(
+            rpm_targets(&minimal_rpm(&["avocado-target(imx*)"])).unwrap(),
+            targets(&["imx*"], false)
+        );
+        assert_eq!(
+            rpm_targets(&minimal_rpm(&["avocado-target(*)"])).unwrap(),
+            targets(&[], true)
+        );
+    }
+
+    #[test]
+    fn nevra_takes_noarch_and_aarch64_with_an_r0_release() {
+        for arch in ["noarch", "aarch64"] {
+            let name = format!("acme-ext-1.0.0-r0.{arch}.rpm");
+            assert_eq!(
+                parse_nevra(Path::new(&name)).unwrap(),
+                (
+                    "acme-ext".to_string(),
+                    "1.0.0".to_string(),
+                    "r0".to_string(),
+                    arch.to_string()
+                )
+            );
+        }
     }
 }
