@@ -91,7 +91,9 @@ impl ConnectAuthLoginCommand {
             println!("  {login_url}");
             println!();
             print_info(
-                "Waiting for authentication... (link expires in 5 minutes)",
+                &format!(
+                    "Waiting for authentication... (link expires in {LOGIN_EXPIRY_MINUTES} minutes)"
+                ),
                 OutputLevel::Normal,
             );
         }
@@ -111,16 +113,22 @@ impl ConnectAuthLoginCommand {
             );
             println!();
         }
-        let (code, received_state, mut stream) = tokio::select! {
-            r = wait_for_callback(&listener) => {
-                let (code, state, stream) = r?;
-                (code, state, Some(stream))
-            }
-            r = read_pasted_callback(), if paste => {
-                let (code, state) = r?;
-                (code, state, None)
-            }
-        };
+        let (code, received_state, mut stream) = wait_within_login_expiry(
+            std::time::Duration::from_secs(LOGIN_EXPIRY_MINUTES * 60),
+            async {
+                tokio::select! {
+                    r = wait_for_callback(&listener) => {
+                        let (code, state, stream) = r?;
+                        Ok((code, state, Some(stream)))
+                    }
+                    r = read_pasted_callback(), if paste => {
+                        let (code, state) = r?;
+                        Ok((code, state, None))
+                    }
+                }
+            },
+        )
+        .await?;
 
         // Validate state to prevent CSRF — respond to browser BEFORE bailing
         if received_state != state {
@@ -143,7 +151,7 @@ impl ConnectAuthLoginCommand {
             match resolve_org_for_login(&self.url, &code, self.org.as_deref(), self.output).await {
                 Ok(o) => o,
                 Err(e) => {
-                    let error_url = format!("{}/cli/login?error=org_resolution_failed", self.url);
+                    let error_url = format!("{}/cli/login?error={}", self.url, org_error_code(&e));
                     respond_redirect(&mut stream, &error_url).await;
                     return Err(e);
                 }
@@ -469,6 +477,41 @@ enum OrgPick {
     NeedPrompt(Vec<OrgInfo>),
 }
 
+/// The `--org` value is not one of the user's organizations.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct OrgNotFound(String);
+
+/// Error code the login page receives for a failed org resolution. The page
+/// can name the reason only when the CLI knows it, so the not-a-member case
+/// has its own code and everything else (a failed list-orgs call, a bad
+/// picker answer) keeps the generic one.
+fn org_error_code(err: &anyhow::Error) -> &'static str {
+    if err.is::<OrgNotFound>() {
+        "org_not_member"
+    } else {
+        "org_resolution_failed"
+    }
+}
+
+/// Minutes the login link is announced to stay valid; the server's one-time
+/// code lives 300 seconds.
+const LOGIN_EXPIRY_MINUTES: u64 = 5;
+
+/// Wait for the browser callback, giving up when the announced expiry passes.
+async fn wait_within_login_expiry<T>(
+    expiry: std::time::Duration,
+    callback: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(expiry, callback).await {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "login expired after {LOGIN_EXPIRY_MINUTES} minutes. \
+             Run `avocado connect auth login` again."
+        ),
+    }
+}
+
 /// Decide which org to scope the about-to-be-minted CLI token to.
 ///
 /// Resolution order:
@@ -503,7 +546,10 @@ fn pick_org(orgs: Vec<OrgInfo>, org_hint: Option<&str>, output: OutputFormat) ->
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                anyhow::bail!("organization '{hint}' not found. Available: {available}");
+                Err(OrgNotFound(format!(
+                    "organization '{hint}' not found. Available: {available}"
+                ))
+                .into())
             }
         };
     }
@@ -1082,5 +1128,50 @@ mod tests {
             OrgPick::Resolved(o) => assert_eq!(o.id, "uuid-1"),
             other => panic!("expected Resolved, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn login_wait_ends_with_an_expired_error_when_the_expiry_passes() {
+        let err = wait_within_login_expiry(
+            std::time::Duration::from_millis(20),
+            std::future::pending::<Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "login expired after 5 minutes. Run `avocado connect auth login` again."
+        );
+    }
+
+    #[tokio::test]
+    async fn login_wait_returns_the_callback_that_arrives_before_the_expiry() {
+        let got = wait_within_login_expiry(std::time::Duration::from_secs(5), async {
+            Ok::<_, anyhow::Error>(7)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(got, 7);
+    }
+
+    #[test]
+    fn org_hint_the_user_is_not_a_member_of_gets_its_own_browser_error_code() {
+        let err = pick_org(
+            vec![org("uuid-1", "Acme")],
+            Some("uuid-other"),
+            OutputFormat::Human,
+        )
+        .unwrap_err();
+
+        assert_eq!(org_error_code(&err), "org_not_member");
+    }
+
+    #[test]
+    fn other_org_resolution_failures_keep_the_generic_browser_error_code() {
+        let err = anyhow::anyhow!("list-orgs failed (500 Internal Server Error): boom");
+
+        assert_eq!(org_error_code(&err), "org_resolution_failed");
     }
 }
