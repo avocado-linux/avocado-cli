@@ -1232,7 +1232,7 @@ mod github_stub {
             let cert_pem = key.cert.pem();
             let der = key.cert.der().clone();
             let pkcs8 = rustls::pki_types::PrivateKeyDer::Pkcs8(
-                rustls::pki_types::PrivatePkcs8KeyDer::from(key.key_pair.serialize_der()),
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()),
             );
             let tls = Arc::new(
                 rustls::ServerConfig::builder_with_provider(Arc::new(

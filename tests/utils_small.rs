@@ -643,7 +643,7 @@ impl FakeGithub {
             .with_no_client_auth()
             .with_single_cert(
                 vec![key.cert.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(key.key_pair.serialize_der()).into(),
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
             )
             .unwrap(),
         );
