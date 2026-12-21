@@ -93,9 +93,12 @@ impl TlsMaterial {
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(chain.leaf_key.serialize_der()));
         // `with_single_cert` fails unless the key matches the leaf's public key,
         // so a successful build is evidence the leaf and its key are consistent.
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key_der)?;
+        let server_config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)?;
 
         // The CA key (chain.ca_key) is dropped here with `chain`: nothing retains
         // it past leaf signing, so it can never reach a payload (D8).

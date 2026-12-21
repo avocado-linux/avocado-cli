@@ -1235,10 +1235,14 @@ mod github_stub {
                 rustls::pki_types::PrivatePkcs8KeyDer::from(key.key_pair.serialize_der()),
             );
             let tls = Arc::new(
-                rustls::ServerConfig::builder()
-                    .with_no_client_auth()
-                    .with_single_cert(vec![der], pkcs8)
-                    .expect("server config"),
+                rustls::ServerConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![der], pkcs8)
+                .expect("server config"),
             );
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
