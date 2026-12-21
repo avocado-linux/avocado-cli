@@ -4781,7 +4781,10 @@ impl Config {
         Ok(())
     }
 
-    fn load_from_yaml_str_for_target(content: &str, target: Option<&str>) -> Result<Self> {
+    pub(crate) fn load_from_yaml_str_for_target(
+        content: &str,
+        target: Option<&str>,
+    ) -> Result<Self> {
         // Parse YAML into a Value first
         let mut parsed: serde_yaml::Value =
             serde_yaml::from_str(content).with_context(|| "Failed to parse YAML configuration")?;

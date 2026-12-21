@@ -1013,7 +1013,7 @@ fn browser_login_with_an_unknown_org_flag_lists_the_available_orgs() {
     let resp = login.callback_ok("c1");
     assert_eq!(
         location(&resp),
-        format!("{}/cli/login?error=org_resolution_failed", api.base_url())
+        format!("{}/cli/login?error=org_not_member", api.base_url())
     );
     login
         .finish()
