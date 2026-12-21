@@ -422,9 +422,6 @@ fn send_signal(pid: u32, sig: libc::c_int) {
 
 /// Run the supervisor loop until killed.
 pub async fn run(args: RunArgs) -> Result<()> {
-    std::fs::write(&args.pid_file, std::process::id().to_string())
-        .with_context(|| format!("writing {}", args.pid_file.display()))?;
-
     let state = Arc::new(State {
         paused: AtomicBool::new(false),
         active_conns: AtomicUsize::new(0),
@@ -478,6 +475,11 @@ pub async fn run(args: RunArgs) -> Result<()> {
         "supervisor: infra docker listening on {} → SSH→/run/docker.sock (idle-exempt)",
         infra_unix_listener.describe(&args.docker_socket_stream)
     );
+
+    // vm start treats our PID as the readiness signal. Publish it only
+    // once we own all four listeners, including the infra Docker socket.
+    std::fs::write(&args.pid_file, std::process::id().to_string())
+        .with_context(|| format!("writing {}", args.pid_file.display()))?;
 
     if args.idle_after_secs > 0 {
         let state_t = state.clone();

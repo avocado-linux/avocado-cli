@@ -658,3 +658,309 @@ fn a_refused_archive_creates_no_volume_and_leaves_the_project_config_alone() {
         .collect();
     assert!(created.is_empty(), "a volume was created: {created:?}");
 }
+
+#[test]
+fn archive_without_a_project_avocado_directory_still_loads() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[Item::File(
+            "avocado-state/config/avocado.yaml",
+            b"default_target: t\n",
+        )],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(
+        out.status.success(),
+        "load must succeed: {}",
+        combined(&out)
+    );
+    assert!(fx.project().join("avocado.yaml").is_file());
+}
+
+#[test]
+fn unreadable_directory_under_config_avocado_is_refused_and_named() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root reads a mode 000 directory");
+        return;
+    }
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    // The directory entry comes last: its mode applies after the file inside
+    // it was written, so extraction succeeds and the shape check cannot list it.
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::File("avocado-state/config/.avocado/sub/hidden", b"x"),
+            Item::Dir("avocado-state/config/.avocado/sub", 0o000),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert!(
+        combined(&out).contains(".avocado/sub"),
+        "the error must name the directory: {}",
+        combined(&out)
+    );
+    assert!(
+        fs::symlink_metadata(fx.project().join(".avocado/sub")).is_err(),
+        "the refused archive restored part of the tree"
+    );
+    assert!(
+        fs::read_dir(fx.engine.tmp()).unwrap().next().is_none(),
+        "the rejected archive left an unreadable extraction tree behind"
+    );
+}
+
+#[test]
+fn symlink_chain_that_stays_in_the_tree_loads() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::File("avocado-state/config/.avocado/real", b"r"),
+            Item::Symlink("avocado-state/config/.avocado/mid", "real"),
+            Item::Symlink("avocado-state/config/.avocado/top", "mid"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(
+        out.status.success(),
+        "load must succeed: {}",
+        combined(&out)
+    );
+    assert_eq!(
+        fs::read_link(fx.project().join(".avocado/top")).unwrap(),
+        Path::new("mid")
+    );
+}
+
+#[test]
+fn symlink_to_a_link_that_leaves_the_tree_is_refused() {
+    let fx = Fixture::new();
+    let outside = fx.outside_dir();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::Symlink(
+                "avocado-state/config/.avocado/mid",
+                outside.to_str().unwrap(),
+            ),
+            Item::Symlink("avocado-state/config/.avocado/top", "mid"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert!(
+        combined(&out).contains(".avocado/mid"),
+        "the error must name the escaping link: {}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn symlink_that_points_at_its_own_directory_is_refused() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::Dir("avocado-state/config/.avocado/sub", 0o755),
+            Item::Symlink("avocado-state/config/.avocado/sub/self", "."),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+    assert!(
+        combined(&out).contains(".avocado/sub/self"),
+        "the error must name the symlink: {}",
+        combined(&out)
+    );
+}
+
+#[test]
+fn nested_relative_symlink_inside_the_tree_loads() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::Dir("avocado-state/config/.avocado/a", 0o755),
+            Item::Dir("avocado-state/config/.avocado/a/b", 0o755),
+            Item::File("avocado-state/config/.avocado/a/b/file", b"f"),
+            Item::Symlink("avocado-state/config/.avocado/a/link", "b/file"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(
+        out.status.success(),
+        "load must succeed: {}",
+        combined(&out)
+    );
+    let link = fx.project().join(".avocado/a/link");
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("b/file"));
+    assert_eq!(fs::read_to_string(&link).unwrap(), "f");
+}
+
+/// Staged overlays copy the user's overlay symlinks verbatim, so an absolute
+/// `/dev/null` mask or a `../x.service` link is normal there.
+const STAGED_LINKS: [(&str, &str); 2] = [
+    ("rootfs/etc/systemd/system/masked.service", "/dev/null"),
+    ("rootfs/etc/systemd/system/wants/x.service", "../x.service"),
+];
+
+fn assert_staging_skipped_under(root: &str, extra_dirs: &[&str]) {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    let names: Vec<String> = STAGED_LINKS
+        .iter()
+        .map(|(rel, _)| format!("avocado-state/{root}/.avocado/overlay-staging/{rel}"))
+        .collect();
+    let mut items: Vec<Item> = extra_dirs.iter().map(|d| Item::Dir(d, 0o755)).collect();
+    for (name, (_, target)) in names.iter().zip(STAGED_LINKS) {
+        items.push(Item::Symlink(name, target));
+    }
+
+    write_archive(&archive, &items);
+    let out = fx.load(&archive);
+
+    assert!(
+        out.status.success(),
+        "load must succeed: {}",
+        combined(&out)
+    );
+    assert!(!fx
+        .project()
+        .join(".avocado/overlay-staging")
+        .try_exists()
+        .unwrap());
+}
+
+#[test]
+fn config_restore_skips_staged_overlay_links() {
+    assert_staging_skipped_under("config", &["avocado-state/config/.avocado"]);
+}
+
+#[test]
+fn src_restore_skips_staged_overlay_links() {
+    assert_staging_skipped_under("src", &["avocado-state/src", "avocado-state/src/.avocado"]);
+}
+
+#[test]
+fn unreadable_staging_is_discarded_but_nested_staging_is_restored() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("./avocado-state/config/.avocado/overlay-staging", 0o000),
+            Item::File("avocado-state/src/.avocado/sub/overlay-staging/keep", b"ok"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+    assert!(out.status.success(), "{}", combined(&out));
+    let tree = fx.project().join(".avocado");
+    assert!(!tree.join("overlay-staging").try_exists().unwrap());
+    assert_eq!(
+        fs::read(tree.join("sub/overlay-staging/keep")).unwrap(),
+        b"ok"
+    );
+}
+
+#[test]
+fn restored_links_cannot_alias_existing_overlay_staging() {
+    let fx = Fixture::new();
+    let archive = fx.work.path().join("a.tar.gz");
+    let staged = fx.project().join(".avocado/overlay-staging");
+    fs::create_dir_all(&staged).unwrap();
+    write_archive(
+        &archive,
+        &[
+            Item::Symlink("avocado-state/config/.avocado/feeds", "alias"),
+            Item::Symlink("avocado-state/src/.avocado/alias", "overlay-staging/rootfs"),
+        ],
+    );
+
+    let out = fx.load(&archive);
+    assert!(!out.status.success(), "{}", combined(&out));
+    assert!(
+        combined(&out).contains(".avocado/alias"),
+        "{}",
+        combined(&out)
+    );
+    assert!(!fx.project().join(".avocado/feeds").is_symlink());
+    assert!(staged.is_dir());
+}
+
+#[test]
+fn escaping_links_outside_overlay_staging_are_still_refused() {
+    for (name, target) in [
+        ("avocado-state/config/.avocado/feeds", "/dev/null"),
+        ("avocado-state/config/.avocado/feeds", "../x.service"),
+        (
+            "avocado-state/config/.avocado/sub/overlay-staging",
+            "../x.service",
+        ),
+    ] {
+        let fx = Fixture::new();
+        let archive = fx.work.path().join("a.tar.gz");
+        write_archive(
+            &archive,
+            &[
+                Item::Dir("avocado-state/config/.avocado", 0o755),
+                Item::Dir("avocado-state/config/.avocado/sub", 0o755),
+                Item::Symlink(name, target),
+            ],
+        );
+
+        let out = fx.load(&archive);
+
+        assert!(
+            !out.status.success(),
+            "{name} -> {target} must be refused: {}",
+            combined(&out)
+        );
+    }
+}
+
+#[test]
+fn symlinked_overlay_staging_directory_is_still_refused() {
+    let fx = Fixture::new();
+    let outside = fx.outside_dir();
+    let archive = fx.work.path().join("a.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            Item::Dir("avocado-state/config/.avocado", 0o755),
+            Item::Symlink(
+                "avocado-state/config/.avocado/overlay-staging",
+                outside.to_str().unwrap(),
+            ),
+        ],
+    );
+
+    let out = fx.load(&archive);
+
+    assert!(!out.status.success(), "load must fail: {}", combined(&out));
+}
