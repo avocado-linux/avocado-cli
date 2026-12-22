@@ -49,7 +49,7 @@ jobs:
     needs: [check-version, test, security]
     steps:
       - name: Create draft release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           draft: true
           generate_release_notes: true
@@ -112,12 +112,12 @@ jobs:
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         if: ${{ contains(fromJSON('["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]'), matrix.target) }}
         with:
           tool: cross
@@ -231,7 +231,7 @@ jobs:
 
       - name: Upload Release
         if: ${{ matrix.target != 'aarch64-unknown-linux-musl' }}
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           # Keep the release a draft: the publish job is the only place it flips.
           draft: true
@@ -243,7 +243,7 @@ jobs:
       # binary; that job uploads it to the release.
       - name: Hold aarch64 musl archive for its smoke test
         if: ${{ matrix.target == 'aarch64-unknown-linux-musl' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-aarch64-unknown-linux-musl
           path: |
@@ -272,7 +272,7 @@ jobs:
           scripts/release-smoke.sh ./avocado "$GITHUB_REF_NAME"
 
       - name: Upload Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           draft: true
           files: |
@@ -332,7 +332,7 @@ jobs:
           sha256sum -c SHA256SUMS
 
       - name: Upload SHA256SUMS to release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           draft: true
           files: dist/SHA256SUMS

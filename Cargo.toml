@@ -71,7 +71,7 @@ gzp = { version = "2.0", default-features = false, features = ["deflate_rust"] }
 tar = "0.4.41"
 uuid = { version = "1.0", features = ["v4", "v5"] }
 libc = "0.2"
-walkdir = "2.4"
+walkdir = "3.0"
 globset = "0.4"
 tempfile = "3.0"
 regex = "1.0"
@@ -84,7 +84,7 @@ ed25519-compact = "2.2"
 # the tree through rustls/rcgen, so this links no new crypto library.
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 rand = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 sha2 = "0.11"
 blake3 = "1.5"
 chrono = { version = "0.4", features = ["serde"] }
@@ -101,7 +101,7 @@ num_cpus = "1.16"
 axum = "0.8"
 rustls = "0.23"
 tokio-rustls = "0.26"
-rcgen = { version = "0.13", default-features = false, features = [
+rcgen = { version = "0.14", default-features = false, features = [
     "crypto",
     "pem",
     "aws_lc_rs",
@@ -115,7 +115,7 @@ bollard = "0.21"
 # Process liveness and termination for the `avocado vm` lifecycle on Windows,
 # where there is no kill(2). Already in the dependency graph via tokio.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Console",
     "Win32_System_IO",
