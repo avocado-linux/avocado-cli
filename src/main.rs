@@ -499,6 +499,12 @@ enum Commands {
         /// directory, writes `<runtime>-<target>.bundle` inside it.
         #[arg(long = "pack", conflicts_with_all = ["list", "bundle"])]
         pack: Option<std::path::PathBuf>,
+        /// With `--pack` or `--rubicon`: put the packages of the installed SDK
+        /// and the source of every fetched extension into the bundle, so that
+        /// the machine that replays it needs no package feed. The first upload
+        /// grows by a few hundred MiB.
+        #[arg(long = "carry-sdk")]
+        carry_sdk: bool,
         /// Provision from a bundle with only the SDK installed (no build
         /// tree): a bundle directory made by `--pack`, or a job's spec.json
         /// (bundle.json + blob URLs). Blobs are cached by sha256 under
@@ -2729,6 +2735,7 @@ async fn main() -> Result<()> {
             dnf_args,
             list,
             pack,
+            carry_sdk,
             bundle,
             exec,
             remote,
@@ -2745,6 +2752,20 @@ async fn main() -> Result<()> {
                 anyhow::bail!(
                     "--rubicon cannot be combined with --list, --pack, --bundle or --out"
                 );
+            }
+            if carry_sdk {
+                if pack.is_none() && rubicon.is_none() {
+                    anyhow::bail!(
+                        "--carry-sdk needs --pack <DIR> or --rubicon <BOARD>: it adds the SDK's \
+                         packages to the bundle that they make"
+                    );
+                }
+                if cli.runs_on.is_some() {
+                    anyhow::bail!(
+                        "--carry-sdk cannot be combined with --runs-on: the SDK is not on this \
+                         machine"
+                    );
+                }
             }
             check_provision_output(output, bundle.is_some(), rubicon.is_some())?;
             // Before `--bundle` returns: a hub replays every job as `provision --bundle
@@ -2811,7 +2832,8 @@ async fn main() -> Result<()> {
                     nfs_port: cli.nfs_port,
                     sdk_arch: cli.sdk_arch.clone(),
                 })
-                .with_pack(pack);
+                .with_pack(pack)
+                .with_carry_sdk(carry_sdk);
             if let Some(rubicon) = rubicon {
                 return avocado_cli::commands::provision_remote::RemoteProvision {
                     rubicon,

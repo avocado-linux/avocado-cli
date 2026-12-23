@@ -1798,7 +1798,7 @@ fn a_connect_command_still_running_is_polled_again() {
 // avocado provision --rubicon (the binary, the fake engine and the fake ssh)
 // ===========================================================================
 
-use avocado_cli::commands::provision_bundle::stage_dir;
+use avocado_cli::commands::provision_bundle::{stage_dir, LARGE_FILE};
 use avocado_cli::utils::lockfile::LockFile;
 use fake_engine::FakeEngine;
 use std::process::Output;
@@ -1889,11 +1889,65 @@ impl Rig {
         );
     }
 
+    /// A set of SDK packages as the container's collection step leaves it, one
+    /// large package and one small one, and a `createrepo_c` that only makes
+    /// the index directory. Returns the large package's name and content.
+    fn collected_set(&self) -> (&'static str, Vec<u8>) {
+        use std::os::unix::fs::PermissionsExt;
+        let large = "gcc-14-r0.x86_64.rpm";
+        let small = "bash-5-r0.x86_64.rpm";
+        let mut body = large.as_bytes().to_vec();
+        body.resize(LARGE_FILE as usize, 0);
+        let stage = self
+            .project
+            .path()
+            .join(format!(".avocado/bundle-packages/default-{TARGET}"));
+        fs::create_dir_all(stage.join("rpms")).unwrap();
+        fs::write(stage.join("rpms").join(large), &body).unwrap();
+        fs::write(stage.join("rpms").join(small), small).unwrap();
+        let digest = sha_of(b"header");
+        let list = format!("bash-5-r0.x86_64\t{digest}\ngcc-14-r0.x86_64\t{digest}\n");
+        fs::write(stage.join("installed.tsv"), &list).unwrap();
+        fs::write(stage.join("packed.tsv"), &list).unwrap();
+        fs::write(stage.join("missing-ext"), "").unwrap();
+        fs::write(stage.join("arch"), format!("{}\n", std::env::consts::ARCH)).unwrap();
+
+        let bin = self.engine.home().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("createrepo_c");
+        fs::write(
+            &tool,
+            "#!/bin/sh\nset -e\nfor dir; do :; done\nmkdir \"$dir/repodata\"\n\
+             echo index >\"$dir/repodata/repomd.xml\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        (large, body)
+    }
+
+    /// Whether a container was given the script that collects the packages.
+    fn collected(&self) -> bool {
+        self.engine.calls().iter().any(|c| {
+            c.argv.iter().any(|a| a.contains("--downloadonly"))
+                || c.stdin_text().contains("--downloadonly")
+        })
+    }
+
     fn avocado(&self, args: &[&str]) -> Output {
         let mut argv = vec!["--offline", "--no-stamps"];
         argv.extend_from_slice(args);
         let mut cmd = self.engine.command(env!("CARGO_BIN_EXE_avocado"), &argv);
-        cmd.env("AVOCADO_REPO_URL", "http://127.0.0.1:9")
+        let path = cmd
+            .get_envs()
+            .find_map(|(key, value)| value.filter(|_| key == "PATH"))
+            .expect("the fake engine sets PATH");
+        let path = format!(
+            "{}:{}",
+            self.engine.home().join("bin").display(),
+            path.to_string_lossy()
+        );
+        cmd.env("PATH", path)
+            .env("AVOCADO_REPO_URL", "http://127.0.0.1:9")
             .env("FAKE_SSH_DIR", self.ssh.dir.path())
             .env("FAKE_SSH_RECORD_STDIN", "1")
             .env_remove("AVOCADO_RUNTIME")
@@ -2269,4 +2323,164 @@ fn provision_through_connect_that_fails_reports_the_job_result() {
         text.contains("provision job did not pass: board offline"),
         "{text}"
     );
+}
+
+// ===========================================================================
+// avocado provision --carry-sdk
+// ===========================================================================
+
+const NEEDS_A_BUNDLE: &str = "--carry-sdk needs --pack <DIR> or --rubicon <BOARD>: \
+                              it adds the SDK's packages to the bundle that they make";
+
+/// `args` with `--carry-sdk` must fail with `message` before any program that
+/// the provision would drive has run.
+fn assert_carry_sdk_refused(args: &[&str], message: &str) {
+    let rig = Rig::new("");
+    let out = rig.avocado(args);
+    let text = out_text(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(message), "missing {message:?} in:\n{text}");
+    assert_eq!(rig.engine.calls(), Vec::new(), "{text}");
+    assert_eq!(rig.ssh.calls(), Vec::<Vec<String>>::new(), "{text}");
+}
+
+#[test]
+fn carry_sdk_without_pack_or_rubicon_is_refused_before_a_provision_starts() {
+    assert_carry_sdk_refused(&["provision", "default", "--carry-sdk"], NEEDS_A_BUNDLE);
+}
+
+#[test]
+fn carry_sdk_with_list_is_refused_naming_pack_and_rubicon() {
+    assert_carry_sdk_refused(&["provision", "--list", "--carry-sdk"], NEEDS_A_BUNDLE);
+}
+
+#[test]
+fn carry_sdk_with_bundle_is_refused_naming_pack_and_rubicon() {
+    assert_carry_sdk_refused(
+        &["provision", "--bundle", "some.bundle", "--carry-sdk"],
+        NEEDS_A_BUNDLE,
+    );
+}
+
+#[test]
+fn carry_sdk_with_runs_on_is_refused_without_calling_docker_or_ssh() {
+    assert_carry_sdk_refused(
+        &[
+            "--runs-on",
+            "user@builder",
+            "provision",
+            "default",
+            "--pack",
+            "out",
+            "--carry-sdk",
+        ],
+        "--carry-sdk cannot be combined with --runs-on: the SDK is not on this machine",
+    );
+}
+
+/// The bundle that a provision through Connect registered, and the digests it
+/// asked Connect about.
+fn provision_to_connect(rig: &Rig, extra: &[&str]) -> (Value, Vec<String>) {
+    let api = connect_api(json!({"status": "pass"}));
+    rig.login(&api);
+    let mut args = vec![
+        "provision",
+        "default",
+        "--rubicon",
+        "thor",
+        "--via",
+        "connect",
+    ];
+    args.extend_from_slice(extra);
+    let out = rig.avocado(&args);
+    assert_eq!(out.status.code(), Some(0), "{}", out_text(&out));
+    let created = api
+        .requests_to("POST", "/api/orgs/org-1/provision-bundles")
+        .pop()
+        .unwrap()
+        .json();
+    let asked = api
+        .requests_to("POST", "/api/orgs/org-1/blobs/missing")
+        .pop()
+        .unwrap()
+        .json();
+    let mut asked: Vec<String> = serde_json::from_value(asked["sha256"].clone()).unwrap();
+    asked.sort();
+    (created["bundle"]["bundle_json"].clone(), asked)
+}
+
+fn sorted<const N: usize>(mut digests: [String; N]) -> [String; N] {
+    digests.sort();
+    digests
+}
+
+#[test]
+fn carry_sdk_through_connect_sends_a_format_3_bundle_with_every_package_blob() {
+    let rig = Rig::new("");
+    let (name, body) = rig.collected_set();
+
+    let (bundle, asked) = provision_to_connect(&rig, &["--carry-sdk"]);
+
+    assert!(rig.collected(), "the SDK packages were not collected");
+    assert_eq!(bundle["format"], 3);
+    let set = &bundle["sdk_packages"];
+    assert_eq!(set["arch"], std::env::consts::ARCH);
+    assert_eq!(
+        set["files"],
+        json!([{"name": name, "sha256": sha_of(&body), "size": body.len()}])
+    );
+    let archive = set["archive"]["sha256"].as_str().unwrap().to_string();
+    assert_eq!(asked, sorted([sha_of(BLOB), sha_of(&body), archive]));
+    assert!(!bundle.to_string().contains("127.0.0.1"), "{bundle}");
+}
+
+#[test]
+fn carry_sdk_through_this_machines_vm_hands_the_agent_every_package_blob() {
+    let mut rig = Rig::new("");
+    let (_, body) = rig.collected_set();
+    rig.vm_with(&[("10.0.0.5", None)]);
+    rig.ssh
+        .on_match("\"op\":\"inventory\"", 0, THOR_INVENTORY, "");
+    rig.ssh.on_match(
+        "\"command\":\"provision\"",
+        0,
+        r#"{"type":"command_result","status":"completed","result":{"status":"pass"}}"#,
+        "",
+    );
+
+    let out = rig.avocado(&["provision", "default", "--rubicon", "thor", "--carry-sdk"]);
+
+    assert_eq!(out.status.code(), Some(0), "{}", out_text(&out));
+    let request = rig.agent_request("provision");
+    let bundle = &request["params"]["bundle"];
+    assert_eq!(bundle["bundle_json"]["format"], 3);
+    let archive = bundle["bundle_json"]["sdk_packages"]["archive"]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let blobs = bundle["blobs"].as_array().unwrap();
+    let mut handed: Vec<&str> = blobs
+        .iter()
+        .map(|b| b["sha256"].as_str().unwrap())
+        .collect();
+    handed.sort();
+    assert_eq!(handed, sorted([sha_of(BLOB), sha_of(&body), archive]));
+    for blob in blobs {
+        let url = blob["url"].as_str().unwrap();
+        let file = format!("/blobs/{}", blob["sha256"].as_str().unwrap());
+        assert!(url.ends_with(&file), "{url}");
+    }
+}
+
+#[test]
+fn carry_sdk_left_out_sends_a_format_2_bundle_and_collects_nothing() {
+    let rig = Rig::new("");
+    rig.collected_set();
+
+    let (bundle, asked) = provision_to_connect(&rig, &[]);
+
+    assert!(!rig.collected(), "packages were collected without the flag");
+    assert_eq!(bundle["format"], 2);
+    assert_eq!(bundle.get("sdk_packages"), None);
+    assert_eq!(asked, [sha_of(BLOB)]);
 }

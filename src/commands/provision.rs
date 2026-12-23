@@ -47,6 +47,7 @@ pub struct ProvisionConfig {
 pub struct ProvisionCommand {
     config: ProvisionConfig,
     pack: Option<std::path::PathBuf>,
+    carry_sdk: bool,
     /// Pre-composed configuration to avoid reloading
     composed_config: Option<Arc<ComposedConfig>>,
 }
@@ -63,12 +64,19 @@ impl ProvisionCommand {
         Self {
             config,
             pack: None,
+            carry_sdk: false,
             composed_config: None,
         }
     }
 
     pub fn with_pack(mut self, out: Option<std::path::PathBuf>) -> Self {
         self.pack = out;
+        self
+    }
+
+    /// Put the SDK's packages into the bundle that a pack writes.
+    pub fn with_carry_sdk(mut self, carry: bool) -> Self {
+        self.carry_sdk = carry;
         self
     }
 
@@ -128,7 +136,8 @@ impl ProvisionCommand {
             },
         )
         .with_composed_config(composed)
-        .with_pack(self.pack.clone());
+        .with_pack(self.pack.clone())
+        .with_carry_sdk(self.carry_sdk);
 
         runtime_provision_cmd.execute().await
     }
