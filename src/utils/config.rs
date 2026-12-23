@@ -896,6 +896,139 @@ pub struct RuntimeConfig {
     /// Container Dev Mode configuration. Presence of this block enables the
     /// feature for this runtime; an absent block means the feature is off.
     pub container_dev: Option<ContainerDevConfig>,
+    /// Post-update health gate carried into the OS bundle. Absent means the
+    /// bundle declares no gate.
+    pub health: Option<HealthConfig>,
+}
+
+/// A runtime's `health` block, the conditions the device must meet after an
+/// update before it is committed. Bounds match stone's and avocadoctl's
+/// `validate_health`; checked at load by [`HealthConfig::validate`].
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+pub struct HealthConfig {
+    pub units: Option<Vec<String>>,
+    pub commands: Option<Vec<Vec<String>>>,
+    /// `none` (default) or `default-route`.
+    pub network: Option<String>,
+    pub settle_seconds: Option<u32>,
+    pub deadline_seconds: Option<u32>,
+    /// Keys this build does not know. Collected rather than denied so the
+    /// error can name the runtime, which a serde `deny_unknown_fields` error
+    /// cannot.
+    #[serde(flatten, skip_serializing)]
+    pub unknown: BTreeMap<String, serde_yaml::Value>,
+}
+
+pub(crate) const HEALTH_DEFAULT_SETTLE_SECONDS: u32 = 10;
+pub(crate) const HEALTH_DEFAULT_DEADLINE_SECONDS: u32 = 300;
+const HEALTH_MIN_WINDOW_SECONDS: u32 = 30;
+const HEALTH_MAX_ITEMS: usize = 16;
+const HEALTH_MAX_UNIT_NAME_BYTES: usize = 255;
+
+impl HealthConfig {
+    /// Refuse a block stone would refuse, naming the runtime and the key.
+    pub fn validate(&self, runtime: &str) -> Result<()> {
+        let bad = |key: &str, msg: String| -> Result<()> {
+            anyhow::bail!("runtimes.{runtime}.health.{key}: {msg}")
+        };
+        if let Some(key) = self.unknown.keys().next() {
+            return bad(
+                key,
+                "unknown key (expected units, commands, network, settle_seconds, \
+                 deadline_seconds)"
+                    .to_string(),
+            );
+        }
+        let settle = self.settle_seconds.unwrap_or(HEALTH_DEFAULT_SETTLE_SECONDS);
+        let deadline = self
+            .deadline_seconds
+            .unwrap_or(HEALTH_DEFAULT_DEADLINE_SECONDS);
+        if !(30..=3600).contains(&deadline) {
+            return bad(
+                "deadline_seconds",
+                format!("must be between 30 and 3600, got {deadline}"),
+            );
+        }
+        if deadline.saturating_sub(settle) < HEALTH_MIN_WINDOW_SECONDS {
+            return bad(
+                "deadline_seconds",
+                format!(
+                    "({deadline}) must be at least {HEALTH_MIN_WINDOW_SECONDS} more than \
+                     settle_seconds ({settle})"
+                ),
+            );
+        }
+        let network_set = match self.network.as_deref() {
+            None | Some("none") => false,
+            Some("default-route") => true,
+            Some(other) => {
+                return bad(
+                    "network",
+                    format!("must be none or default-route, got {other:?}"),
+                )
+            }
+        };
+        let units = self.units.as_deref().unwrap_or_default();
+        let commands = self.commands.as_deref().unwrap_or_default();
+        if units.is_empty() && commands.is_empty() && !network_set {
+            return bad(
+                "units",
+                "no condition: declare units, commands or a network check".to_string(),
+            );
+        }
+        if units.len() > HEALTH_MAX_ITEMS {
+            return bad(
+                "units",
+                format!(
+                    "has {} entries, at most {HEALTH_MAX_ITEMS} are allowed",
+                    units.len()
+                ),
+            );
+        }
+        for (i, unit) in units.iter().enumerate() {
+            if let Err(why) = check_health_unit_name(unit) {
+                return bad(&format!("units[{i}]"), format!("{unit:?} {why}"));
+            }
+        }
+        if commands.len() > HEALTH_MAX_ITEMS {
+            return bad(
+                "commands",
+                format!(
+                    "has {} entries, at most {HEALTH_MAX_ITEMS} are allowed",
+                    commands.len()
+                ),
+            );
+        }
+        for (i, cmd) in commands.iter().enumerate() {
+            if cmd.first().is_none_or(|prog| prog.is_empty()) {
+                return bad(
+                    &format!("commands[{i}]"),
+                    "must be a non-empty argument list with a non-empty program".to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_health_unit_name(unit: &str) -> std::result::Result<(), &'static str> {
+    let charset_ok = !unit.is_empty()
+        && unit
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '@' | '\\'));
+    if !charset_ok {
+        return Err("must be a non-empty unit name of letters, digits and : - _ . @ \\");
+    }
+    if unit.len() > HEALTH_MAX_UNIT_NAME_BYTES {
+        return Err("is longer than 255 characters");
+    }
+    if unit.starts_with('@') {
+        return Err("has no unit prefix before '@'");
+    }
+    if unit.ends_with('@') || unit.contains("@.") {
+        return Err("is a template unit without an instance");
+    }
+    Ok(())
 }
 
 /// Container settings by name, in Docker Compose's spelling. The structured
@@ -4876,6 +5009,7 @@ impl Config {
             initramfs: initramfs_ref,
             var: None,
             container_dev: None,
+            health: None,
         };
         let mut map = self.runtimes.take().unwrap_or_default();
         map.insert("default".to_string(), synth);
@@ -5108,6 +5242,11 @@ impl Config {
     /// runtime overrides and unset fields skip this check; only `Named(...)`
     /// refs are validated here.
     pub fn validate_runtime_refs(&self) -> Result<()> {
+        for (name, rt) in self.runtimes.iter().flatten() {
+            if let Some(health) = &rt.health {
+                health.validate(name)?;
+            }
+        }
         if let Some(default_rt) = self.default_runtime.as_deref() {
             let defined = self
                 .runtimes
@@ -19274,5 +19413,156 @@ sdk:
                 "unknown key 'sdk.compile.my-app.package.post_instal' is ignored; did you mean 'post_install'?"
             ]
         );
+    }
+
+    fn load_runtime_health(health: Option<&str>) -> Result<Config> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("avocado.yaml");
+        let block = health
+            .map(|h| {
+                let body: String = h.lines().map(|l| format!("      {l}\n")).collect();
+                format!("    health:\n{body}")
+            })
+            .unwrap_or_default();
+        std::fs::write(
+            &path,
+            format!(
+                "default_target: qemux86-64\nruntimes:\n  dev:\n    target: qemux86-64\n{block}"
+            ),
+        )
+        .unwrap();
+        Config::load_composed(&path, Some("qemux86-64")).map(|c| c.config)
+    }
+
+    fn runtime_health_err(health: &str) -> String {
+        format!(
+            "{:#}",
+            load_runtime_health(Some(health)).expect_err("must be refused")
+        )
+    }
+
+    #[test]
+    fn runtime_health_valid_block_loads_with_defaults_unset() {
+        let cfg = load_runtime_health(Some("units: [a.service]")).unwrap();
+        let h = cfg.runtimes.unwrap()["dev"].health.clone().unwrap();
+        assert_eq!(h.units, Some(vec!["a.service".to_string()]));
+        assert_eq!(h.network, None);
+        assert_eq!(h.settle_seconds, None);
+        assert_eq!(h.deadline_seconds, None);
+    }
+
+    #[test]
+    fn runtime_health_unknown_key_names_runtime_and_key() {
+        let msg = runtime_health_err("units: [a.service]\nunitz: [b.service]");
+        assert!(msg.contains("dev") && msg.contains("unitz"), "{msg}");
+    }
+
+    #[test]
+    fn runtime_health_deadline_29_is_refused() {
+        let msg = runtime_health_err("units: [a.service]\nsettle_seconds: 0\ndeadline_seconds: 29");
+        assert!(
+            msg.contains("dev") && msg.contains("deadline_seconds"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn runtime_health_deadline_3601_is_refused() {
+        let msg = runtime_health_err("units: [a.service]\ndeadline_seconds: 3601");
+        assert!(
+            msg.contains("dev") && msg.contains("deadline_seconds"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn runtime_health_deadline_30_and_3600_load() {
+        load_runtime_health(Some(
+            "units: [a.service]\nsettle_seconds: 0\ndeadline_seconds: 30",
+        ))
+        .unwrap();
+        load_runtime_health(Some("units: [a.service]\ndeadline_seconds: 3600")).unwrap();
+    }
+
+    #[test]
+    fn runtime_health_settle_20_with_deadline_40_is_refused() {
+        let msg =
+            runtime_health_err("units: [a.service]\nsettle_seconds: 20\ndeadline_seconds: 40");
+        assert!(
+            msg.contains("dev") && msg.contains("settle_seconds"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn runtime_health_no_condition_is_refused() {
+        let msg = runtime_health_err("settle_seconds: 5");
+        assert!(msg.contains("dev") && msg.contains("no condition"), "{msg}");
+    }
+
+    #[test]
+    fn runtime_health_network_default_route_alone_is_a_condition() {
+        load_runtime_health(Some("network: default-route")).unwrap();
+    }
+
+    #[test]
+    fn runtime_health_17_commands_is_refused() {
+        let cmds = "[\"true\"],".repeat(17);
+        let msg = runtime_health_err(&format!("commands: [{cmds}]"));
+        assert!(msg.contains("dev") && msg.contains("commands"), "{msg}");
+    }
+
+    #[test]
+    fn runtime_health_17_units_is_refused() {
+        let units = (0..17)
+            .map(|i| format!("u{i}.service"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let msg = runtime_health_err(&format!("units: [{units}]"));
+        assert!(msg.contains("dev") && msg.contains("units"), "{msg}");
+    }
+
+    #[test]
+    fn runtime_health_unit_with_space_is_refused() {
+        let msg = runtime_health_err("units: [\"a b.service\"]");
+        assert!(msg.contains("dev") && msg.contains("units[0]"), "{msg}");
+    }
+
+    #[test]
+    fn runtime_health_template_without_instance_is_refused() {
+        let msg = runtime_health_err("units: [\"getty@.service\"]");
+        assert!(msg.contains("dev") && msg.contains("template"), "{msg}");
+    }
+
+    #[test]
+    fn runtime_health_unit_starting_with_at_is_refused() {
+        let msg = runtime_health_err("units: [\"@x.service\"]");
+        assert!(msg.contains("dev") && msg.contains("units[0]"), "{msg}");
+    }
+
+    #[test]
+    fn runtime_health_overlong_unit_is_refused() {
+        let unit = format!("{}.service", "a".repeat(250));
+        let msg = runtime_health_err(&format!("units: [{unit}]"));
+        assert!(msg.contains("dev") && msg.contains("255"), "{msg}");
+    }
+
+    #[test]
+    fn runtime_health_empty_command_or_program_is_refused() {
+        let msg = runtime_health_err("commands: [[]]");
+        assert!(msg.contains("dev") && msg.contains("commands[0]"), "{msg}");
+        let msg = runtime_health_err("commands: [[\"\", \"x\"]]");
+        assert!(msg.contains("dev") && msg.contains("commands[0]"), "{msg}");
+    }
+
+    #[test]
+    fn runtime_health_escaped_device_unit_passes() {
+        load_runtime_health(Some("units: ['dev-disk-by\\x2dlabel-var.device']")).unwrap();
+    }
+
+    #[test]
+    fn runtime_health_absent_block_is_unchanged() {
+        let cfg = load_runtime_health(None).unwrap();
+        assert!(cfg.runtimes.unwrap()["dev"].health.is_none());
     }
 }

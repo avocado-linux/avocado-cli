@@ -450,6 +450,61 @@ echo "Docker image priming complete.""#,
     })
 }
 
+/// Python helper spliced into the OTA tail: writes a copy of the stone manifest
+/// whose `update.health` is the stone manifest's own health plus the runtime's
+/// (`AVOCADO_RUNTIME_HEALTH`, the JSON the runtime manifest also carries, so
+/// the OS trial and the runtime trial judge the same conditions). Stone's own
+/// units and commands keep their order and come first, then the runtime's not
+/// already listed; `network` is `default-route` when either asks; settle and
+/// deadline take the larger value, a value stone omits counting as its
+/// default. Refuses, before stone runs, a union over 16 units or 16 commands.
+/// Writes nothing when the variable is unset or empty, so a runtime without
+/// health bundles the stone manifest as it is. Brace-free on purpose, like
+/// [`LINK_OR_COPY_PY`].
+pub(crate) const HEALTH_MERGE_PY: &str = r#"def merge_health(stone, rt, runtime, default_settle, default_deadline):
+    update = stone.get("update")
+    if not isinstance(update, dict):
+        update = dict()
+        stone["update"] = update
+    base = update.get("health")
+    if not isinstance(base, dict):
+        base = dict()
+    health = dict(base)
+    for key in ("units", "commands"):
+        merged = list(base.get(key) or [])
+        for item in rt.get(key) or []:
+            if item not in merged:
+                merged.append(item)
+        if len(merged) > 16:
+            sys.stderr.write("ERROR: runtime '" + runtime + "': the stone manifest's health and the runtime's health together list " + str(len(merged)) + " " + key + ", at most 16 are allowed.\n")
+            raise SystemExit(1)
+        if merged or key in base:
+            health[key] = merged
+    if base.get("network") == "default-route" or rt.get("network") == "default-route":
+        health["network"] = "default-route"
+    elif "network" in base or "network" in rt:
+        health["network"] = base.get("network", rt.get("network"))
+    health["settle_seconds"] = max(base.get("settle_seconds", default_settle), rt.get("settle_seconds", default_settle))
+    health["deadline_seconds"] = max(base.get("deadline_seconds", default_deadline), rt.get("deadline_seconds", default_deadline))
+    update["health"] = health
+    return stone
+
+def merge_health_file(src, dst, runtime, default_settle, default_deadline):
+    raw = os.environ.get("AVOCADO_RUNTIME_HEALTH", "")
+    if not raw:
+        return
+    try:
+        with open(src, "r") as f:
+            stone = json.load(f)
+    except ValueError as e:
+        sys.stderr.write("ERROR: runtime '" + runtime + "': the stone manifest " + src + " is not valid JSON: " + str(e) + "\n")
+        raise SystemExit(1)
+    merged = merge_health(stone, json.loads(raw), runtime, default_settle, default_deadline)
+    with open(dst, "w") as f:
+        json.dump(merged, f, indent=2)
+        f.write("\n")
+"#;
+
 /// The OTA half: everything an over-the-air update needs, rendered into the tail
 /// of the build script.
 ///
@@ -607,6 +662,23 @@ if [ -x "$AVOCADO_BUILD_HOOK" ]; then
     PATH="$AVOCADO_SDK_PREFIX/usr/bin:$PATH" "$AVOCADO_BUILD_HOOK" "$RUNTIME_NAME"
 fi
 
+# A runtime that declares `health` gets a copy of the stone manifest whose
+# update.health also carries it, so the OS trial checks the same conditions as
+# the runtime trial. The copy lives in the (just cleared) stone build dir, never
+# over $STONE_MANIFEST, which is the SDK's own file or the project's source and
+# is the same input on every build. A union over the limit stops the build here.
+# Without runtime health the manifest is bundled exactly as it is.
+if [ -n "${{AVOCADO_RUNTIME_HEALTH:-}}" ]; then
+    STONE_HEALTH_MANIFEST="$STONE_BUILD_DIR/stone-manifest.health.json"
+    mkdir -p "$STONE_BUILD_DIR"
+    python3 - "$STONE_MANIFEST" "$STONE_HEALTH_MANIFEST" "$RUNTIME_NAME" << 'HEALTHEOF' || exit 1
+import json, os, sys
+{health_merge}
+merge_health_file(sys.argv[1], sys.argv[2], sys.argv[3], {health_default_settle}, {health_default_deadline})
+HEALTHEOF
+    STONE_MANIFEST="$STONE_HEALTH_MANIFEST"
+fi
+
 echo -e "\033[94m[INFO]\033[0m Running stone bundle."
 echo -e "  Manifest:  $STONE_MANIFEST"
 echo -e "  Output:    $STONE_AOS_OUTPUT"
@@ -715,6 +787,9 @@ sign_amf "$AVOCADO_MANIFEST_PATH"
 "#,
         device_tree_overlay_section = r.device_tree_overlay_section,
         link_or_copy = crate::commands::runtime::build::LINK_OR_COPY_PY,
+        health_merge = HEALTH_MERGE_PY,
+        health_default_settle = crate::utils::config::HEALTH_DEFAULT_SETTLE_SECONDS,
+        health_default_deadline = crate::utils::config::HEALTH_DEFAULT_DEADLINE_SECONDS,
     ))
 }
 
@@ -1868,5 +1943,315 @@ extensions:
         let (m, _) = run_manifest_patch(Some(b"{}"), false);
         assert!(m.get("os_bundle").is_none());
         assert!(!m.to_string().contains("bundle_json_sha256"));
+    }
+
+    /// What the merge helper left behind.
+    struct HealthMerge {
+        code: Option<i32>,
+        stderr: String,
+        /// The merged manifest the helper wrote, `None` when it wrote nothing.
+        merged: Option<serde_json::Value>,
+        /// The source manifest's bytes after the run.
+        source_after: String,
+    }
+
+    /// Run the health merge helper the way the build tail does: the runtime's
+    /// health in `AVOCADO_RUNTIME_HEALTH`, the stone manifest as the source and
+    /// a path beside it as the destination.
+    fn run_health_merge(stone: &str, runtime_health: Option<&str>, runtime: &str) -> HealthMerge {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("stone.json");
+        let dst = dir.path().join("stone-manifest.health.json");
+        std::fs::write(&src, stone).unwrap();
+        let script = format!(
+            "import json, os, sys\n{HEALTH_MERGE_PY}\n\
+             merge_health_file(sys.argv[1], sys.argv[2], sys.argv[3], {}, {})\n",
+            crate::utils::config::HEALTH_DEFAULT_SETTLE_SECONDS,
+            crate::utils::config::HEALTH_DEFAULT_DEADLINE_SECONDS,
+        );
+        let mut cmd = std::process::Command::new("python3");
+        cmd.arg("-c")
+            .arg(&script)
+            .arg(&src)
+            .arg(&dst)
+            .arg(runtime)
+            .env_remove("AVOCADO_RUNTIME_HEALTH");
+        if let Some(v) = runtime_health {
+            cmd.env("AVOCADO_RUNTIME_HEALTH", v);
+        }
+        let out = cmd.output().expect("python3 on PATH");
+        HealthMerge {
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+            merged: std::fs::read(&dst)
+                .ok()
+                .map(|b| serde_json::from_slice(&b).unwrap()),
+            source_after: std::fs::read_to_string(&src).unwrap(),
+        }
+    }
+
+    fn runtime_health(units: &[&str], commands: &[&str], deadline: u32) -> String {
+        serde_json::json!({
+            "units": units,
+            "commands": commands,
+            "network": "none",
+            "settle_seconds": 10,
+            "deadline_seconds": deadline,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn health_merge_non_json_stone_manifest_fails_naming_runtime_and_path_without_traceback() {
+        let h = runtime_health(&["app.service"], &[], 600);
+        let r = run_health_merge("update: {slots: [a, b]}\n", Some(&h), "prod");
+        assert_eq!(r.code, Some(1), "{}", r.stderr);
+        assert!(r.stderr.contains("runtime 'prod'"), "{}", r.stderr);
+        assert!(r.stderr.contains("stone.json"), "{}", r.stderr);
+        assert!(!r.stderr.contains("Traceback"), "{}", r.stderr);
+        assert!(r.merged.is_none(), "nothing written for a bad manifest");
+    }
+
+    #[test]
+    fn health_merge_only_the_runtime_declares() {
+        let stone = r#"{"version": 1, "update": {"slots": ["a", "b"]}}"#;
+        let h = runtime_health(&["app.service"], &["true"], 600);
+        let r = run_health_merge(stone, Some(&h), "prod");
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        let merged = r.merged.expect("merged manifest written");
+        assert_eq!(
+            merged["update"]["health"],
+            serde_json::json!({
+                "units": ["app.service"],
+                "commands": ["true"],
+                "network": "none",
+                "settle_seconds": 10,
+                "deadline_seconds": 600,
+            })
+        );
+        assert_eq!(merged["update"]["slots"], serde_json::json!(["a", "b"]));
+        assert_eq!(merged["version"], 1);
+    }
+
+    #[test]
+    fn health_merge_both_declare_keeps_stone_units_first_and_takes_the_larger_deadline() {
+        let stone = r#"{"update": {"health": {"units": ["avocado-conn.service"],
+            "commands": ["stone-check"], "settle_seconds": 20, "deadline_seconds": 300}}}"#;
+        let h = runtime_health(
+            &["app.service", "avocado-conn.service"],
+            &["app-check"],
+            600,
+        );
+        let r = run_health_merge(stone, Some(&h), "prod");
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        let merged = r.merged.unwrap();
+        let health = &merged["update"]["health"];
+        assert_eq!(
+            health["units"],
+            serde_json::json!(["avocado-conn.service", "app.service"])
+        );
+        assert_eq!(
+            health["commands"],
+            serde_json::json!(["stone-check", "app-check"])
+        );
+        assert_eq!(health["deadline_seconds"], 600);
+        assert_eq!(health["settle_seconds"], 20);
+    }
+
+    #[test]
+    fn health_merge_never_takes_the_smaller_deadline() {
+        let stone = r#"{"update": {"health": {"units": ["a.service"], "deadline_seconds": 900}}}"#;
+        let h = runtime_health(&["b.service"], &[], 600);
+        let r = run_health_merge(stone, Some(&h), "prod");
+        let merged = r.merged.unwrap();
+        assert_eq!(merged["update"]["health"]["deadline_seconds"], 900);
+    }
+
+    #[test]
+    fn health_merge_stone_omitting_a_value_counts_as_its_default() {
+        // Stone's own effective deadline is the default; a smaller runtime
+        // value must not lower it.
+        let stone = r#"{"update": {"health": {"units": ["a.service"]}}}"#;
+        let h = serde_json::json!({
+            "units": ["b.service"], "commands": [], "network": "none",
+            "settle_seconds": 1, "deadline_seconds": 100,
+        })
+        .to_string();
+        let r = run_health_merge(stone, Some(&h), "prod");
+        let merged = r.merged.unwrap();
+        let health = &merged["update"]["health"];
+        assert_eq!(
+            health["deadline_seconds"],
+            crate::utils::config::HEALTH_DEFAULT_DEADLINE_SECONDS
+        );
+        assert_eq!(
+            health["settle_seconds"],
+            crate::utils::config::HEALTH_DEFAULT_SETTLE_SECONDS
+        );
+    }
+
+    #[test]
+    fn health_merge_network_is_default_route_when_either_asks() {
+        let h_none = runtime_health(&["b.service"], &[], 300);
+        let stone = r#"{"update": {"health": {"network": "default-route"}}}"#;
+        let r = run_health_merge(stone, Some(&h_none), "prod");
+        assert_eq!(
+            r.merged.unwrap()["update"]["health"]["network"],
+            "default-route"
+        );
+
+        let h_route = serde_json::json!({
+            "units": ["b.service"], "commands": [], "network": "default-route",
+            "settle_seconds": 10, "deadline_seconds": 300,
+        })
+        .to_string();
+        let stone = r#"{"update": {"health": {"network": "none"}}}"#;
+        let r = run_health_merge(stone, Some(&h_route), "prod");
+        assert_eq!(
+            r.merged.unwrap()["update"]["health"]["network"],
+            "default-route"
+        );
+    }
+
+    #[test]
+    fn health_merge_seventeen_commands_fail_naming_the_runtime_and_the_limit() {
+        let stone_cmds: Vec<String> = (0..9).map(|i| format!("s{i}")).collect();
+        let rt_cmds: Vec<String> = (0..8).map(|i| format!("r{i}")).collect();
+        let stone = serde_json::json!({"update": {"health": {"commands": stone_cmds}}}).to_string();
+        let rt_refs: Vec<&str> = rt_cmds.iter().map(String::as_str).collect();
+        let h = runtime_health(&[], &rt_refs, 300);
+        let r = run_health_merge(&stone, Some(&h), "prod");
+        assert_eq!(r.code, Some(1));
+        assert!(r.merged.is_none(), "nothing reaches stone");
+        assert!(r.stderr.contains("'prod'"), "{}", r.stderr);
+        assert!(r.stderr.contains("commands"), "{}", r.stderr);
+        assert!(r.stderr.contains("16"), "{}", r.stderr);
+    }
+
+    #[test]
+    fn health_merge_seventeen_units_fail_and_sixteen_pass() {
+        let stone_units: Vec<String> = (0..9).map(|i| format!("s{i}.service")).collect();
+        let stone = serde_json::json!({"update": {"health": {"units": stone_units}}}).to_string();
+        let seven: Vec<String> = (0..7).map(|i| format!("r{i}.service")).collect();
+        let seven: Vec<&str> = seven.iter().map(String::as_str).collect();
+        let r = run_health_merge(&stone, Some(&runtime_health(&seven, &[], 300)), "prod");
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        let merged = r.merged.unwrap();
+        assert_eq!(
+            merged["update"]["health"]["units"]
+                .as_array()
+                .unwrap()
+                .len(),
+            16
+        );
+
+        let eight: Vec<String> = (0..8).map(|i| format!("r{i}.service")).collect();
+        let eight: Vec<&str> = eight.iter().map(String::as_str).collect();
+        let r = run_health_merge(&stone, Some(&runtime_health(&eight, &[], 300)), "prod");
+        assert_eq!(r.code, Some(1));
+        assert!(r.merged.is_none());
+        assert!(r.stderr.contains("'prod'") && r.stderr.contains("units"));
+    }
+
+    #[test]
+    fn health_merge_without_runtime_health_writes_nothing_and_leaves_stone_as_is() {
+        let stone = "{\"update\":{\"health\":{\"units\":[\"a.service\"]}}}\n";
+        for env in [None, Some("")] {
+            let r = run_health_merge(stone, env, "prod");
+            assert_eq!(r.code, Some(0), "{}", r.stderr);
+            assert!(r.merged.is_none(), "no merged copy without runtime health");
+            assert_eq!(r.source_after, stone);
+        }
+    }
+
+    #[test]
+    fn health_merge_never_modifies_the_source_manifest() {
+        let stone = "{\"update\": {\"health\": {\"units\": [\"a.service\"]}}}\n";
+        let h = runtime_health(&["b.service"], &[], 300);
+        let r = run_health_merge(stone, Some(&h), "prod");
+        assert_eq!(r.source_after, stone);
+    }
+
+    #[test]
+    fn health_merge_runs_before_stone_bundle_and_feeds_it_the_merged_copy() {
+        let ota = ota_half(BASE);
+        let clear = ota.find("rm -rf \"$STONE_BUILD_DIR\"").expect("clear");
+        let merge = ota.find("stone-manifest.health.json").expect("merge dest");
+        let stone = ota.find("\nstone bundle ").expect("stone bundle");
+        assert!(clear < merge && merge < stone);
+        assert!(ota.contains("AVOCADO_RUNTIME_HEALTH:-"));
+        // The merged copy replaces the manifest stone is given, nothing else.
+        let after_merge = &ota[merge..stone];
+        assert!(after_merge.contains("STONE_MANIFEST=\"$STONE_HEALTH_MANIFEST\""));
+    }
+
+    /// Run the rendered merge block under bash: with runtime health the
+    /// manifest handed to stone is the merged copy, a failed union exits the
+    /// build before the line that would run stone, and without health the
+    /// variable is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn health_merge_block_repoints_the_manifest_only_when_the_runtime_declares_health() {
+        let ota = ota_half(BASE);
+        let start = ota
+            .find("if [ -n \"${AVOCADO_RUNTIME_HEALTH:-}\" ]")
+            .unwrap();
+        let end = ota
+            .find("echo -e \"\\033[94m[INFO]\\033[0m Running stone bundle.\"")
+            .unwrap();
+        let block = &ota[start..end];
+        let run = |health: Option<&str>| {
+            let dir = TempDir::new().unwrap();
+            let src = dir.path().join("stone.json");
+            std::fs::write(&src, r#"{"update": {"health": {"units": ["a.service"]}}}"#).unwrap();
+            let mut cmd = std::process::Command::new("bash");
+            cmd.arg("-c")
+                .arg(format!("{block}\necho \"MANIFEST=$STONE_MANIFEST\"\n"))
+                .env("STONE_MANIFEST", &src)
+                .env("STONE_BUILD_DIR", dir.path().join("stone"))
+                .env("RUNTIME_NAME", "prod")
+                .env_remove("AVOCADO_RUNTIME_HEALTH");
+            if let Some(h) = health {
+                cmd.env("AVOCADO_RUNTIME_HEALTH", h);
+            }
+            let o = cmd.output().unwrap();
+            (
+                o.status.code(),
+                String::from_utf8_lossy(&o.stdout).to_string(),
+                dir,
+                src,
+            )
+        };
+
+        let (code, out, dir, src) = run(Some(&runtime_health(&["b.service"], &[], 300)));
+        assert_eq!(code, Some(0));
+        let merged = dir.path().join("stone/stone-manifest.health.json");
+        assert!(
+            out.contains(&format!("MANIFEST={}", merged.display())),
+            "{out}"
+        );
+        let v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&merged).unwrap()).unwrap();
+        assert_eq!(
+            v["update"]["health"]["units"],
+            serde_json::json!(["a.service", "b.service"])
+        );
+        assert!(std::fs::read_to_string(&src).unwrap().contains("a.service"));
+
+        let (code, out, _dir, src) = run(None);
+        assert_eq!(code, Some(0));
+        assert!(
+            out.contains(&format!("MANIFEST={}", src.display())),
+            "{out}"
+        );
+
+        let many: Vec<String> = (0..16).map(|i| format!("r{i}.service")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let (code, out, _dir, _src) = run(Some(&runtime_health(&many, &[], 300)));
+        assert_eq!(code, Some(1));
+        assert!(
+            !out.contains("MANIFEST="),
+            "build stops before stone: {out}"
+        );
     }
 }

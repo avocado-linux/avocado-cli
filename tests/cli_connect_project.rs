@@ -2350,6 +2350,7 @@ fn lib_params<'a>(
         description: Some("after upload"),
         tags,
         activate,
+        max_failures: None,
     }
 }
 
@@ -2424,20 +2425,23 @@ async fn deploy_after_upload_propagates_a_create_failure() {
 
 #[test]
 fn validate_deploy_flags_requires_a_cohort_for_every_deploy_option() {
-    let msg =
-        "--deploy-cohort is required when using --deploy-name, --deploy-tag, or --deploy-activate";
-    let name = validate_deploy_flags(&None, &Some("n".into()), &[], false).unwrap_err();
+    let msg = "--deploy-cohort is required when using --deploy-name, --deploy-tag, \
+               --deploy-activate, or --deploy-max-failures";
+    let name = validate_deploy_flags(&None, &Some("n".into()), &[], false, None).unwrap_err();
     assert_eq!(name.to_string(), msg);
-    let tag = validate_deploy_flags(&None, &None, &["t".to_string()], false).unwrap_err();
+    let tag = validate_deploy_flags(&None, &None, &["t".to_string()], false, None).unwrap_err();
     assert_eq!(tag.to_string(), msg);
-    let act = validate_deploy_flags(&None, &None, &[], true).unwrap_err();
+    let act = validate_deploy_flags(&None, &None, &[], true, None).unwrap_err();
     assert_eq!(act.to_string(), msg);
-    assert!(validate_deploy_flags(&None, &None, &[], false).is_ok());
+    let max = validate_deploy_flags(&None, &None, &[], false, Some(3)).unwrap_err();
+    assert_eq!(max.to_string(), msg);
+    assert!(validate_deploy_flags(&None, &None, &[], false, None).is_ok());
     assert!(validate_deploy_flags(
         &Some("c".into()),
         &Some("n".into()),
         &["t".to_string()],
-        true
+        true,
+        Some(3)
     )
     .is_ok());
 }

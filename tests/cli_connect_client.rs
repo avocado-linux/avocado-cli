@@ -239,6 +239,7 @@ fn deployment_req() -> CreateDeploymentRequest {
             runtime_id: "r1".into(),
             description: None,
             filter_tags: vec![],
+            max_failures: None,
         },
     }
 }
@@ -1946,6 +1947,7 @@ async fn create_deployment_posts_the_deployment_and_returns_it() {
             runtime_id: "r1".into(),
             description: Some("why".into()),
             filter_tags: vec!["x".into()],
+            max_failures: None,
         },
     };
     let d = client(&api)

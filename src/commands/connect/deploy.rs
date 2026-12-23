@@ -17,6 +17,17 @@ const PHASE_RESOLVE: &str = "resolve";
 const PHASE_CREATE: &str = "create-deployment";
 const PHASE_ACTIVATE: &str = "activate";
 
+/// Largest failure threshold Connect accepts on a deployment.
+pub const MAX_FAILURES_LIMIT: u32 = 1_000_000;
+
+/// Refuse a threshold Connect would reject, before any login, upload or request.
+pub(crate) fn check_max_failures(flag: &str, value: Option<u32>) -> Result<()> {
+    if value.is_some_and(|n| !(1..=MAX_FAILURES_LIMIT).contains(&n)) {
+        anyhow::bail!("{flag} must be between 1 and {MAX_FAILURES_LIMIT}");
+    }
+    Ok(())
+}
+
 /// Run a phase, emitting `running` → `success`/`failed` (+ `step_error`) so the
 /// desktop strip tracks fleet-deploy progress like build/install.
 async fn run_phase<T>(name: &str, fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -43,12 +54,14 @@ pub struct ConnectDeployCommand {
     pub description: Option<String>,
     pub tags: Vec<String>,
     pub activate: bool,
+    pub max_failures: Option<u32>,
     pub profile: Option<String>,
     pub output: OutputFormat,
 }
 
 impl ConnectDeployCommand {
     pub async fn execute(&self) -> Result<()> {
+        check_max_failures("--max-failures", self.max_failures)?;
         if self.output.is_json() {
             if self.runtime.is_none() {
                 anyhow::bail!("--runtime is required when using --output json");
@@ -66,6 +79,24 @@ impl ConnectDeployCommand {
             }
         }
         result
+    }
+
+    fn build_request(
+        &self,
+        name: String,
+        cohort_id: String,
+        runtime_id: String,
+    ) -> CreateDeploymentRequest {
+        CreateDeploymentRequest {
+            deployment: CreateDeploymentParams {
+                name,
+                cohort_id,
+                runtime_id,
+                description: self.description.clone(),
+                filter_tags: self.tags.clone(),
+                max_failures: self.max_failures,
+            },
+        }
     }
 
     async fn execute_inner(&self) -> Result<()> {
@@ -100,15 +131,11 @@ impl ConnectDeployCommand {
             OutputLevel::Normal,
         );
 
-        let req = CreateDeploymentRequest {
-            deployment: CreateDeploymentParams {
-                name: deploy_name.clone(),
-                cohort_id: selected_cohort.id.clone(),
-                runtime_id: selected_runtime.id.clone(),
-                description: self.description.clone(),
-                filter_tags: self.tags.clone(),
-            },
-        };
+        let req = self.build_request(
+            deploy_name.clone(),
+            selected_cohort.id.clone(),
+            selected_runtime.id.clone(),
+        );
 
         let deployment = run_phase(
             PHASE_CREATE,
@@ -265,6 +292,27 @@ pub struct DeployAfterUploadParams<'a> {
     pub description: Option<&'a str>,
     pub tags: &'a [String],
     pub activate: bool,
+    pub max_failures: Option<u32>,
+}
+
+fn after_upload_request(
+    name: String,
+    cohort_id: &str,
+    runtime_id: &str,
+    description: Option<&str>,
+    tags: &[String],
+    max_failures: Option<u32>,
+) -> CreateDeploymentRequest {
+    CreateDeploymentRequest {
+        deployment: CreateDeploymentParams {
+            name,
+            cohort_id: cohort_id.to_string(),
+            runtime_id: runtime_id.to_string(),
+            description: description.map(|s| s.to_string()),
+            filter_tags: tags.to_vec(),
+            max_failures,
+        },
+    }
 }
 
 /// Deploy after a successful upload. Called from upload.rs when --deploy-* flags are present.
@@ -280,6 +328,7 @@ pub async fn deploy_after_upload(params: &DeployAfterUploadParams<'_>) -> Result
         description,
         tags,
         activate,
+        max_failures,
     } = params;
     let deploy_name = name.map(|s| s.to_string()).unwrap_or_else(|| {
         let timestamp = Utc::now().format("%Y%m%d-%H%M%S");
@@ -291,15 +340,14 @@ pub async fn deploy_after_upload(params: &DeployAfterUploadParams<'_>) -> Result
         OutputLevel::Normal,
     );
 
-    let req = CreateDeploymentRequest {
-        deployment: CreateDeploymentParams {
-            name: deploy_name.clone(),
-            cohort_id: cohort_id.to_string(),
-            runtime_id: runtime_id.to_string(),
-            description: description.map(|s| s.to_string()),
-            filter_tags: tags.to_vec(),
-        },
-    };
+    let req = after_upload_request(
+        deploy_name.clone(),
+        cohort_id,
+        runtime_id,
+        *description,
+        tags,
+        *max_failures,
+    );
 
     let deployment = client.create_deployment(org, project, &req).await?;
 
@@ -353,12 +401,16 @@ pub fn validate_deploy_flags(
     deploy_name: &Option<String>,
     deploy_tags: &[String],
     deploy_activate: bool,
+    deploy_max_failures: Option<u32>,
 ) -> Result<()> {
     if deploy_cohort.is_none()
-        && (deploy_name.is_some() || !deploy_tags.is_empty() || deploy_activate)
+        && (deploy_name.is_some()
+            || !deploy_tags.is_empty()
+            || deploy_activate
+            || deploy_max_failures.is_some())
     {
         anyhow::bail!(
-            "--deploy-cohort is required when using --deploy-name, --deploy-tag, or --deploy-activate"
+            "--deploy-cohort is required when using --deploy-name, --deploy-tag, --deploy-activate, or --deploy-max-failures"
         );
     }
     Ok(())
@@ -417,14 +469,91 @@ fn prompt_select_cohort(cohorts: &[CohortInfo]) -> Result<CohortInfo> {
 mod tests {
     use super::*;
 
+    fn deploy_cmd(max_failures: Option<u32>) -> ConnectDeployCommand {
+        ConnectDeployCommand {
+            org: "o".into(),
+            project: "p".into(),
+            runtime: Some("r".into()),
+            cohort: Some("c".into()),
+            name: None,
+            description: None,
+            tags: vec![],
+            activate: false,
+            max_failures,
+            profile: None,
+            output: OutputFormat::Human,
+        }
+    }
+
+    fn body(cmd: &ConnectDeployCommand) -> serde_json::Value {
+        serde_json::to_value(cmd.build_request("n".into(), "c".into(), "r".into())).unwrap()
+    }
+
+    #[test]
+    fn deploy_max_failures_one_is_sent_in_the_body() {
+        assert_eq!(
+            body(&deploy_cmd(Some(1)))["deployment"]["max_failures"],
+            serde_json::json!(1)
+        );
+    }
+
+    #[test]
+    fn deploy_max_failures_omitted_sends_no_key() {
+        let v = body(&deploy_cmd(None));
+        assert!(v["deployment"].get("max_failures").is_none(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn deploy_max_failures_zero_fails_locally_naming_the_flag() {
+        // Fails before the login lookup, so no request can have been built.
+        let err = deploy_cmd(Some(0)).execute().await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--max-failures"), "{msg}");
+        assert!(!msg.contains("Not logged in"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn deploy_max_failures_above_limit_fails_locally_naming_the_flag() {
+        let err = deploy_cmd(Some(1_000_001)).execute().await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--max-failures"), "{msg}");
+        assert!(msg.contains("between 1 and 1000000"), "{msg}");
+    }
+
+    fn after_upload_body(max_failures: Option<u32>) -> serde_json::Value {
+        serde_json::to_value(after_upload_request(
+            "n".into(),
+            "c",
+            "r",
+            None,
+            &[],
+            max_failures,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn upload_max_failures_one_is_sent_in_the_body() {
+        assert_eq!(
+            after_upload_body(Some(1))["deployment"]["max_failures"],
+            serde_json::json!(1)
+        );
+    }
+
+    #[test]
+    fn upload_max_failures_omitted_sends_no_key() {
+        let v = after_upload_body(None);
+        assert!(v["deployment"].get("max_failures").is_none(), "{v}");
+    }
+
     #[test]
     fn validate_deploy_flags_no_flags_is_ok() {
-        assert!(validate_deploy_flags(&None, &None, &[], false).is_ok());
+        assert!(validate_deploy_flags(&None, &None, &[], false, None).is_ok());
     }
 
     #[test]
     fn validate_deploy_flags_cohort_only_is_ok() {
-        assert!(validate_deploy_flags(&Some("id".into()), &None, &[], false).is_ok());
+        assert!(validate_deploy_flags(&Some("id".into()), &None, &[], false, None).is_ok());
     }
 
     #[test]
@@ -433,14 +562,15 @@ mod tests {
             &Some("id".into()),
             &Some("name".into()),
             &["tag1".into()],
-            true
+            true,
+            Some(2)
         )
         .is_ok());
     }
 
     #[test]
     fn validate_deploy_flags_name_without_cohort_errors() {
-        let result = validate_deploy_flags(&None, &Some("name".into()), &[], false);
+        let result = validate_deploy_flags(&None, &Some("name".into()), &[], false, None);
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
@@ -450,13 +580,26 @@ mod tests {
 
     #[test]
     fn validate_deploy_flags_tags_without_cohort_errors() {
-        let result = validate_deploy_flags(&None, &None, &["tag".into()], false);
+        let result = validate_deploy_flags(&None, &None, &["tag".into()], false, None);
         assert!(result.is_err());
     }
 
     #[test]
     fn validate_deploy_flags_activate_without_cohort_errors() {
-        let result = validate_deploy_flags(&None, &None, &[], true);
+        let result = validate_deploy_flags(&None, &None, &[], true, None);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn validate_deploy_flags_max_failures_without_cohort_errors_naming_the_flag() {
+        let err = validate_deploy_flags(&None, &None, &[], false, Some(3)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--deploy-cohort is required"), "{msg}");
+        assert!(msg.contains("--deploy-max-failures"), "{msg}");
+    }
+
+    #[test]
+    fn validate_deploy_flags_max_failures_with_cohort_is_ok() {
+        assert!(validate_deploy_flags(&Some("id".into()), &None, &[], false, Some(3)).is_ok());
     }
 }

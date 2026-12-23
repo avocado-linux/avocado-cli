@@ -919,6 +919,7 @@ fn deploy_name_tag_or_activate_without_a_cohort_is_refused_before_any_request() 
         vec!["--deploy-name", "x"],
         vec!["--deploy-tag", "t"],
         vec!["--deploy-activate"],
+        vec!["--deploy-max-failures", "3"],
     ] {
         let api = FakeConnect::start();
         let env = Env::new(&api);
@@ -929,7 +930,7 @@ fn deploy_name_tag_or_activate_without_a_cohort_is_refused_before_any_request() 
         assert_eq!(out.code, Some(1), "{flag:?}: {}", out.all());
         assert!(
             out.stderr.contains(
-                "--deploy-cohort is required when using --deploy-name, --deploy-tag, or --deploy-activate"
+                "--deploy-cohort is required when using --deploy-name, --deploy-tag, --deploy-activate, or --deploy-max-failures"
             ),
             "{flag:?}: {}",
             out.all()

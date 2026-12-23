@@ -835,6 +835,11 @@ enum ConnectCommands {
         /// Deploy after upload: activate immediately (skip draft)
         #[arg(long)]
         deploy_activate: bool,
+        /// Deploy after upload: halt the deployment after N device failures
+        /// (1 to 1000000). Activation reaches every device in the cohort at
+        /// once, so a halt cannot recall devices already nudged.
+        #[arg(long, value_parser = max_failures_parser())]
+        deploy_max_failures: Option<u32>,
         /// Output format (human prose or NDJSON event stream)
         #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
         output: avocado_cli::utils::output_format::OutputFormat,
@@ -865,6 +870,11 @@ enum ConnectCommands {
         /// Activate immediately (skip draft status)
         #[arg(long)]
         activate: bool,
+        /// Halt the deployment after N device failures (1 to 1000000).
+        /// Activation reaches every device in the cohort at once, so a halt
+        /// cannot recall devices already nudged.
+        #[arg(long, value_parser = max_failures_parser())]
+        max_failures: Option<u32>,
         /// Path to avocado.yaml configuration file
         #[arg(short = 'C', long, default_value = "avocado.yaml")]
         config: String,
@@ -1269,6 +1279,12 @@ fn parse_uuid(s: &str) -> Result<String, String> {
     Uuid::parse_str(s)
         .map(|u| u.hyphenated().to_string())
         .map_err(|e| format!("'{s}' is not a valid UUID: {e}"))
+}
+
+/// Parser for the deployment failure threshold flags, bounded to what Connect
+/// accepts so `upload` cannot fail on it after the upload.
+fn max_failures_parser() -> clap::builder::RangedI64ValueParser<u32> {
+    clap::value_parser!(u32).range(1..=i64::from(commands::connect::deploy::MAX_FAILURES_LIMIT))
 }
 
 #[derive(Subcommand)]
@@ -4740,6 +4756,7 @@ async fn main() -> Result<()> {
                 deploy_name,
                 deploy_tag,
                 deploy_activate,
+                deploy_max_failures,
                 output,
             } => {
                 let profile_org = commands::connect::profile_organization_id(profile.as_deref())?;
@@ -4767,6 +4784,7 @@ async fn main() -> Result<()> {
                     deploy_name,
                     deploy_tags: deploy_tag,
                     deploy_activate,
+                    deploy_max_failures,
                     output,
                 };
                 cmd.execute().await?;
@@ -4781,6 +4799,7 @@ async fn main() -> Result<()> {
                 description,
                 tag,
                 activate,
+                max_failures,
                 config,
                 profile,
                 output,
@@ -4797,6 +4816,7 @@ async fn main() -> Result<()> {
                     description,
                     tags: tag,
                     activate,
+                    max_failures,
                     profile,
                     output,
                 };
@@ -5980,6 +6000,56 @@ fn should_check_for_updates(offline: bool, cmd_is_upgrade_or_completion: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deploy_max_failures_help_states_the_recall_limit() {
+        let help = on_big_stack(|| {
+            let cli = Cli::command();
+            let mut c = cli
+                .find_subcommand("connect")
+                .unwrap()
+                .find_subcommand("deploy")
+                .unwrap()
+                .clone();
+            c.render_long_help().to_string()
+        });
+        assert!(help.contains("--max-failures"), "{help}");
+        assert!(
+            help.contains("cannot recall devices already nudged"),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn max_failures_flags_accept_only_1_to_1000000() {
+        let results = on_big_stack(|| {
+            let parse = |args: &[&str], value: &str| {
+                let argv = ["avocado", "connect"]
+                    .iter()
+                    .chain(args)
+                    .copied()
+                    .chain([value]);
+                Cli::try_parse_from(argv)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            let deploy: &[&str] = &["deploy", "--max-failures"];
+            let upload: &[&str] = &["upload", "dev", "--version", "1", "--deploy-max-failures"];
+            [deploy, upload].map(|args| {
+                let flag = args[args.len() - 1];
+                ["0", "1", "1000000", "1000001"].map(|v| (flag, parse(args, v)))
+            })
+        });
+        for [zero, one, max, over] in results {
+            for (flag, accepted) in [one, max] {
+                assert_eq!(accepted, Ok(()), "{flag}");
+            }
+            for (flag, refused) in [zero, over] {
+                let msg = refused.expect_err(flag);
+                assert!(msg.contains(flag) && msg.contains("1..=1000000"), "{msg}");
+            }
+        }
+    }
 
     #[test]
     fn connect_sign_help_does_not_send_users_to_promote_root() {

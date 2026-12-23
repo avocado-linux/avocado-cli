@@ -1177,6 +1177,55 @@
         },
         "container_dev": {
           "$ref": "#/definitions/containerDevConfig"
+        },
+        "health": {
+          "title": "Update health check",
+          "type": "object",
+          "description": "Conditions the device must meet after an update boots before the update is committed. Declare at least one of units, commands or network.",
+          "properties": {
+            "units": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string"
+              },
+              "description": "Systemd units that must be active."
+            },
+            "commands": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "description": "Commands (argv lists) that must exit 0."
+            },
+            "network": {
+              "type": "string",
+              "enum": [
+                "none",
+                "default-route"
+              ],
+              "default": "none",
+              "description": "'default-route' also requires a default route."
+            },
+            "settle_seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 10,
+              "description": "Seconds to wait after boot before the first check."
+            },
+            "deadline_seconds": {
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 3600,
+              "default": 300,
+              "description": "Seconds after boot by which every condition must hold. Must be at least 30 more than settle_seconds."
+            }
+          },
+          "additionalProperties": false
         }
       },
       "patternProperties": {

@@ -418,6 +418,8 @@ pub struct CreateDeploymentParams {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub filter_tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_failures: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
