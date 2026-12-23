@@ -2888,7 +2888,7 @@ fn a_bundle_of_another_format_is_refused_with_both_versions() {
     let p = project("x: 1\n", &[]);
     let said = failed(&replay(&p, replay_dir().path(), &bundle.arg(), &[]));
     assert!(
-        said.contains("unsupported bundle format 1 (this CLI reads 2)"),
+        said.contains("unsupported bundle format 1 (this CLI reads 2 and 3)"),
         "{said}"
     );
 }
@@ -4157,4 +4157,207 @@ fn a_provision_with_a_precomposed_config_runs_the_script_with_the_callers_env() 
 fn a_provision_without_env_exposes_none() {
     let cmd = avocado_cli::commands::provision::ProvisionCommand::new(provision_config(None));
     assert_eq!(cmd.env_vars(), None);
+}
+
+// ---------------------------------------------------------------------------
+// carried SDK packages: the manifest
+// ---------------------------------------------------------------------------
+
+/// A carried bundle's `sdk_packages` for this machine: two package blobs and
+/// the archive of the others.
+fn carried_packages() -> serde_json::Value {
+    serde_json::json!({
+        "id": "1".repeat(64),
+        "arch": std::env::consts::ARCH,
+        "release": "2026/edge/snapshots/913",
+        "files": [
+            {"name": "gcc-14.rpm", "sha256": SHA_A, "size": 10},
+            {"name": "glibc-2.rpm", "sha256": SHA_B, "size": 20},
+        ],
+        "archive": {"sha256": "c".repeat(64), "size": 5},
+    })
+}
+
+/// Replays a bundle of `format` with this `sdk_packages`, whose blobs exist
+/// nowhere, so the replay always fails. Returns its output and whether it had
+/// started on its working directory.
+fn refused_carried(format: u32, packages: serde_json::Value, more: &[&str]) -> (String, bool) {
+    let mut bundle = new_bundle(&plain_project(), "");
+    bundle.meta["format"] = serde_json::json!(format);
+    if !packages.is_null() {
+        bundle.meta["sdk_packages"] = packages;
+    }
+    bundle.write_meta();
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    let said = failed(&replay(&p, cwd.path(), &bundle.arg(), more));
+    (said, cwd.path().join(".avocado-bundle").exists())
+}
+
+#[test]
+fn carried_manifest_that_is_valid_passes_the_checks_and_its_blobs_are_fetched() {
+    for more in [&[][..], &["--", "true"][..]] {
+        let (said, started) = refused_carried(3, carried_packages(), more);
+        assert!(
+            said.contains("copy ") && said.contains(SHA_A),
+            "the replay stops at the first package blob, which is missing: {said}"
+        );
+        assert!(started, "{said}");
+    }
+}
+
+#[test]
+fn carried_manifest_for_another_architecture_is_refused_before_anything_is_written() {
+    let host = std::env::consts::ARCH;
+    let (carried, option) = if host == "x86_64" {
+        ("aarch64", "x86-64")
+    } else {
+        ("x86_64", host)
+    };
+    let mut packages = carried_packages();
+    packages["arch"] = serde_json::json!(carried);
+    let (said, started) = refused_carried(3, packages, &[]);
+    assert!(
+        said.contains(&format!(
+            "the bundle carries SDK packages for {carried}, but this machine is {host}; \
+             pack it with --sdk-arch {option}, or on a machine of that architecture"
+        )),
+        "{said}"
+    );
+    assert!(!started, ".avocado-bundle was created");
+}
+
+#[test]
+fn carried_manifest_with_a_file_name_that_is_not_a_plain_rpm_name_is_refused() {
+    for name in [
+        "../evil.rpm",
+        "a/b.rpm",
+        "/abs.rpm",
+        "a\\b.rpm",
+        "evil.txt",
+        "",
+    ] {
+        let mut packages = carried_packages();
+        packages["files"][1]["name"] = serde_json::json!(name);
+        let (said, started) = refused_carried(3, packages, &[]);
+        assert!(
+            said.contains(&format!("bundle SDK package name {name:?} is not valid")),
+            "{name:?}: {said}"
+        );
+        assert!(!started, "{name:?}: .avocado-bundle was created");
+    }
+}
+
+#[test]
+fn carried_manifest_that_lists_a_file_name_twice_is_refused() {
+    let mut packages = carried_packages();
+    packages["files"][1]["name"] = serde_json::json!("gcc-14.rpm");
+    let (said, started) = refused_carried(3, packages, &[]);
+    assert!(
+        said.contains("bundle SDK package \"gcc-14.rpm\" is listed twice"),
+        "{said}"
+    );
+    assert!(!started, ".avocado-bundle was created");
+}
+
+#[test]
+fn carried_manifest_with_an_id_or_a_digest_that_is_not_a_sha256_is_refused() {
+    for (at, want) in [
+        ("/id", "bundle SDK package set id \"../x\" is not a sha256"),
+        (
+            "/files/1/sha256",
+            "bundle SDK package \"glibc-2.rpm\" has a digest that is not a sha256",
+        ),
+        (
+            "/archive/sha256",
+            "bundle SDK package archive has a digest that is not a sha256",
+        ),
+    ] {
+        let mut packages = carried_packages();
+        *packages.pointer_mut(at).unwrap() = serde_json::json!("../x");
+        let (said, started) = refused_carried(3, packages, &[]);
+        assert!(said.contains(want), "{at}: wanted {want:?} in {said}");
+        assert!(!started, "{at}: .avocado-bundle was created");
+    }
+}
+
+#[test]
+fn carried_manifest_whose_format_does_not_match_its_packages_is_refused() {
+    let (said, started) = refused_carried(3, serde_json::Value::Null, &[]);
+    assert!(
+        said.contains("bundle format 3 needs SDK packages, but the manifest has none"),
+        "{said}"
+    );
+    assert!(!started, ".avocado-bundle was created");
+
+    let (said, started) = refused_carried(2, carried_packages(), &[]);
+    assert!(
+        said.contains("bundle format 2 cannot carry SDK packages, but the manifest has some"),
+        "{said}"
+    );
+    assert!(!started, ".avocado-bundle was created");
+}
+
+#[test]
+fn carried_manifest_blobs_are_listed_for_a_provision_and_for_a_command() {
+    let mut meta = serde_json::to_value(meta_of(
+        serde_json::json!([{"path": "p", "sha256": "d".repeat(64), "size": 7, "mode": "644"}]),
+        serde_json::json!([]),
+        serde_json::json!([]),
+        serde_json::json!([]),
+    ))
+    .unwrap();
+    meta["format"] = serde_json::json!(3);
+    meta["sdk_packages"] = carried_packages();
+    let meta: pb::BundleMeta = serde_json::from_value(meta).unwrap();
+    let listed = |blobs: Vec<pb::BlobRef>| -> Vec<(String, u64)> {
+        blobs.into_iter().map(|b| (b.sha256, b.size)).collect()
+    };
+    let packages = [
+        (SHA_A.to_string(), 10),
+        (SHA_B.to_string(), 20),
+        ("c".repeat(64), 5),
+    ];
+    let mut all = vec![("d".repeat(64), 7)];
+    all.extend(packages.clone());
+    assert_eq!(listed(meta.blobs()), all);
+    assert_eq!(listed(meta.blobs_for(false)), all);
+    assert_eq!(listed(meta.blobs_for(true)), packages);
+}
+
+#[test]
+fn carried_manifest_leaves_an_ordinary_pack_with_its_format_and_keys() {
+    let pk = staged_project(&pack_yaml());
+    let dir = pk.p.path().join("b.bundle");
+    succeeded(&pack(&pk, &dir));
+    let meta = bundle_json(&dir);
+    assert_eq!(meta["format"], 2);
+    let mut keys: Vec<&str> = meta
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "avocado_lock",
+            "avocado_yaml",
+            "clear",
+            "cli_version",
+            "created_at",
+            "env",
+            "ext_sources",
+            "files",
+            "format",
+            "provision_script",
+            "runtime",
+            "sdk_host_arch",
+            "small_files",
+            "src_includes",
+            "stone_manifest",
+            "target",
+        ]
+    );
 }

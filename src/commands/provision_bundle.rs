@@ -51,6 +51,8 @@ use crate::utils::config::{ComposedConfig, Config, ProvisionRubicon, RubiconStep
 use crate::utils::container::{is_docker_desktop, is_vm_routing_active, RunConfig, SdkContainer};
 use crate::utils::output::{print_info, print_success, OutputLevel};
 
+pub mod packages;
+
 pub const FORMAT: u32 = 2;
 /// Files at least this big are stored as their own blob.
 pub const LARGE_FILE: u64 = 1 << 20;
@@ -158,6 +160,10 @@ pub struct BundleMeta {
     /// replay's directory so `AVOCADO_STONE_MANIFEST` resolves unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stone_manifest: Option<(String, String)>,
+    /// The SDK's packages, for a hub that cannot reach the feed; only in a
+    /// bundle of format `packages::FORMAT_WITH_PACKAGES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_packages: Option<packages::SdkPackages>,
 }
 
 /// The Rubicon side of a bundle, resolved from the composed config at pack
@@ -253,6 +259,15 @@ impl BundleMeta {
                 sha256: a.sha256.clone(),
                 size: a.size,
             }))
+            .chain(self.sdk_packages.iter().flat_map(|p| {
+                p.files
+                    .iter()
+                    .map(|f| BlobRef {
+                        sha256: f.sha256.clone(),
+                        size: f.size,
+                    })
+                    .chain([p.archive.clone()])
+            }))
         {
             if seen.insert(b.sha256.clone()) {
                 out.push(b);
@@ -262,13 +277,17 @@ impl BundleMeta {
     }
 
     /// The blobs a replay fetches: all of them to provision; only the
-    /// sources it unpacks before `sdk install` to run a command.
+    /// sources it unpacks before `sdk install`, and the SDK's packages, to
+    /// run a command.
     pub fn blobs_for(&self, exec: bool) -> Vec<BlobRef> {
         let mut b = self.blobs();
         if exec {
             b.retain(|b| {
                 self.ext_sources.iter().any(|a| a.sha256 == b.sha256)
                     || self.src_includes.iter().any(|a| a.sha256 == b.sha256)
+                    || self.sdk_packages.as_ref().is_some_and(|p| {
+                        p.archive.sha256 == b.sha256 || p.files.iter().any(|f| f.sha256 == b.sha256)
+                    })
             });
         }
         b
@@ -596,6 +615,7 @@ pub fn assemble(out: &Path, p: PackInputs) -> Result<PathBuf> {
         ext_sources,
         src_includes,
         stone_manifest,
+        sdk_packages: None,
     };
     let dir = if out.is_dir() {
         out.join(format!("{}-{}.bundle", p.runtime, p.target))
@@ -1347,11 +1367,20 @@ impl BundleProvision {
             let loc = spec.blobs.into_iter().map(|b| (b.sha256, b.url)).collect();
             (spec.bundle_json, loc)
         };
-        if meta.format != FORMAT {
-            bail!(
-                "unsupported bundle format {} (this CLI reads {FORMAT})",
-                meta.format
-            );
+        match (meta.format, &meta.sdk_packages) {
+            (FORMAT, None) => {}
+            (packages::FORMAT_WITH_PACKAGES, Some(p)) => p.check(std::env::consts::ARCH)?,
+            (FORMAT, Some(_)) => {
+                bail!("bundle format {FORMAT} cannot carry SDK packages, but the manifest has some")
+            }
+            (packages::FORMAT_WITH_PACKAGES, None) => bail!(
+                "bundle format {} needs SDK packages, but the manifest has none",
+                packages::FORMAT_WITH_PACKAGES
+            ),
+            (other, _) => bail!(
+                "unsupported bundle format {other} (this CLI reads {FORMAT} and {})",
+                packages::FORMAT_WITH_PACKAGES
+            ),
         }
         for f in &meta.files {
             if !plain_rel(&f.path)
@@ -1828,6 +1857,7 @@ mod tests {
             ext_sources: vec![],
             src_includes: vec![],
             stone_manifest: None,
+            sdk_packages: None,
         };
         (tmp, composed, meta)
     }
@@ -2180,6 +2210,7 @@ provision_profiles:
             ext_sources: a,
             src_includes: vec![],
             stone_manifest: None,
+            sdk_packages: None,
         };
         assert!(meta
             .blobs()
@@ -2392,6 +2423,7 @@ provision:
             ext_sources: vec![],
             src_includes: vec![],
             stone_manifest: None,
+            sdk_packages: None,
         }
     }
 
