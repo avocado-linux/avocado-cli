@@ -1,11 +1,18 @@
 //! SDK packages that travel in a bundle, for a replay that cannot reach the
 //! package feed.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::path::Path;
 
-use super::{is_sha256, plain_name, BlobRef};
+use super::{is_sha256, plain_name, BlobRef, WORK_DIR};
+use crate::utils::output::{print_info, OutputLevel};
+
+/// The repository that a replay makes of the set, by its dnf id.
+const REPO: &str = "avocado-bundle";
+/// Where it is, under `WORK_DIR`.
+const DIR: &str = "packages";
 
 /// The format of a bundle with SDK packages. A CLI that does not know them
 /// would ignore the field and ask the feed, so it has to refuse the bundle.
@@ -72,4 +79,62 @@ impl SdkPackages {
         }
         Ok(())
     }
+
+    /// What `sdk install` gets so that dnf reads this set and nothing else.
+    pub fn install_args(&self) -> Vec<String> {
+        vec![
+            "--host-packages-only".to_string(),
+            format!(
+                "--dnf-arg=--repofrompath={REPO},file:///opt/src/{WORK_DIR}/{DIR}/{}",
+                self.id
+            ),
+            // For this repository alone: every blob was checked by its digest,
+            // and packing compared each file with an installed package.
+            format!("--dnf-arg=--setopt={REPO}.gpgcheck=0"),
+            "--dnf-arg=--disablerepo=*".to_string(),
+            format!("--dnf-arg=--enablerepo={REPO}"),
+        ]
+    }
+}
+
+/// Lay the set out as a package repository at `<work>/packages/<id>`, from the
+/// blobs in `cache`. Only for a set that passed [`SdkPackages::check`].
+pub fn unpack(set: &SdkPackages, work: &Path, cache: &Path) -> Result<()> {
+    let packages = work.join(DIR);
+    // A leftover file could mix with this set, so a failed removal stops here.
+    match std::fs::remove_dir_all(&packages) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("remove {}", packages.display()));
+        }
+        _ => {}
+    }
+    let dir = packages.join(&set.id);
+    std::fs::create_dir_all(&dir)?;
+    let f = std::fs::File::open(cache.join(&set.archive.sha256))?;
+    tar::Archive::new(flate2::read::GzDecoder::new(f))
+        .unpack(&dir)
+        .context("unpack the SDK package archive")?;
+    for f in &set.files {
+        let dest = dir.join(&f.name);
+        // Not `exists`: it follows a symlink, and a copy would write through it.
+        if dest.symlink_metadata().is_ok() {
+            bail!(
+                "bundle SDK package {:?} is also in the package archive",
+                f.name
+            );
+        }
+        let blob = cache.join(&f.sha256);
+        if std::fs::hard_link(&blob, &dest).is_err() {
+            std::fs::copy(&blob, &dest).with_context(|| format!("copy {}", f.name))?;
+        }
+    }
+    let count = std::fs::read_dir(&dir)?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rpm"))
+        .count();
+    print_info(
+        &format!("Installing the SDK from the bundle: {count} packages"),
+        OutputLevel::Normal,
+    );
+    Ok(())
 }

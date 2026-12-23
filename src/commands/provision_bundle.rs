@@ -1010,12 +1010,17 @@ fn carried_feed(meta: &BundleMeta) -> Option<(&str, &str)> {
 /// The `sdk install` child's env: the caller's `--env` values, which it needs
 /// for `{{ env.K }}` in the avocado.yaml it reads in its own process, then the
 /// feed the bundle carries, then offline mode when this process is offline
-/// (the child re-reads it from `AVOCADO_OFFLINE`, not from our flag).
+/// (the child re-reads it from `AVOCADO_OFFLINE`, not from our flag) or the
+/// bundle carries the SDK's packages, whose release then needs no snapshot
+/// lookup.
 fn sdk_install_env(meta: &BundleMeta) -> HashMap<String, String> {
     let mut env = crate::utils::interpolation::env::flag_overrides();
     env.extend(carried_feed(meta).map(|(k, v)| (k.to_string(), v.to_string())));
-    if crate::utils::offline::is_offline() {
+    if meta.sdk_packages.is_some() || crate::utils::offline::is_offline() {
         env.insert("AVOCADO_OFFLINE".to_string(), "1".to_string());
+    }
+    if let Some(release) = meta.sdk_packages.as_ref().and_then(|p| p.release.clone()) {
+        env.insert("AVOCADO_RELEASEVER".to_string(), release);
     }
     env
 }
@@ -1443,6 +1448,9 @@ impl BundleProvision {
         }
 
         unpack_ext_sources(&meta, &cwd, &cache)?;
+        if let Some(set) = &meta.sdk_packages {
+            packages::unpack(set, &work, &cache)?;
+        }
         // files.tsv first: it marks the directory as a replay's (see
         // `check_replay_dir`) before the project files are written.
         let tsv: String = meta
@@ -1481,6 +1489,7 @@ impl BundleProvision {
         let exe = std::env::current_exe()?;
         let st = std::process::Command::new(exe)
             .args(["sdk", "install", "--no-tui", "--target", &meta.target])
+            .args(meta.sdk_packages.iter().flat_map(|p| p.install_args()))
             .envs(sdk_install_env(&meta))
             .status()
             .context("run avocado sdk install")?;

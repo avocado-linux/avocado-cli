@@ -4361,3 +4361,349 @@ fn carried_manifest_leaves_an_ordinary_pack_with_its_format_and_keys() {
         ]
     );
 }
+
+// ---------------------------------------------------------------------------
+// carried SDK packages: the replay
+// ---------------------------------------------------------------------------
+
+const LISTED: [(&str, &[u8]); 2] = [
+    ("gcc-14.rpm", b"gcc package"),
+    ("glibc-2.rpm", b"glibc package"),
+];
+const ARCHIVED: [(&str, &[u8]); 3] = [
+    ("bash-5.rpm", b"bash package"),
+    ("repodata/primary.xml.gz", b"primary"),
+    ("repodata/repomd.xml", b"index"),
+];
+const CARRIED_RELEASE: &str = "2026/edge/snapshots/913";
+const KERNEL_QUERY: &str = "repoquery --whatprovides";
+
+fn tar_gz(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::default(),
+    ));
+    for (path, data) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, path, *data).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+/// A carried bundle with the set `id`: [`LISTED`] as blobs of their own and
+/// `archived` in the archive.
+fn carried_bundle(id: &str, archived: &[(&str, &[u8])]) -> Bundle {
+    let mut bundle = new_bundle(&plain_project(), "echo PROVISION-STEP\n");
+    let archive = tar_gz(archived);
+    let files: Vec<_> = LISTED
+        .iter()
+        .map(|(name, data)| {
+            let sha = add_blob(&mut bundle, data);
+            serde_json::json!({"name": name, "sha256": sha, "size": data.len()})
+        })
+        .collect();
+    let archive_sha = add_blob(&mut bundle, &archive);
+    bundle.meta["format"] = serde_json::json!(3);
+    bundle.meta["env"] = serde_json::json!({});
+    bundle.meta["sdk_packages"] = serde_json::json!({
+        "id": id,
+        "arch": std::env::consts::ARCH,
+        "release": CARRIED_RELEASE,
+        "files": files,
+        "archive": {"sha256": archive_sha, "size": archive.len()},
+    });
+    bundle.write_meta();
+    bundle
+}
+
+/// [`replay`] without `--offline`, on a machine whose feed is `feed`.
+fn replay_online(p: &Project, cwd: &Path, bundle: &Bundle, feed: &str, more: &[&str]) -> Output {
+    let source = bundle.arg();
+    let mut args = vec!["provision", "--bundle", &source];
+    args.extend_from_slice(more);
+    p.engine
+        .command(env!("CARGO_BIN_EXE_avocado"), &args)
+        .env("AVOCADO_REPO_URL", feed)
+        .env_remove("AVOCADO_OFFLINE")
+        .env_remove("AVOCADO_RELEASEVER")
+        .env_remove("AVOCADO_RUNTIME")
+        .env_remove("AVOCADO_USB_VIEW")
+        .env_remove("AVOCADO_TARGET")
+        .current_dir(cwd)
+        .output()
+        .expect("run avocado")
+}
+
+/// The container calls whose script runs dnf.
+fn dnf_calls(p: &Project) -> Vec<Call> {
+    p.calls()
+        .into_iter()
+        .filter(|c| call_text(c).contains("$DNF_SDK_HOST "))
+        .collect()
+}
+
+/// Every dnf call has exactly the arguments that leave it the set `id` alone,
+/// they cover the three installs of an SDK, and nothing asks for a kernel.
+fn assert_installs_from_the_bundle_alone(p: &Project, id: &str) {
+    let calls = dnf_calls(p);
+    for package in [
+        "avocado-sdk-x86_64-unknown-linux-gnu",
+        "avocado-sdk-bootstrap",
+        "avocado-sdk-toolchain",
+    ] {
+        assert!(
+            calls.iter().any(|c| call_text(c).contains(package)),
+            "no dnf call for {package}"
+        );
+    }
+    let only_the_bundle = format!(
+        "--repofrompath=avocado-bundle,file:///opt/src/.avocado-bundle/packages/{id} \
+         --setopt=avocado-bundle.gpgcheck=0 --disablerepo=* --enablerepo=avocado-bundle"
+    );
+    for call in &calls {
+        assert_eq!(
+            effective(call, "AVOCADO_DNF_ARGS").as_ref(),
+            Some(&only_the_bundle),
+            "{}",
+            call_text(call)
+        );
+        assert_eq!(
+            effective(call, "AVOCADO_SDK_REPO_RELEASE").as_deref(),
+            Some(CARRIED_RELEASE)
+        );
+    }
+    assert!(
+        !p.calls()
+            .iter()
+            .any(|c| call_text(c).contains(KERNEL_QUERY)),
+        "a carried replay asked for a kernel"
+    );
+}
+
+/// Every file under `dir`, relative to it, sorted.
+fn files_under(dir: &Path) -> Vec<String> {
+    let mut found: Vec<String> = walkdir::WalkDir::new(dir)
+        .into_iter()
+        .map(|e| e.unwrap())
+        .filter(|e| !e.file_type().is_dir())
+        .map(|e| {
+            let rel = e.path().strip_prefix(dir).unwrap();
+            rel.to_string_lossy().into_owned()
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn carried_replay_installs_from_the_bundle_alone_and_sends_no_request() {
+    let feed = Server::start(|_, _| reply(404, ""));
+    let id = "1".repeat(64);
+    let bundle = carried_bundle(&id, &ARCHIVED);
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    let said = succeeded(&replay_online(&p, cwd.path(), &bundle, &feed.base, &[]));
+    assert!(
+        said.contains("Installing the SDK from the bundle: 3 packages"),
+        "{said}"
+    );
+    assert_installs_from_the_bundle_alone(&p, &id);
+    assert_eq!(feed.hits(), Vec::<String>::new());
+    assert!(
+        p.calls()
+            .iter()
+            .any(|c| call_text(c).contains("echo PROVISION-STEP")),
+        "the provision script did not run"
+    );
+    assert!(
+        said.contains("skipping the feed preflight: --offline is set"),
+        "{said}"
+    );
+}
+
+#[test]
+fn carried_replay_without_a_release_looks_up_no_snapshot() {
+    let feed = Server::start(|_, _| reply(404, ""));
+    let mut bundle = carried_bundle(&"1".repeat(64), &ARCHIVED);
+    bundle.meta["sdk_packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("release");
+    bundle.write_meta();
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    succeeded(&replay_online(&p, cwd.path(), &bundle, &feed.base, &[]));
+    assert_eq!(feed.hits(), Vec::<String>::new());
+}
+
+#[test]
+fn carried_replay_directory_holds_the_archive_and_links_to_the_cached_blobs() {
+    use std::os::unix::fs::MetadataExt;
+    let id = "1".repeat(64);
+    let bundle = carried_bundle(&id, &ARCHIVED);
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    succeeded(&replay(&p, cwd.path(), &bundle.arg(), &[]));
+
+    let work = cwd.path().join(".avocado-bundle");
+    let packages = work.join("packages").join(&id);
+    assert_eq!(
+        files_under(&packages),
+        [
+            "bash-5.rpm",
+            "gcc-14.rpm",
+            "glibc-2.rpm",
+            "repodata/primary.xml.gz",
+            "repodata/repomd.xml",
+        ]
+    );
+    for (path, data) in ARCHIVED.iter().chain(&LISTED) {
+        assert_eq!(&fs::read(packages.join(path)).unwrap(), data, "{path}");
+    }
+    for (name, data) in LISTED {
+        assert_eq!(
+            fs::metadata(packages.join(name)).unwrap().ino(),
+            fs::metadata(work.join("blobs").join(sha_of(data)))
+                .unwrap()
+                .ino(),
+            "{name} is not a link to its blob"
+        );
+    }
+}
+
+#[test]
+fn carried_replay_of_a_command_fetches_the_packages_and_installs_the_same_way() {
+    let feed = Server::start(|_, _| reply(404, ""));
+    let id = "1".repeat(64);
+    let bundle = carried_bundle(&id, &ARCHIVED);
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    let out = replay_online(&p, cwd.path(), &bundle, &feed.base, &["--", "true"]);
+    let said = succeeded(&out);
+    assert!(said.contains("Blobs: 3 needed, 3 fetched"), "{said}");
+    assert_installs_from_the_bundle_alone(&p, &id);
+    assert_eq!(feed.hits(), Vec::<String>::new());
+    assert!(
+        p.calls()
+            .iter()
+            .any(|c| call_text(c).contains("exec 'true'\n")),
+        "the command did not run"
+    );
+}
+
+#[test]
+fn carried_replay_refuses_a_listed_package_that_the_archive_already_has() {
+    let id = "1".repeat(64);
+    let bundle = carried_bundle(&id, &[("gcc-14.rpm", b"from the archive")]);
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    let said = failed(&replay(&p, cwd.path(), &bundle.arg(), &[]));
+    assert!(
+        said.contains("bundle SDK package \"gcc-14.rpm\" is also in the package archive"),
+        "{said}"
+    );
+    let kept = cwd
+        .path()
+        .join(".avocado-bundle/packages")
+        .join(&id)
+        .join("gcc-14.rpm");
+    assert_eq!(fs::read(kept).unwrap(), b"from the archive");
+    assert_eq!(dnf_calls(&p), [], "something was installed");
+}
+
+#[test]
+fn carried_replay_leaves_only_the_directory_of_the_last_set() {
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    let (first, second) = ("1".repeat(64), "2".repeat(64));
+    for id in [&first, &second] {
+        let bundle = carried_bundle(id, &ARCHIVED);
+        succeeded(&replay(&p, cwd.path(), &bundle.arg(), &[]));
+    }
+    let left: Vec<String> = fs::read_dir(cwd.path().join(".avocado-bundle/packages"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, [second]);
+}
+
+#[test]
+fn carried_replay_starts_no_download_for_an_extension_that_only_the_lock_names() {
+    let mut lock: serde_json::Value = serde_json::from_str(&lock_text()).unwrap();
+    lock["targets"][PACKED_TARGET]["extensions"]["dep-ext"]["source"] = serde_json::json!({
+        "type": "package", "package": "dep-ext", "version": "1.0.0-r0", "implied": true
+    });
+    // The fetch only starts when a runtime uses an extension.
+    let yaml = project_yaml(
+        "",
+        "    extensions:\n      - app\n",
+        "\n  app:\n    source:\n      type: path\n      path: .avocado-bundle/ext/app",
+    );
+    let source = tar_gz(&[(
+        "avocado.yaml",
+        b"extensions:\n  app:\n    version: 1.0.0\n    types: [sysext]\n",
+    )]);
+    let mut carried = carried_bundle(&"1".repeat(64), &ARCHIVED);
+    let mut ordinary = new_bundle(&yaml, "");
+    for bundle in [&mut carried, &mut ordinary] {
+        let sha = add_blob(bundle, &source);
+        bundle.meta["ext_sources"] =
+            serde_json::json!([{"name": "app", "sha256": sha, "size": source.len()}]);
+        bundle.meta["avocado_yaml"] = serde_json::json!(yaml);
+        bundle.meta["avocado_lock"] = serde_json::json!(lock.to_string());
+        bundle.write_meta();
+    }
+    let names_it = |p: &Project| p.calls().iter().any(|c| call_text(c).contains("dep-ext"));
+
+    // The ordinary replay fetches it, so the lock really offers a download.
+    let p = project("x: 1\n", &[]);
+    let said = text(&replay(&p, replay_dir().path(), &ordinary.arg(), &[]));
+    assert!(said.contains("Fetching 1 package extension(s)"), "{said}");
+    assert!(names_it(&p), "{said}");
+
+    let p = project("x: 1\n", &[]);
+    let said = succeeded(&replay(&p, replay_dir().path(), &carried.arg(), &[]));
+    assert!(!said.contains("package extension(s)"), "{said}");
+    assert!(!names_it(&p), "{said}");
+}
+
+#[test]
+fn carried_replay_leaves_an_ordinary_replay_with_its_feed_and_kernel_query() {
+    let feed = Server::start(|_, _| reply(404, ""));
+    let mut bundle = new_bundle(&plain_project(), "");
+    bundle.meta["env"]["AVOCADO_REPO_URL"] = serde_json::json!(feed.base);
+    bundle.write_meta();
+
+    // Online, the install asks the bundle's feed: it was not told offline.
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    let out = replay_online(&p, cwd.path(), &bundle, "http://127.0.0.1:9", &[]);
+    assert!(!feed.hits().is_empty(), "no request: {}", text(&out));
+
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    let said = succeeded(&replay(&p, cwd.path(), &bundle.arg(), &[]));
+    assert!(!said.contains("SDK from the bundle"), "{said}");
+    // A container reaches this machine's loopback under another name.
+    let in_container = feed.base.replace("127.0.0.1", "host.docker.internal");
+    for call in &dnf_calls(&p) {
+        assert_eq!(effective(call, "AVOCADO_DNF_ARGS"), None);
+        assert_eq!(
+            effective(call, "AVOCADO_SDK_REPO_URL").as_ref(),
+            Some(&in_container)
+        );
+        assert_eq!(
+            effective(call, "AVOCADO_SDK_REPO_RELEASE").as_deref(),
+            Some("0.1.0/apollo-edge")
+        );
+    }
+    assert!(
+        p.calls()
+            .iter()
+            .any(|c| call_text(c).contains(KERNEL_QUERY)),
+        "the kernel query did not run"
+    );
+    assert!(!cwd.path().join(".avocado-bundle/packages").exists());
+}
