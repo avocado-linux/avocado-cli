@@ -110,7 +110,7 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 # Docker Engine API client behind `utils::engine`, so container commands need
 # no docker CLI on the host. Default features only: unix socket, named pipe and
 # plain HTTP; no TLS or ssh transport.
-bollard = "0.21"
+bollard = "0.22"
 
 # Process liveness and termination for the `avocado vm` lifecycle on Windows,
 # where there is no kill(2). Already in the dependency graph via tokio.

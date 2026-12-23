@@ -381,6 +381,19 @@ async fn raw_upgrade(mut s: Prefixed, sh: Arc<Shared>) {
     let target = first.next().unwrap_or("");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let path = strip_version(path);
+    // An exec says whether it has a terminal when it starts; an attach takes
+    // that from the container's create request.
+    let has_tty =
+        |body: &[u8]| serde_json::from_slice::<Value>(body).is_ok_and(|v| v["Tty"] == true);
+    let tty = match path.starts_with("/exec/") {
+        true => has_tty(&body),
+        false => sh
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path == "/containers/create" && has_tty(&r.body)),
+    };
     sh.seen.lock().unwrap().push(Seen {
         method,
         path: path.clone(),
@@ -401,9 +414,16 @@ async fn raw_upgrade(mut s: Prefixed, sh: Arc<Shared>) {
             .await;
         return;
     };
-    s.write_all(b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
-        .await
-        .unwrap();
+    // Docker's content types from API 1.42 on; the client picks the stream
+    // framing from them.
+    let ctype = match tty {
+        true => "application/vnd.docker.raw-stream",
+        false => "application/vnd.docker.multiplexed-stream",
+    };
+    let head = format!(
+        "HTTP/1.1 101 UPGRADED\r\nContent-Type: {ctype}\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
     for step in steps {
         match step {
             Step::Write(data) => s.write_all(&data).await.unwrap(),
@@ -1052,7 +1072,7 @@ fn inspect_refuses_non_container_types_and_accepts_a_leading_double_dash() {
 fn logs_splits_stdout_and_stderr_frames_and_sends_the_options() {
     let fake = Fake::new();
     fake.rule(Rule::new("GET", "/containers/web/logs", 200).data(
-        "application/vnd.docker.raw-stream",
+        "application/vnd.docker.multiplexed-stream",
         [out_frame("to out\n"), err_frame("to err\n")].concat(),
     ));
     let out = fake.docker(&["logs", "-n", "5", "-f", "--timestamps", "web"]);
@@ -1068,12 +1088,31 @@ fn logs_splits_stdout_and_stderr_frames_and_sends_the_options() {
 }
 
 #[test]
+fn logs_before_api_1_42_take_the_framing_from_the_containers_tty_setting() {
+    let fake = Fake::new();
+    fake.sh.rules.lock().unwrap().clear();
+    fake.rule(Rule::new("GET", "/version", 200).json(json!({"ApiVersion": "1.41"})));
+    fake.rule(
+        Rule::new("GET", "/containers/web/json", 200).json(json!({"Config": {"Tty": false}})),
+    );
+    // Such a daemon labels both kinds of stream `raw-stream`.
+    fake.rule(Rule::new("GET", "/containers/web/logs", 200).data(
+        "application/vnd.docker.raw-stream",
+        [out_frame("to out\n"), err_frame("to err\n")].concat(),
+    ));
+    let out = fake.docker(&["logs", "web"]);
+    ok(&out);
+    assert_eq!(out.stdout, "to out\n");
+    assert_eq!(out.stderr, "to err\n");
+}
+
+#[test]
 fn logs_defaults_to_the_whole_log_without_following_and_needs_a_container() {
     let fake = Fake::new();
-    fake.rule(
-        Rule::new("GET", "/containers/web/logs", 200)
-            .data("application/vnd.docker.raw-stream", out_frame("x\n")),
-    );
+    fake.rule(Rule::new("GET", "/containers/web/logs", 200).data(
+        "application/vnd.docker.multiplexed-stream",
+        out_frame("x\n"),
+    ));
     ok(&fake.docker(&["logs", "web"]));
     let req = fake.only("GET", "/containers/web/logs");
     assert_eq!(req.param("tail").as_deref(), Some("all"));
@@ -1104,6 +1143,15 @@ fn stop_prints_each_name_and_sends_timeout_and_signal() {
     let req = fake.seen().into_iter().next().unwrap();
     assert_eq!(req.param("t").as_deref(), Some("5"));
     assert_eq!(req.param("signal").as_deref(), Some("SIGINT"));
+}
+
+#[test]
+fn stop_of_an_already_stopped_container_prints_its_name() {
+    let fake = Fake::new();
+    fake.rule(Rule::new("POST", "/containers/a/stop", 304));
+    let out = fake.docker(&["stop", "a"]);
+    ok(&out);
+    assert_eq!(out.stdout, "a\n");
 }
 
 #[test]
