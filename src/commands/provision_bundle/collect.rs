@@ -520,10 +520,14 @@ fn copy_of(doc: &Value, removed: &[Scalar]) -> Option<String> {
 /// starts with it.
 fn has_address(text: &str, address: &str) -> bool {
     text.match_indices(address).any(|(at, _)| {
-        let rest = &text[at + address.len()..];
-        rest.is_empty()
-            || rest.starts_with(['/', '?', '#', '"', '\''])
-            || rest.starts_with(char::is_whitespace)
+        let mut rest = text[at + address.len()..].chars();
+        match rest.next() {
+            None => true,
+            // A dot or a colon also ends a sentence; it extends the address
+            // only when more of a host or a port follows.
+            Some('.' | ':') => !rest.next().is_some_and(|c| c.is_alphanumeric()),
+            Some(c) => !(c.is_alphanumeric() || "-_%~@".contains(c)),
+        }
     })
 }
 

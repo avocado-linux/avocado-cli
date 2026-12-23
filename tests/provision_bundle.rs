@@ -5863,6 +5863,8 @@ fn carried_config_matches_a_feed_address_only_up_to_the_end_of_a_host_or_path_se
         ("http://10.0.0.1", "http://10.0.0.10:9000/api"),
         ("http://10.0.0.1/", "http://10.0.0.1:9000/api"),
         ("http://host/feed", "http://host/feeds"),
+        ("http://host", "http://host.example"),
+        ("http://host", "http://host-b"),
         // The variable is not set, so no address is left.
         ("http://{{ env.CARRIED_TEST_UNSET }}/", "http://host/api"),
     ] {
@@ -5879,6 +5881,16 @@ fn carried_config_matches_a_feed_address_only_up_to_the_end_of_a_host_or_path_se
         "\"http://10.0.0.1\"",
         "http://10.0.0.1 a",
         "http://10.0.0.10 http://10.0.0.1",
+        // Punctuation ends an address too.
+        "http://10.0.0.1,http://b/feed",
+        "curl -O http://10.0.0.1; echo done",
+        "(http://10.0.0.1)",
+        "[http://10.0.0.1]",
+        "<http://10.0.0.1>",
+        "http://10.0.0.1|tee",
+        "http://10.0.0.1&",
+        "See http://10.0.0.1.",
+        "http://10.0.0.1: the feed",
     ] {
         let err = with("http://10.0.0.1", value).unwrap_err().to_string();
         assert!(err.contains("`api:`"), "{value}: {err}");
