@@ -78,7 +78,7 @@ regex = "1.0"
 strsim = "0.11"
 # `avocado config validate` checks configs against schemas/avocado-config.json.
 # No remote $ref resolution, so no HTTP stack.
-jsonschema = { version = "0.59", default-features = false }
+jsonschema = { version = "0.61", default-features = false }
 ed25519-compact = "2.2"
 # ML-DSA-65 for experimental TUF keytypes (src/utils/update_signing.rs). Already in
 # the tree through rustls/rcgen, so this links no new crypto library.
@@ -110,7 +110,7 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 # Docker Engine API client behind `utils::engine`, so container commands need
 # no docker CLI on the host. Default features only: unix socket, named pipe and
 # plain HTTP; no TLS or ssh transport.
-bollard = "0.21"
+bollard = "0.22"
 
 # Process liveness and termination for the `avocado vm` lifecycle on Windows,
 # where there is no kill(2). Already in the dependency graph via tokio.
@@ -131,5 +131,5 @@ rpm = { version = "0.30.2", default-features = false, features = ["payload"] }
 # injected deterministically - a truncated real HTTP body just makes the server
 # wait for bytes that never arrive.
 tower = { version = "0.5", features = ["util"] }
-serial_test = "3.0"
-tough = { version = "0.22", default-features = false }
+serial_test = "4.0"
+tough = { version = "0.24", default-features = false }

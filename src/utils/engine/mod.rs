@@ -24,7 +24,7 @@ use bollard::container::LogOutput;
 use bollard::errors::Error as ApiError;
 use bollard::query_parameters as q;
 use bollard::Docker;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryFutureExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
@@ -712,7 +712,11 @@ async fn stop(docker: &Docker, args: &[String]) -> Result<i32> {
     }
     let options = options.build();
     Ok(each(&a.rest, false, |name| {
-        docker.stop_container(name, Some(options.clone()))
+        // Stopped now (204) or already stopped (304): `docker stop` prints
+        // the name either way.
+        docker
+            .stop_container(name, Some(options.clone()))
+            .map_ok(drop)
     })
     .await)
 }

@@ -1,8 +1,6 @@
 # cargo-deny policy, run in CI by .github/workflows/security-reusable.yml.
 # cargo-deny is the single source of advisory exceptions; .cargo/audit.toml
 # mirrors the same ids with the same reasons for plain `cargo audit` runs.
-# RUSTSEC-2026-0205 (scc, unsound, dev-only via serial_test) is not reported by
-# cargo-deny, so it is excepted only in .cargo/audit.toml.
 
 [graph]
 all-features = true
