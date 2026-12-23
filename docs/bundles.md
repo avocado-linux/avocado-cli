@@ -15,9 +15,10 @@ reachable from the hub.
 | The project config and lock | In the bundle (`bundle.json`) |
 | Rubicon run profiles | In the bundle, resolved at pack time |
 | Path-sourced extensions (`source: { type: path }`) | In the bundle: one tar.gz each; the bundled config points at the copy |
-| Package-sourced extensions | Fetched by the hub from the package feed, pinned by the lock |
-| The SDK | Installed by the hub from the package feed, pinned by the lock |
-| Git-sourced extensions | Fetched by the hub from the repository |
+| Package-sourced extensions | Fetched by the hub from the package feed, pinned by the lock. With `--carry-sdk`: in the bundle, like a path source |
+| The SDK | Installed by the hub from the package feed, pinned by the lock. With `--carry-sdk`: installed from the packages in the bundle |
+| Git-sourced extensions | Fetched by the hub from the repository. With `--carry-sdk`: in the bundle, like a path source |
+| The SDK container image and the CLI | Downloaded by the hub, never in the bundle |
 
 ## Path sources
 
@@ -34,27 +35,106 @@ earlier run), and a fresh target failed in `sdk install`.
 
 ## Private git, private feeds: the rule
 
-**Anything the hub cannot fetch anonymously is carried, or the hub is given
-a credential scoped to the job.**
+**Anything the hub cannot fetch anonymously is carried.**
 
-- **Private git extensions:** carry them like path sources. The build site
-  already has the checkout (the fetch placed it under the SDK's
-  `includes/`), so pack archives that tree instead of making the hub clone.
-  Same mechanism, a different directory. Until then, a git source works on
-  a hub only if the repository is public.
-- **Private package feeds** (org feeds, entitled BSPs): the SDK and the
-  package-sourced extensions are installed from the feed by the hub. Two
-  options, both compatible with the lock:
-  1. **Job-scoped feed credential (preferred):** Connect already mints a
-     short-lived token per command for the Rubicon; it mints a feed token
-     the same way, scoped to the feeds the bundle's lock names and expiring
-     with the job, and passes it with the provision command. The hub never
-     stores a long-lived feed secret.
-  2. **Carry the packages:** pack the RPMs the lock pins into the bundle and
-     point the hub's install at them. Larger bundles, but works for
-     air-gapped sites too (together with a carried SDK).
-- **Offline sites:** carry the SDK as well (a prebuilt SDK per host arch,
-  content-addressed like the images). Same bundle format, more blobs.
+Without `--carry-sdk`, the hub fetches the SDK, the package-sourced
+extensions and the git-sourced extensions itself. That works when the feed is
+public and the repository is public.
+
+With `--carry-sdk`, the bundle holds all three:
+
+- **Private git extensions:** the pack archives the source that `avocado
+  install` already fetched into the SDK volume, in the same way as a path
+  source. The hub clones nothing.
+- **Private or unreachable package feeds:** the bundle holds the SDK's packages
+  and the source of each extension that came from a feed. The hub asks no feed
+  for anything, and it needs no feed credential.
+
+## Carrying the SDK
+
+Use `--carry-sdk` when the hub cannot reach the package feed: the feed runs on
+the packing machine, or it is private. A project on a public feed does not need
+it. The flag is off by default. It works with `--pack` and with `--rubicon`, and
+not with `--runs-on`, because the SDK is then not on the packing machine:
+
+```sh
+avocado provision <runtime> --pack <dir> --carry-sdk
+avocado provision <runtime> --rubicon <board> --carry-sdk
+```
+
+### What the bundle holds
+
+- Every package that is installed in the packing machine's SDK, and no other.
+  The pack compares the header digest of each file with the installed package.
+- The source of each extension that the target's runtimes use, also when it came
+  from a feed or from git, or only as a dependency of another extension.
+- A configuration that names no feed. The pack removes the feed definitions and
+  addresses, and also `connect.org`, because it often names the organization of
+  a private feed. If a feed address is also in another setting, or another
+  setting refers to a removed one, the pack stops and says so.
+
+The pack does not check or clean the `avocado.yaml` inside a fetched extension.
+A feed address or a password in that file travels with the bundle. The lock file
+also travels unchanged, and it can name feed addresses.
+
+The replay installs the SDK from these packages alone. It does not install the
+root filesystem, the initramfs or the target sysroot, which provisioning does
+not read.
+
+### What you need
+
+- **`createrepo_c` on the packing machine**, as for `avocado feed index`. The
+  pack stops at the start when it is missing. The hub does not need it.
+- **An SDK for the hub's CPU architecture.** The packages are for one
+  architecture. To pack for another one, pass `--sdk-arch` (`x86-64` or
+  `aarch64`) to `avocado install` and to `avocado provision`. A replay refuses a
+  bundle for another architecture before it downloads anything.
+- **A release with this flag on both sides.** The hub runs the CLI release that
+  packed the bundle. An older CLI refuses the bundle by its format number.
+- **Internet access at the hub.** The hub still downloads the SDK container
+  image and the CLI. The flag replaces the package feed and the git
+  repositories, not the network.
+
+### What it costs
+
+Measured on two Jetson projects:
+
+| Upload | Size |
+| --- | --- |
+| First one | 340 MiB and 417 MiB |
+| After an SDK change | An archive of 42 to 50 MiB, and each changed package of 1 MiB or more |
+| Same SDK again | Nothing |
+
+The packages also stay on the packing machine, in `.avocado/bundle-packages/`,
+with one directory for each runtime and target. The next pack of the same SDK
+then downloads nothing. You can delete `.avocado/bundle-packages/` at any time.
+
+### Uploads stay in Connect
+
+No command or API deletes an uploaded bundle or its blobs. They stay unless
+someone with access to Connect's storage removes them. Do not carry packages
+that you must delete by a certain date, for example under a license.
+
+Every member of the organization can read a bundle that belongs to no project.
+Packages from a restricted feed are then readable by all of them.
+
+### When the feed has changed
+
+When the packages are not here from an earlier pack, the pack downloads exactly
+the installed versions from the project's feeds. If a feed changed since the
+install, the pack can stop, and it names the packages:
+
+| The feed | What to do |
+| --- | --- |
+| No longer has an installed version | `avocado update`, then `avocado install`, build again, and pack again |
+| Has other content for the same version, for example because it was rebuilt in place | `avocado sdk clean`, then `avocado install`, and pack again |
+
+### Replaying in a directory you also use by hand
+
+A replay records which package set it installed. When the next carried bundle
+has another set, the replay cleans the SDK first. Only replays keep this record.
+If you run `avocado install` or another command that changes the SDK in a replay
+directory, run `avocado sdk clean` there before the next replay.
 
 ## Status
 
@@ -62,8 +142,8 @@ a credential scoped to the job.**
 | --- | --- |
 | Path source | Carried (bundle field `ext_sources`) |
 | Stone include path in the project | Carried (bundle field `src_includes`) |
-| Public git source | Fetched by the hub |
-| Private git source | Not yet: carry the build site's checkout |
-| Public package feed | Fetched by the hub |
-| Private package feed | Not yet: job-scoped feed token from Connect |
-| No network at the site | Not yet: carry packages and the SDK |
+| Public git source | Fetched by the hub; carried with `--carry-sdk` |
+| Private git source | Carried with `--carry-sdk` |
+| Public package feed | Fetched by the hub; carried with `--carry-sdk` |
+| Private package feed, or one the hub cannot reach | Carried with `--carry-sdk` (bundle field `sdk_packages`) |
+| No network at the site | Not supported: the hub downloads the SDK image and the CLI |

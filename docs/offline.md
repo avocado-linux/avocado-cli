@@ -115,6 +115,11 @@ needs a remote feed fails with the package manager's own error unless the
 network is available. Fully network-less installs need a persisted package
 cache, which avocado does not provide yet.
 
+To provision a board from a machine that cannot reach the package feed, pack the
+bundle with `avocado provision --pack <dir> --carry-sdk` on a machine that has
+the SDK installed. The replay then installs the SDK from the bundle, but it still
+needs the SDK container image; see [bundles.md](bundles.md#carrying-the-sdk).
+
 ## Overrides
 
 Setting `AVOCADO_SDK_REPO_RELEASE`, the config `releasever`, or

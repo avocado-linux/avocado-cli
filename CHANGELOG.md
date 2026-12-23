@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`avocado provision --carry-sdk` provisions through a hub that cannot reach
+  the package feed.** With `--pack` or `--rubicon`, the flag puts the packages of
+  the installed SDK and the source of every fetched extension into the bundle,
+  and removes the feed settings from the bundled configuration. The replay
+  installs the SDK from the bundle alone, so a feed on the packing machine or a
+  private feed works. The pack needs `createrepo_c` and stops when a feed no
+  longer has the installed packages or has other content for the same version.
+  The first upload grows by a few hundred MiB, and no command or API deletes an
+  uploaded bundle or its blobs from Connect. Such a bundle has format 3, which
+  earlier releases refuse; a bundle packed without the flag does not change. See
+  `docs/bundles.md`.
+
 ## [1.3.0] - 2026-12-18
 
 ### Added
