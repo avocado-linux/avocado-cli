@@ -2,15 +2,19 @@
 //! exactly the packages that are installed in its SDK.
 
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeMap;
+use serde_yaml::{Mapping, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::packages::{PackageFile, SdkPackages};
-use super::{hex_sha256, is_sha256, plain_name, sha256_file, tar_dir, BlobRef, LARGE_FILE};
+use super::{
+    hex_sha256, is_sha256, plain_name, sha256_file, tar_dir, BlobRef, LARGE_FILE, WORK_DIR,
+};
 use crate::commands::rubicon::sh_quote;
-use crate::utils::config::ComposedConfig;
+use crate::utils::config::{ComposedConfig, Config, ExtensionSource};
 use crate::utils::container::{RunConfig, SdkContainer};
 use crate::utils::feeds::FeedStage;
+use crate::utils::interpolation::{interpolate_config, preprocess_text, AvocadoContext};
 use crate::utils::output::{print_info, OutputLevel};
 
 /// What [`collect`] needs from the provision that packs.
@@ -162,6 +166,176 @@ pub async fn collect(run: CollectRun<'_>) -> Result<Collected> {
         release,
         trees: run.trees,
     })
+}
+
+/// The directories under the SDK volume's `includes/` that hold the extensions
+/// in `required`, sorted. That directory also has the package manager's own
+/// files, so the names come from the configuration and not from a listing.
+pub fn fetched_trees(
+    composed: &ComposedConfig,
+    config_path: &Path,
+    target: &str,
+    required: &HashSet<String>,
+) -> Result<Vec<String>> {
+    let declared: HashMap<String, ExtensionSource> =
+        Config::discover_remote_extensions(&config_path.to_string_lossy(), Some(target))?
+            .into_iter()
+            .collect();
+    let ctx = AvocadoContext::from_main_config(&composed.merged_value, Some(target), None);
+    // A fetched file's keys are recorded as written, so they can be templates.
+    let defined_in = |name: &str| {
+        composed.extension_sources.get(name).or_else(|| {
+            composed
+                .extension_sources
+                .iter()
+                .find(|(key, _)| {
+                    preprocess_text(key, &composed.merged_value, &ctx).is_ok_and(|k| k == name)
+                })
+                .map(|(_, file)| file)
+        })
+    };
+    let includes = format!("/opt/_avocado/{target}/includes/");
+    let mut trees = BTreeSet::new();
+    for name in required.iter().collect::<BTreeSet<_>>() {
+        let remote = matches!(
+            declared.get(name),
+            Some(ExtensionSource::Package { .. } | ExtensionSource::Git { .. })
+        );
+        let file = match defined_in(name) {
+            Some(file) if !remote || *file != composed.config_path => file,
+            _ => bail!(
+                "the source of extension '{name}' was never fetched; \
+                 run `avocado install` and pack again"
+            ),
+        };
+        if remote {
+            // Another extension's file can define it too and be the recorded
+            // one. Its own source would then still point at a feed.
+            trees.insert(name.clone());
+        }
+        if let Some((tree, _)) = file
+            .strip_prefix(&includes)
+            .and_then(|rest| rest.split_once('/'))
+        {
+            trees.insert(tree.to_string());
+        }
+    }
+    Ok(trees.into_iter().collect())
+}
+
+/// The configuration text of a carried bundle: `yaml`, as `pack_ext_sources`
+/// returns it, without any feed and with the extensions in `trees` read from
+/// their copies in the bundle.
+pub fn bundled_config(yaml: &str, target: &str, trees: &[String]) -> Result<String> {
+    let mut doc: Value = serde_yaml::from_str(yaml)?;
+    let mut resolved = doc.clone();
+    interpolate_config(&mut resolved, Some(target), None)?;
+    let ctx = AvocadoContext::from_main_config(&resolved, Some(target), None);
+
+    let mut addresses = Vec::new();
+    remove_feeds(&mut doc, &mut addresses);
+    remove_feeds(&mut resolved.clone(), &mut addresses);
+
+    let mut undeclared: BTreeSet<&str> = trees.iter().map(String::as_str).collect();
+    for (key, ext) in children(&mut doc, "extensions") {
+        let name = preprocess_text(key.as_str().unwrap_or_default(), &resolved, &ctx)?;
+        if trees.contains(&name) {
+            undeclared.remove(name.as_str());
+            let include = ext.get("source").and_then(|s| s.get("include")).cloned();
+            ext["source"] = copy_source(&name, include);
+        } else if let Some(source) = ext.get_mut("source").and_then(Value::as_mapping_mut) {
+            source.remove("repo_name");
+        }
+    }
+    for name in undeclared {
+        doc["extensions"][name]["source"] = copy_source(name, None);
+    }
+
+    let text = serde_yaml::to_string(&doc)?;
+    // A shared value, such as `{{ config.mirror }}`, stays when the feed that
+    // used it is gone.
+    for address in &addresses {
+        if let Some((before, _)) = text.lines().find_map(|l| l.split_once(address.as_str())) {
+            bail!(
+                "the address of a package feed is also in the configuration at `{}`, and a bundle \
+                 that carries the SDK must not name a feed; write the address only in the feed's \
+                 own settings, or take it from the environment",
+                before.trim()
+            );
+        }
+    }
+    // The replay does the same, but there nobody can correct the project.
+    interpolate_config(&mut doc, Some(target), None).context(
+        "a bundle that carries the SDK carries no feed settings, and a value refers to one",
+    )?;
+    Ok(text)
+}
+
+fn copy_source(tree: &str, include: Option<Value>) -> Value {
+    let mut source = Mapping::new();
+    source.insert("type".into(), "path".into());
+    source.insert("path".into(), format!("{WORK_DIR}/ext/{tree}").into());
+    if let Some(include) = include {
+        source.insert("include".into(), include);
+    }
+    source.into()
+}
+
+/// Remove every feed setting, also in the overrides for one target, and add
+/// the feed addresses that were in them to `addresses`.
+fn remove_feeds(doc: &mut Value, addresses: &mut Vec<String>) {
+    const DISTRO: &[&str] = &["repo", "feeds", "org"];
+    const SDK: &[&str] = &["repo_url"];
+    // Often the organization of the private feed.
+    const CONNECT: &[&str] = &["org"];
+    let mut remove = |from: &mut Value, keys: &[&str]| {
+        for key in keys {
+            if let Some(value) = from.as_mapping_mut().and_then(|m| m.remove(*key)) {
+                add_addresses(&value, addresses);
+            }
+        }
+    };
+    remove(doc, &["repos"]);
+    for (key, block) in children(doc, "distro") {
+        if key.as_str().is_some_and(|k| k.starts_with("target-")) {
+            remove(block, DISTRO);
+        }
+    }
+    for (_, block) in children(doc, "sdk") {
+        remove(block, SDK);
+    }
+    for (_, block) in children(doc, "connect") {
+        remove(block, CONNECT);
+    }
+    for (key, block) in doc.as_mapping_mut().into_iter().flatten() {
+        match key.as_str() {
+            Some("distro") => remove(block, DISTRO),
+            Some(k) if k == "sdk" || k.starts_with("sdk.") => remove(block, SDK),
+            Some("connect") => remove(block, CONNECT),
+            _ => {}
+        }
+    }
+}
+
+fn children<'a>(
+    doc: &'a mut Value,
+    section: &str,
+) -> impl Iterator<Item = (&'a Value, &'a mut Value)> {
+    doc.get_mut(section)
+        .and_then(Value::as_mapping_mut)
+        .into_iter()
+        .flatten()
+}
+
+fn add_addresses(value: &Value, addresses: &mut Vec<String>) {
+    match value {
+        Value::String(s) if s.contains("://") && !s.contains("{{") => {
+            addresses.push(s.trim_end_matches('/').to_string());
+        }
+        Value::Mapping(map) => map.values().for_each(|v| add_addresses(v, addresses)),
+        Value::Sequence(list) => list.iter().for_each(|v| add_addresses(v, addresses)),
+        _ => {}
+    }
 }
 
 /// Write the repository index of the collected packages.

@@ -5588,3 +5588,343 @@ fn carried_split_without_the_index_tool_says_how_to_install_it() {
          `apt install createrepo-c` or `dnf install createrepo_c`)"
     );
 }
+
+/// The bundled text of a carried bundle, and the text parsed.
+fn carried_config(yaml: &str, trees: &[&str]) -> (String, serde_yaml::Value) {
+    let trees: Vec<String> = trees.iter().map(|t| t.to_string()).collect();
+    let text = pb::collect::bundled_config(yaml, "t", &trees).unwrap();
+    let doc = serde_yaml::from_str(&text).unwrap();
+    (text, doc)
+}
+
+fn carried_config_error(yaml: &str) -> String {
+    format!(
+        "{:#}",
+        pb::collect::bundled_config(yaml, "t", &[]).unwrap_err()
+    )
+}
+
+#[test]
+fn carried_config_keeps_no_trace_of_a_feed() {
+    let (text, doc) = carried_config(
+        r#"
+default_target: t
+repos:
+  named-feed:
+    url: http://127.0.0.1:8090/packages
+    username: feed-user
+    password: feed-password
+  org-feed: { org: named-organization, release: 2026, channel: edge }
+distro:
+  release: 2026
+  channel: edge
+  repo: { url: 'http://127.0.0.1:8080', releasever: feed-releasever }
+  feeds: [named-feed, avocado]
+  org: distro-organization
+  target-t:
+    channel: next
+    repo: named-feed
+    feeds: [org-feed]
+    org: target-organization
+  target-other:
+    repo: { url: 'http://127.0.0.1:8081' }
+sdk:
+  image: sdk:edge
+  repo_url: http://127.0.0.1:8082
+  t: { repo_url: 'http://127.0.0.1:8083', image: sdk:t }
+sdk.t: { repo_url: 'http://127.0.0.1:8084', image: sdk:top }
+connect:
+  org: connect-organization
+  project: my-project
+  target-t: { org: connect-target-organization, project: target-project }
+"#,
+        &[],
+    );
+    for trace in [
+        "127.0.0.1",
+        "feed",
+        "organization",
+        "repos",
+        "repo_url",
+        "org:",
+    ] {
+        assert!(!text.contains(trace), "{trace} is in:\n{text}");
+    }
+    let expected: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+default_target: t
+distro:
+  release: 2026
+  channel: edge
+  target-t: { channel: next }
+  target-other: {}
+sdk:
+  image: sdk:edge
+  t: { image: sdk:t }
+sdk.t: { image: sdk:top }
+connect:
+  project: my-project
+  target-t: { project: target-project }
+"#,
+    )
+    .unwrap();
+    assert_eq!(doc, expected);
+}
+
+#[test]
+fn carried_config_points_a_templated_package_extension_at_its_copy_and_keeps_its_include_list() {
+    let (_, doc) = carried_config(
+        r#"
+default_target_board: b1
+distro: { channel: edge }
+extensions:
+  bsp-{{ avocado.target.board }}:
+    source:
+      type: package
+      version: '1.0'
+      package: vendor-bsp
+      repo_name: named-feed
+      include: [provision_profiles.usb, sdk.packages.*]
+    types: [sysext]
+  from-git-{{ config.distro.channel }}:
+    source: { type: git, url: 'https://git.example/x.git', ref: main }
+"#,
+        &["bsp-b1", "from-git-edge"],
+    );
+    let expected: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+bsp-{{ avocado.target.board }}:
+  source:
+    type: path
+    path: .avocado-bundle/ext/bsp-b1
+    include: [provision_profiles.usb, sdk.packages.*]
+  types: [sysext]
+from-git-{{ config.distro.channel }}:
+  source: { type: path, path: .avocado-bundle/ext/from-git-edge }
+"#,
+    )
+    .unwrap();
+    assert_eq!(doc["extensions"], expected);
+}
+
+#[test]
+fn carried_config_adds_a_dependency_that_the_project_does_not_declare() {
+    let expected: serde_yaml::Value =
+        serde_yaml::from_str("dep: { source: { type: path, path: .avocado-bundle/ext/dep } }")
+            .unwrap();
+    let (_, doc) = carried_config("default_target: t\n", &["dep"]);
+    assert_eq!(doc["extensions"], expected, "no `extensions` in the file");
+
+    let (_, doc) = carried_config("extensions:\n  app: { types: [sysext] }\n", &["dep"]);
+    let names: Vec<_> = doc["extensions"].as_mapping().unwrap().keys().collect();
+    assert_eq!(names, ["app", "dep"]);
+    assert_eq!(doc["extensions"]["dep"], expected["dep"]);
+}
+
+#[test]
+fn carried_config_leaves_an_extension_of_another_target_as_written_without_its_feed() {
+    let (_, doc) = carried_config(
+        r#"
+extensions:
+  bsp-other:
+    source: { type: package, version: '2.*', package: vendor, repo_name: named-feed, include: [a.b] }
+    version: '2.1'
+  git-other:
+    source: { type: git, url: 'https://git.example/x.git', ref: main }
+"#,
+        &[],
+    );
+    let expected: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+bsp-other:
+  source: { type: package, version: '2.*', package: vendor, include: [a.b] }
+  version: '2.1'
+git-other:
+  source: { type: git, url: 'https://git.example/x.git', ref: main }
+"#,
+    )
+    .unwrap();
+    assert_eq!(doc["extensions"], expected);
+}
+
+#[test]
+fn carried_config_with_a_value_that_refers_to_the_feed_address_is_an_error() {
+    let err = carried_config_error(
+        "distro:\n  repo: { url: 'http://127.0.0.1:8080' }\nsdk:\n  image: 'sdk:{{ config.distro.repo.url }}'\n",
+    );
+    assert!(
+        err.contains("'{{ config.distro.repo.url }}' at sdk.image"),
+        "{err}"
+    );
+    assert!(err.contains("carries no feed settings"), "{err}");
+}
+
+#[test]
+fn carried_config_with_the_feed_address_in_another_value_is_an_error_that_names_the_key() {
+    let err = carried_config_error(
+        "mirror: http://user:secret@127.0.0.1:8080/\ndistro:\n  repo: { url: '{{ config.mirror }}' }\n",
+    );
+    assert!(err.contains("`mirror:`"), "{err}");
+    assert!(!err.contains("secret"), "{err}");
+}
+
+/// A project whose SDK volume has these extension trees under `includes/`,
+/// composed as a provision composes it.
+fn composed_with_trees(
+    yaml: &str,
+    trees: &[(&str, &str)],
+) -> (Scope, PathBuf, avocado_cli::utils::config::ComposedConfig) {
+    use std::os::unix::fs::PermissionsExt;
+    let scope = collect_scope(&[]);
+    let root = scope.path().to_path_buf();
+    for (tree, body) in trees {
+        write(&root, &format!("volume/t/includes/{tree}"), body);
+    }
+    // The tool only says where the volume is. A container cannot read more.
+    let tool = root.join("tool");
+    let volume = root.join("volume");
+    write(
+        &root,
+        "tool",
+        format!(
+            "#!/bin/sh\n[ \"$1\" = volume ] || exit 1\necho '{}'\n",
+            volume.display()
+        ),
+    );
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    VolumeState {
+        volume_name: VOLUME.into(),
+        source_path: root.to_string_lossy().into_owned(),
+        container_tool: tool.to_string_lossy().into_owned(),
+    }
+    .save_to_dir(&root)
+    .unwrap();
+    let composed = load_composed(&root, yaml);
+    (scope, root.join("avocado.yaml"), composed)
+}
+
+fn fetched_trees(yaml: &str, trees: &[(&str, &str)]) -> Result<Vec<String>, String> {
+    let (_scope, config, composed) = composed_with_trees(yaml, trees);
+    let required = pb::required_extensions(&composed, "t").unwrap();
+    pb::collect::fetched_trees(&composed, &config, "t", &required).map_err(|e| format!("{e:#}"))
+}
+
+#[test]
+fn carried_config_takes_the_trees_of_fetched_extensions_and_their_dependencies() {
+    let yaml = r#"
+default_target: t
+runtimes:
+  r: { extensions: [zeta, local, here] }
+extensions:
+  zeta: { source: { type: package, version: '*' } }
+  local: { source: { type: path, path: local } }
+  here: { types: [sysext] }
+  unused: { source: { type: package, version: '*' } }
+"#;
+    let (_scope, config, _) = composed_with_trees(
+        yaml,
+        &[
+            (
+                "zeta/avocado.yaml",
+                "extensions:\n  zeta: { types: [sysext], depends_on: [dep] }\n",
+            ),
+            (
+                "dep/avocado.yml",
+                "extensions:\n  dep: { types: [sysext] }\n",
+            ),
+            (
+                "unused/avocado.yaml",
+                "extensions:\n  unused: { types: [sysext] }\n",
+            ),
+            // The package manager's own directory is no extension.
+            ("var/lib/rpm/db", ""),
+        ],
+    );
+    write(
+        config.parent().unwrap(),
+        "local/avocado.yaml",
+        "extensions:\n  local: { types: [sysext] }\n",
+    );
+    let composed = Config::load_composed(&config, Some("t")).unwrap();
+    let required = pb::required_extensions(&composed, "t").unwrap();
+    assert_eq!(
+        pb::collect::fetched_trees(&composed, &config, "t", &required).unwrap(),
+        ["dep", "zeta"]
+    );
+}
+
+#[test]
+fn carried_config_takes_the_tree_of_the_file_that_defines_a_nested_extension_once() {
+    let suite = "extensions:\n  suite: { types: [sysext] }\n  part-{{ avocado.target }}: { types: [sysext] }\n";
+    let trees = fetched_trees(
+        r#"
+default_target: t
+runtimes:
+  r: { extensions: [suite, part-t] }
+extensions:
+  suite: { source: { type: package, version: '*' } }
+  part-t: {}
+"#,
+        &[("suite/avocado.yaml", suite)],
+    );
+    assert_eq!(trees.unwrap(), ["suite"]);
+
+    // Without a declaration in the project the only entry is the templated
+    // name in the other file.
+    let (_scope, config, composed) = composed_with_trees(
+        "default_target: t\nextensions:\n  suite: { source: { type: package, version: '*' } }\n",
+        &[("suite/avocado.yaml", suite)],
+    );
+    let required = std::iter::once("part-t".to_string()).collect();
+    assert_eq!(
+        pb::collect::fetched_trees(&composed, &config, "t", &required).unwrap(),
+        ["suite"]
+    );
+}
+
+#[test]
+fn carried_config_also_takes_the_own_tree_of_an_extension_that_another_file_defines_too() {
+    let trees = fetched_trees(
+        r#"
+default_target: t
+runtimes:
+  r: { extensions: [part, suite] }
+extensions:
+  part: { source: { type: package, version: '*' } }
+  suite: { source: { type: package, version: '*' } }
+"#,
+        &[
+            (
+                "part/avocado.yaml",
+                "extensions:\n  part: { types: [sysext] }\n",
+            ),
+            (
+                "suite/avocado.yaml",
+                "extensions:\n  suite: { types: [sysext] }\n  part: { types: [sysext] }\n",
+            ),
+        ],
+    );
+    assert_eq!(trees.unwrap(), ["part", "suite"]);
+}
+
+#[test]
+fn carried_config_with_an_extension_that_was_never_fetched_says_to_install() {
+    let never = |name: &str| {
+        format!("the source of extension '{name}' was never fetched; run `avocado install` and pack again")
+    };
+    for source in [
+        "{ type: package, version: '*' }",
+        "{ type: git, url: 'https://git.example/x.git' }",
+    ] {
+        let err = fetched_trees(
+            &format!("default_target: t\nruntimes:\n  r: {{ extensions: [bsp] }}\nextensions:\n  bsp: {{ source: {source} }}\n"),
+            &[],
+        );
+        assert_eq!(err.unwrap_err(), never("bsp"));
+    }
+    let err = fetched_trees(
+        "default_target: t\nruntimes:\n  r: { extensions: [app] }\nextensions:\n  app: { types: [sysext], depends_on: [dep] }\n",
+        &[],
+    );
+    assert_eq!(err.unwrap_err(), never("dep"));
+}
