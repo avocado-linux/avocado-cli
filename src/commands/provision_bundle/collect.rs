@@ -2,13 +2,15 @@
 //! exactly the packages that are installed in its SDK.
 
 use anyhow::{bail, Context, Result};
+use regex::Regex;
 use serde_yaml::{Mapping, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::packages::{PackageFile, SdkPackages};
 use super::{
-    hex_sha256, is_sha256, plain_name, sha256_file, tar_dir, BlobRef, LARGE_FILE, WORK_DIR,
+    hex_sha256, is_sha256, plain_name, sha256_file, tar_dir, unpack_ext, BlobRef, ExtSourceArchive,
+    LARGE_FILE, WORK_DIR,
 };
 use crate::commands::rubicon::sh_quote;
 use crate::utils::config::{ComposedConfig, Config, ExtensionSource};
@@ -227,14 +229,15 @@ pub fn fetched_trees(
 /// returns it, without any feed and with the extensions in `trees` read from
 /// their copies in the bundle.
 pub fn bundled_config(yaml: &str, target: &str, trees: &[String]) -> Result<String> {
-    let mut doc: Value = serde_yaml::from_str(yaml)?;
-    let mut resolved = doc.clone();
+    let original: Value = serde_yaml::from_str(yaml)?;
+    let mut doc = original.clone();
+    let mut resolved = original.clone();
     interpolate_config(&mut resolved, Some(target), None)?;
     let ctx = AvocadoContext::from_main_config(&resolved, Some(target), None);
 
-    let mut addresses = Vec::new();
-    remove_feeds(&mut doc, &mut addresses);
-    remove_feeds(&mut resolved.clone(), &mut addresses);
+    let mut removed = Vec::new();
+    remove_feeds(&mut doc, &mut removed);
+    remove_feeds(&mut resolved.clone(), &mut removed);
 
     let mut undeclared: BTreeSet<&str> = trees.iter().map(String::as_str).collect();
     for (key, ext) in children(&mut doc, "extensions") {
@@ -251,19 +254,17 @@ pub fn bundled_config(yaml: &str, target: &str, trees: &[String]) -> Result<Stri
         doc["extensions"][name]["source"] = copy_source(name, None);
     }
 
-    let text = serde_yaml::to_string(&doc)?;
     // A shared value, such as `{{ config.mirror }}`, stays when the feed that
     // used it is gone.
-    for address in &addresses {
-        if let Some((before, _)) = text.lines().find_map(|l| l.split_once(address.as_str())) {
-            bail!(
-                "the address of a package feed is also in the configuration at `{}`, and a bundle \
-                 that carries the SDK must not name a feed; write the address only in the feed's \
-                 own settings, or take it from the environment",
-                before.trim()
-            );
-        }
+    if let Some(place) = shared_value(&original, &doc, &removed).or_else(|| copy_of(&doc, &removed))
+    {
+        bail!(
+            "a setting of a package feed is also in the configuration at `{place}:`, and a bundle \
+             that carries the SDK must not hold a feed's address or credentials; write the value \
+             only in the feed's own settings, or take it from the environment"
+        );
     }
+    let text = serde_yaml::to_string(&doc)?;
     // The replay does the same, but there nobody can correct the project.
     interpolate_config(&mut doc, Some(target), None).context(
         "a bundle that carries the SDK carries no feed settings, and a value refers to one",
@@ -271,10 +272,60 @@ pub fn bundled_config(yaml: &str, target: &str, trees: &[String]) -> Result<Stri
     Ok(text)
 }
 
+/// Compose the bundle's configuration `yaml` with the extension `sources` it
+/// carries, as the replay does. An extension's own file can also refer to a
+/// setting that [`bundled_config`] removed, and the hub would see that only
+/// after the upload.
+pub(super) fn check_composes(
+    yaml: &str,
+    sources: &[ExtSourceArchive],
+    blobs: &Path,
+    composed: &ComposedConfig,
+    target: &str,
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    unpack_ext(sources, dir.path(), blobs)?;
+
+    // The hub has no other source, but this machine can: in its SDK volume,
+    // which the composition also reads, or at an absolute path.
+    let absent = || path_source(format!("{WORK_DIR}/absent"), None);
+    let mut doc: Value = serde_yaml::from_str(yaml)?;
+    let mut resolved = doc.clone();
+    interpolate_config(&mut resolved, Some(target), None)?;
+    let carried = format!("{WORK_DIR}/ext/");
+    for (_, ext) in children(&mut doc, "extensions") {
+        if let Some(source) = ext.get_mut("source") {
+            let path = source.get("path").and_then(Value::as_str);
+            if !path.is_some_and(|p| p.starts_with(&carried)) {
+                *source = absent();
+            }
+        }
+    }
+    for (name, file) in &composed.extension_sources {
+        let own = format!("/opt/_avocado/{target}/includes/{name}/");
+        let declared = resolved.get("extensions").and_then(|e| e.get(name));
+        if file.starts_with(&own) && declared.is_none() {
+            doc["extensions"][name.as_str()]["source"] = absent();
+        }
+    }
+
+    let config = dir.path().join("avocado.yaml");
+    std::fs::write(&config, serde_yaml::to_string(&doc)?)?;
+    Config::load_composed(&config, Some(target)).context(
+        "the hub could not read this bundle's configuration; a bundle that carries the SDK \
+         carries no feed settings, so an extension's avocado.yaml must not refer to one",
+    )?;
+    Ok(())
+}
+
 fn copy_source(tree: &str, include: Option<Value>) -> Value {
+    path_source(format!("{WORK_DIR}/ext/{tree}"), include)
+}
+
+fn path_source(path: String, include: Option<Value>) -> Value {
     let mut source = Mapping::new();
     source.insert("type".into(), "path".into());
-    source.insert("path".into(), format!("{WORK_DIR}/ext/{tree}").into());
+    source.insert("path".into(), path.into());
     if let Some(include) = include {
         source.insert("include".into(), include);
     }
@@ -282,8 +333,8 @@ fn copy_source(tree: &str, include: Option<Value>) -> Value {
 }
 
 /// Remove every feed setting, also in the overrides for one target, and add
-/// the feed addresses that were in them to `addresses`.
-fn remove_feeds(doc: &mut Value, addresses: &mut Vec<String>) {
+/// the values that were in them to `removed`.
+fn remove_feeds(doc: &mut Value, removed: &mut Vec<Scalar>) {
     const DISTRO: &[&str] = &["repo", "feeds", "org"];
     const SDK: &[&str] = &["repo_url"];
     // Often the organization of the private feed.
@@ -291,7 +342,7 @@ fn remove_feeds(doc: &mut Value, addresses: &mut Vec<String>) {
     let mut remove = |from: &mut Value, keys: &[&str]| {
         for key in keys {
             if let Some(value) = from.as_mapping_mut().and_then(|m| m.remove(*key)) {
-                add_addresses(&value, addresses);
+                scalars(key, key, &value, removed);
             }
         }
     };
@@ -327,15 +378,153 @@ fn children<'a>(
         .flatten()
 }
 
-fn add_addresses(value: &Value, addresses: &mut Vec<String>) {
-    match value {
-        Value::String(s) if s.contains("://") && !s.contains("{{") => {
-            addresses.push(s.trim_end_matches('/').to_string());
+/// One value or key of a document, as text.
+struct Scalar {
+    path: String,
+    /// The nearest key above a value; `None` for a key.
+    field: Option<String>,
+    text: String,
+}
+
+fn scalars(path: &str, field: &str, value: &Value, out: &mut Vec<Scalar>) {
+    let text = match value {
+        Value::Mapping(map) => {
+            for (key, value) in map {
+                let key = match key {
+                    Value::String(s) => s.clone(),
+                    other => serde_yaml::to_string(other).unwrap_or_default(),
+                };
+                let key = key.trim_end();
+                let child = match path {
+                    "" => key.to_string(),
+                    _ => format!("{path}.{key}"),
+                };
+                // The place is the parent: the key can be what must not show.
+                out.push(Scalar {
+                    path: path.to_string(),
+                    field: None,
+                    text: key.to_string(),
+                });
+                scalars(&child, key, value, out);
+            }
+            return;
         }
-        Value::Mapping(map) => map.values().for_each(|v| add_addresses(v, addresses)),
-        Value::Sequence(list) => list.iter().for_each(|v| add_addresses(v, addresses)),
-        _ => {}
+        Value::Sequence(list) => {
+            for (i, value) in list.iter().enumerate() {
+                scalars(&format!("{path}[{i}]"), field, value, out);
+            }
+            return;
+        }
+        Value::Tagged(tagged) => return scalars(path, field, &tagged.value, out),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => return,
+    };
+    out.push(Scalar {
+        path: path.to_string(),
+        field: Some(field.to_string()),
+        text,
+    });
+}
+
+/// The place of a value in `doc` that a private field in `removed` took its
+/// text from, directly or through other values. `original` still has the feeds.
+fn shared_value(original: &Value, doc: &Value, removed: &[Scalar]) -> Option<String> {
+    const PRIVATE: &[&str] = &[
+        "password", "username", "url", "repo_url", "gpgkey", "org", "path", "ca",
+    ];
+    // Part of most feed addresses, and no secret.
+    const PUBLIC: &[&str] = &["distro.release", "distro.version", "distro.channel"];
+    let reference = Regex::new(r"\{\{\s*config\.([^}]+)\}\}").unwrap();
+    let template = Regex::new(r"\{\{[^}]*\}\}").unwrap();
+    let referred = |text: &str| -> Vec<String> {
+        reference
+            .captures_iter(text)
+            .map(|c| c[1].trim().to_string())
+            .collect()
+    };
+    let mut todo: Vec<String> = removed
+        .iter()
+        .filter(|s| s.field.as_deref().is_some_and(|f| PRIVATE.contains(&f)))
+        .flat_map(|s| referred(&s.text))
+        .collect();
+    let mut seen = HashSet::new();
+    while let Some(path) = todo.pop() {
+        if PUBLIC.contains(&path.as_str()) || !seen.insert(path.clone()) {
+            continue;
+        }
+        if let Some(kept) = values_at(doc, &path)
+            .into_iter()
+            .find(|s| !template.replace_all(&s.text, "").trim().is_empty())
+        {
+            return Some(kept.path);
+        }
+        for value in values_at(original, &path) {
+            todo.extend(referred(&value.text));
+        }
     }
+    None
+}
+
+/// The values that `{{ config.<path> }}` can stand for.
+fn values_at(doc: &Value, path: &str) -> Vec<Scalar> {
+    let mut out = Vec::new();
+    let mut add = |from: &Value, rest: &str, place: &str| {
+        if let Some(value) = rest.split('.').try_fold(from, |v, key| v.get(key)) {
+            scalars(place, "", value, &mut out);
+        }
+    };
+    add(doc, path, path);
+    // The block of the target is laid over `distro` before a value is resolved.
+    if let (Some(rest), Some(distro)) = (
+        path.strip_prefix("distro."),
+        doc.get("distro").and_then(Value::as_mapping),
+    ) {
+        for (key, block) in distro {
+            if let Some(key) = key.as_str().filter(|k| k.starts_with("target-")) {
+                add(block, rest, &format!("distro.{key}.{rest}"));
+            }
+        }
+    }
+    out.retain(|s| s.field.is_some());
+    out
+}
+
+/// The place in `doc` that repeats an address or a credential in `removed`.
+fn copy_of(doc: &Value, removed: &[Scalar]) -> Option<String> {
+    let mut kept = Vec::new();
+    scalars("", "", doc, &mut kept);
+    let known = |r: &&Scalar| !r.text.is_empty() && !r.text.contains("{{");
+    for r in removed.iter().filter(known) {
+        let address = r.text.trim_end_matches('/');
+        let is_address = address.contains("://");
+        let copy = kept.iter().find(|k| {
+            let is_value = k.field.is_some();
+            (is_address && has_address(&k.text, address))
+                || match r.field.as_deref() {
+                    Some("password") => is_value && k.text.contains(&r.text),
+                    // Often a common word, so only the whole value counts.
+                    Some("username") => is_value && k.text == r.text,
+                    _ => false,
+                }
+        });
+        if let Some(copy) = copy {
+            return Some(copy.path.clone());
+        }
+    }
+    None
+}
+
+/// Whether `text` has `address` and not only a longer host, port or name that
+/// starts with it.
+fn has_address(text: &str, address: &str) -> bool {
+    text.match_indices(address).any(|(at, _)| {
+        let rest = &text[at + address.len()..];
+        rest.is_empty()
+            || rest.starts_with(['/', '?', '#', '"', '\''])
+            || rest.starts_with(char::is_whitespace)
+    })
 }
 
 /// Write the repository index of the collected packages.

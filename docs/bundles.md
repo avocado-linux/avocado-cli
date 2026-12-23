@@ -70,12 +70,17 @@ avocado provision <runtime> --rubicon <board> --carry-sdk
   from a feed or from git, or only as a dependency of another extension.
 - A configuration that names no feed. The pack removes the feed definitions and
   addresses, and also `connect.org`, because it often names the organization of
-  a private feed. If a feed address is also in another setting, or another
-  setting refers to a removed one, the pack stops and says so.
+  a private feed. The pack stops and names the setting in these cases:
+  - A feed address, user name or password is also in another setting.
+  - A feed setting takes its value from a setting that stays, such as
+    `{{ config.mirror }}`. A value that comes only from the environment, and the
+    release and channel of `distro`, can stay.
+  - Another setting refers to a removed one, also in the `avocado.yaml` of an
+    extension in the bundle.
 
-The pack does not check or clean the `avocado.yaml` inside a fetched extension.
-A feed address or a password in that file travels with the bundle. The lock file
-also travels unchanged, and it can name feed addresses.
+The pack does not look for feed addresses or passwords in the `avocado.yaml` of
+an extension. They travel with the bundle. The lock file also travels unchanged,
+and it can name feed addresses.
 
 The replay installs the SDK from these packages alone. It does not install the
 root filesystem, the initramfs or the target sysroot, which provisioning does

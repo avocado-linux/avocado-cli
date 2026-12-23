@@ -585,6 +585,13 @@ pub fn assemble(out: &Path, p: PackInputs) -> Result<PathBuf> {
             let dir = c.stage.join("ext").join(tree);
             ext_sources.push(archive_ext(tree.clone(), &dir, &stage.join("blobs"))?);
         }
+        collect::check_composes(
+            &avocado_yaml,
+            &ext_sources,
+            &stage.join("blobs"),
+            p.composed,
+            p.target,
+        )?;
         let set = collect::split(&c.stage, c.release.clone(), &stage.join("blobs"))?;
         // The manifest lists only the large packages, so count the files.
         let rpms = collect::package_files(&c.stage.join("rpms"))?;
@@ -981,22 +988,28 @@ fn plain_name(n: &str) -> bool {
     !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\', '\0'])
 }
 
-/// Unpack the bundle's path-sourced extensions where its avocado.yaml
-/// expects them (`<cwd>/.avocado-bundle/ext/<name>`), and its project stone
-/// include dirs at their own paths, before `sdk install`.
-fn unpack_ext_sources(meta: &BundleMeta, cwd: &Path, cache: &Path) -> Result<()> {
-    for a in &meta.ext_sources {
+/// Unpack extension sources from `blobs` into `<cwd>/.avocado-bundle/ext/`.
+fn unpack_ext(sources: &[ExtSourceArchive], cwd: &Path, blobs: &Path) -> Result<()> {
+    for a in sources {
         if !plain_name(&a.name) || !is_sha256(&a.sha256) {
             bail!("bundle extension source {:?} is not valid", a.name);
         }
         let dir = cwd.join(WORK_DIR).join("ext").join(&a.name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        let f = std::fs::File::open(cache.join(&a.sha256))?;
+        let f = std::fs::File::open(blobs.join(&a.sha256))?;
         tar::Archive::new(flate2::read::GzDecoder::new(f))
             .unpack(&dir)
             .with_context(|| format!("unpack extension '{}'", a.name))?;
     }
+    Ok(())
+}
+
+/// Unpack the bundle's path-sourced extensions where its avocado.yaml
+/// expects them (`<cwd>/.avocado-bundle/ext/<name>`), and its project stone
+/// include dirs at their own paths, before `sdk install`.
+fn unpack_ext_sources(meta: &BundleMeta, cwd: &Path, cache: &Path) -> Result<()> {
+    unpack_ext(&meta.ext_sources, cwd, cache)?;
     for a in &meta.src_includes {
         if !src_include_rel(&a.path) || !is_sha256(&a.sha256) {
             bail!("bundle stone include {:?} is not valid", a.path);

@@ -5769,6 +5769,122 @@ fn carried_config_with_the_feed_address_in_another_value_is_an_error_that_names_
     assert!(!err.contains("secret"), "{err}");
 }
 
+#[test]
+fn carried_config_with_a_shared_value_that_a_feed_setting_refers_to_is_an_error_that_names_the_key()
+{
+    for (key, yaml) in [
+        (
+            "feed_password",
+            "feed_password: hunter2\nrepos:\n  vendor: { password: '{{ config.feed_password }}' }\n",
+        ),
+        (
+            "mirror",
+            "mirror: http://hunter2\ndistro:\n  repo: { url: '{{ config.mirror }}/packages' }\n",
+        ),
+        // Only the last one of a chain has the text.
+        (
+            "shared.host",
+            "feed: '{{ env.SCHEME }}{{ config.shared.host }}'\nshared: { host: hunter2 }\n\
+             sdk:\n  other: { repo_url: 'http://{{ config.feed }}/x' }\n",
+        ),
+        (
+            "shared.names[0]",
+            "shared: { names: [hunter2] }\nconnect:\n  target-x: { org: '{{ config.shared }}' }\n",
+        ),
+        // The fold for the target moves this value to `config.distro.host`.
+        (
+            "distro.target-t.host",
+            "distro:\n  target-t: { host: hunter2, repo: { url: 'http://{{ config.distro.host }}/x' } }\n",
+        ),
+        (
+            "pin",
+            "pin: 90210\nrepos:\n  vendor: { username: 'user-{{ config.pin }}' }\n",
+        ),
+        (
+            "ca",
+            "ca: hunter2\nsdk.x: { repo_url: 'http://host/{{ config.ca }}' }\n",
+        ),
+    ] {
+        let err = carried_config_error(yaml);
+        assert!(
+            err.starts_with("a setting of a package feed is also"),
+            "{err}"
+        );
+        assert!(err.contains(&format!("`{key}:`")), "{key}: {err}");
+        assert!(!err.contains("hunter2") && !err.contains("90210"), "{err}");
+    }
+}
+
+#[test]
+fn carried_config_keeps_a_shared_value_that_comes_from_the_environment_or_names_the_release() {
+    let yaml = "\
+feed_password: '{{ env.CARRIED_TEST_UNSET }}'
+distro:
+  release: 2026
+  channel: edge
+  repo: { url: 'http://host/{{ config.distro.release }}/{{ config.distro.channel }}' }
+repos:
+  vendor: { password: '{{ config.feed_password }}', channel: '{{ config.stream }}' }
+stream: nightly
+";
+    let (_, doc) = carried_config(yaml, &[]);
+    let expected: serde_yaml::Value = serde_yaml::from_str(
+        "feed_password: '{{ env.CARRIED_TEST_UNSET }}'\n\
+         distro: { release: 2026, channel: edge }\nstream: nightly\n",
+    )
+    .unwrap();
+    assert_eq!(doc, expected);
+}
+
+#[test]
+fn carried_config_with_a_copy_of_a_credential_is_an_error_that_names_the_key() {
+    let feed = "repos:\n  vendor: { username: builder, password: 73310 }\n";
+    for (key, rest) in [
+        ("notes.token", "notes: { token: 73310 }\n"),
+        ("notes[1]", "notes: [a, 'curl -u x:73310 http://host']\n"),
+        ("login", "login: builder\n"),
+    ] {
+        let err = carried_config_error(&format!("{feed}{rest}"));
+        assert!(err.contains(&format!("`{key}:`")), "{key}: {err}");
+        assert!(!err.contains("73310") && !err.contains("builder"), "{err}");
+    }
+    // A user name is often a common word.
+    let (_, doc) = carried_config(&format!("{feed}image: builder-image\n"), &[]);
+    assert_eq!(doc["image"], "builder-image");
+}
+
+#[test]
+fn carried_config_matches_a_feed_address_only_up_to_the_end_of_a_host_or_path_segment() {
+    let with = |address: &str, value: &str| {
+        let yaml = format!("distro:\n  repo: {{ url: '{address}' }}\napi: |-\n  {value}\n");
+        pb::collect::bundled_config(&yaml, "t", &[])
+    };
+    for (address, value) in [
+        ("http://10.0.0.1", "http://10.0.0.10:9000/api"),
+        ("http://10.0.0.1/", "http://10.0.0.1:9000/api"),
+        ("http://host/feed", "http://host/feeds"),
+        // The variable is not set, so no address is left.
+        ("http://{{ env.CARRIED_TEST_UNSET }}/", "http://host/api"),
+    ] {
+        let text = with(address, value).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(doc["api"], value);
+    }
+    for value in [
+        "http://10.0.0.1",
+        "http://10.0.0.1/api",
+        "http://10.0.0.1?a",
+        "http://10.0.0.1#a",
+        "'http://10.0.0.1'",
+        "\"http://10.0.0.1\"",
+        "http://10.0.0.1 a",
+        "http://10.0.0.10 http://10.0.0.1",
+    ] {
+        let err = with("http://10.0.0.1", value).unwrap_err().to_string();
+        assert!(err.contains("`api:`"), "{value}: {err}");
+    }
+}
+
 /// A project whose SDK volume has these extension trees under `includes/`,
 /// composed as a provision composes it.
 fn composed_with_trees(
@@ -6101,6 +6217,8 @@ fn alone<F: FnOnce()>(body: F) -> Option<String> {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args([test, "--exact", "--nocapture"])
         .env(INNER, "1")
+        // A test beside this one can be in a directory that it then removes.
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();
     let said = succeeded(&out);
@@ -6274,6 +6392,89 @@ fn carry_pack_that_fails_after_the_container_leaves_no_bundle_and_keeps_an_earli
         let error = project.fails_and_leaves_the_bundle_alone();
         assert!(error.contains("`notes:`"), "{error}");
         assert!(project.call(PACK_SCRIPT).is_some(), "the pack did not run");
+    });
+}
+
+#[test]
+fn carry_pack_with_an_extension_file_that_refers_to_a_removed_setting_leaves_no_bundle() {
+    alone(|| {
+        let project = carry_project("connect: { org: my-organization }\n", &[]);
+        for (setting, file) in [
+            ("connect.org", project.packages.join("ext/net/avocado.yaml")),
+            (
+                "distro.repo.url",
+                project.dir.path().join("ext/bsp/avocado.yaml"),
+            ),
+        ] {
+            let before = fs::read_to_string(&file).unwrap();
+            let name = file.parent().unwrap().file_name().unwrap();
+            let name = name.to_str().unwrap();
+            fs::write(
+                &file,
+                format!("extensions:\n  {name}: {{ types: [sysext], summary: 'for {{{{ config.{setting} }}}}' }}\n"),
+            )
+            .unwrap();
+            let error = project.fails_and_leaves_the_bundle_alone();
+            assert!(
+                error.contains(&format!(
+                    "'{{{{ config.{setting} }}}}' at extensions.{name}.summary"
+                )),
+                "{error}"
+            );
+            assert!(error.contains("carries no feed settings"), "{error}");
+            fs::write(&file, before).unwrap();
+        }
+        project.pack(true).unwrap();
+    });
+}
+
+#[test]
+fn carry_pack_ignores_extension_files_that_the_bundle_does_not_carry() {
+    alone(|| {
+        let project = carry_project("connect: { org: my-organization }\n", &[]);
+        let root = project.dir.path();
+        let refers = |name: &str| {
+            format!("extensions:\n  {name}: {{ types: [sysext], summary: '{{{{ config.connect.org }}}}' }}\n")
+        };
+        // `part` needs the file of `suite`, but not what `suite` depends on.
+        let suite = "extensions:\n  suite: { types: [sysext], depends_on: [undeclared] }\n  part: { types: [sysext] }\n";
+        let includes = root.join(format!("volume/{PACKED_TARGET}/includes"));
+        write(&includes, "suite/avocado.yaml", suite);
+        write(&includes, "undeclared/avocado.yaml", refers("undeclared"));
+        write(&includes, "package/avocado.yaml", refers("package"));
+        write(&includes, "git/avocado.yaml", refers("git"));
+        write(root, "elsewhere/avocado.yaml", refers("elsewhere"));
+        write(&project.packages, "ext/suite/avocado.yaml", suite);
+        let yaml =
+            read(root, "avocado.yaml").replace("      - net\n", "      - net\n      - part\n");
+        let elsewhere = root.join("elsewhere");
+        write(
+            root,
+            "avocado.yaml",
+            format!(
+                "{yaml}  part: {{}}
+  suite: {{ source: {{ type: package, version: '*' }} }}
+  package: {{ source: {{ type: package, version: '*' }} }}
+  git: {{ source: {{ type: git, url: 'https://git.example/x.git' }} }}
+  elsewhere: {{ source: {{ type: path, path: '{}' }} }}
+",
+                elsewhere.display()
+            ),
+        );
+        project.pack(true).unwrap();
+
+        let meta = bundle_json(&project.bundle());
+        let sources: Vec<_> = meta["ext_sources"].as_array().unwrap().iter().collect();
+        let names: Vec<_> = sources
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["bsp", "net", "suite"]);
+        let config: serde_yaml::Value =
+            serde_yaml::from_str(meta["avocado_yaml"].as_str().unwrap()).unwrap();
+        let extensions = &config["extensions"];
+        assert_eq!(extensions["package"]["source"]["type"], "package");
+        assert_eq!(extensions.get("undeclared"), None);
     });
 }
 
