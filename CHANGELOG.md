@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are refused with an error naming the runtime and key. The config schema
   describes the block. `avocado build` writes it into the runtime manifest's
   `health`, and the same block is merged into the OS bundle's `update.health`,
-  after any conditions the stone manifest already declares.
+  after any conditions the stone manifest already declares. Adding, editing or
+  removing the block makes the runtime build stale.
 - **`--max-failures` halts a deployment after N device failures.**
   `avocado connect deploy --max-failures <N>` sends the threshold with the new
   deployment, and `avocado connect upload --deploy-max-failures <N>` does the
