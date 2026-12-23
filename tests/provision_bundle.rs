@@ -952,6 +952,7 @@ fn state_in(dir: &Path, volume: &str) {
         volume_name: volume.into(),
         source_path: dir.to_string_lossy().into_owned(),
         container_tool: "docker".into(),
+        stacks: false,
     };
     state.save_to_dir(dir).unwrap();
 }
@@ -1270,6 +1271,7 @@ fn a_volume_shared_with_another_tree_is_refused_naming_both_trees() {
         volume_name: VOLUME.into(),
         source_path: there.to_string_lossy().into_owned(),
         container_tool: "docker".into(),
+        stacks: false,
     };
     state.save_to_dir(&here).unwrap();
     let err = rt()
@@ -1296,6 +1298,7 @@ fn a_volume_whose_recorded_tree_moved_is_kept_and_continues() {
         volume_name: VOLUME.into(),
         source_path: scope.path().join("old-home").to_string_lossy().into_owned(),
         container_tool: "docker".into(),
+        stacks: false,
     };
     state.save_to_dir(scope.path()).unwrap();
     let got = rt()
