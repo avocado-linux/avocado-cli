@@ -31,11 +31,12 @@
 //! points them at the copies: a hub has none of the build site's paths, and
 //! `sdk install` there merges each extension's config before anything else.
 //!
-//! ponytail: the SDK itself is not bundled (installed from the lock, needs
-//! the package feed); bundle prebuilt SDKs for offline sites later. Git
-//! sources are still fetched by the hub (public repos only); private git
-//! and private feeds need the same carry-or-credential answer
-//! (docs/bundles.md).
+//! By default the hub installs the SDK from the package feed that the bundle
+//! names, and fetches extensions from feeds and git itself, so it needs access
+//! to them. A bundle that carries the SDK (`sdk_packages`, format 3) has the
+//! packages installed in the packing machine's SDK and the source of every
+//! extension, and names no feed: the hub installs from the bundle alone. The
+//! SDK container image is never bundled.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -531,6 +532,8 @@ pub struct PackInputs<'a> {
     pub env: &'a HashMap<String, String>,
     pub provision_script: String,
     pub composed: &'a ComposedConfig,
+    /// The SDK packages and fetched extension sources to carry, indexed.
+    pub carried: Option<&'a collect::Collected>,
 }
 
 /// Turn the container's staging into `<out>/<runtime>-<target>.bundle/`.
@@ -568,12 +571,35 @@ pub fn assemble(out: &Path, p: PackInputs) -> Result<PathBuf> {
         size: f.size,
     })
     .collect();
-    let (ext_sources, avocado_yaml) = pack_ext_sources(
+    let (mut ext_sources, mut avocado_yaml) = pack_ext_sources(
         p.config_path,
         p.target,
         &required_extensions(p.composed, p.target)?,
         &stage.join("blobs"),
     )?;
+    let mut sdk_packages = None;
+    let mut carries = None;
+    if let Some(c) = p.carried {
+        avocado_yaml = collect::bundled_config(&avocado_yaml, p.target, &c.trees)?;
+        for tree in &c.trees {
+            let dir = c.stage.join("ext").join(tree);
+            ext_sources.push(archive_ext(tree.clone(), &dir, &stage.join("blobs"))?);
+        }
+        let set = collect::split(&c.stage, c.release.clone(), &stage.join("blobs"))?;
+        // The manifest lists only the large packages, so count the files.
+        let rpms = collect::package_files(&c.stage.join("rpms"))?;
+        let mut bytes = 0;
+        for path in rpms.values() {
+            bytes += path.metadata()?.len();
+        }
+        carries = Some(format!(
+            "Carries the SDK: {} packages, {} MiB, {}",
+            rpms.len(),
+            bytes >> 20,
+            set.arch
+        ));
+        sdk_packages = Some(set);
+    }
     let src_includes = pack_src_includes(
         p.src_dir,
         &std::fs::read_to_string(stage.join("src_includes"))?,
@@ -592,7 +618,10 @@ pub fn assemble(out: &Path, p: PackInputs) -> Result<PathBuf> {
         None => None,
     };
     let meta = BundleMeta {
-        format: FORMAT,
+        format: match sdk_packages {
+            Some(_) => packages::FORMAT_WITH_PACKAGES,
+            None => FORMAT,
+        },
         target: p.target.into(),
         runtime: p.runtime.into(),
         sdk_host_arch: std::env::consts::ARCH.into(),
@@ -617,7 +646,7 @@ pub fn assemble(out: &Path, p: PackInputs) -> Result<PathBuf> {
         ext_sources,
         src_includes,
         stone_manifest,
-        sdk_packages: None,
+        sdk_packages,
     };
     let dir = if out.is_dir() {
         out.join(format!("{}-{}.bundle", p.runtime, p.target))
@@ -650,7 +679,24 @@ pub fn assemble(out: &Path, p: PackInputs) -> Result<PathBuf> {
         ),
         OutputLevel::Normal,
     );
+    if let Some(carries) = carries {
+        print_info(&carries, OutputLevel::Normal);
+    }
     Ok(dir)
+}
+
+/// Archive the extension source in `dir` into `blobs`.
+fn archive_ext(name: String, dir: &Path, blobs: &Path) -> Result<ExtSourceArchive> {
+    let archive = tar_dir(dir)
+        .with_context(|| format!("archive extension '{name}' from {}", dir.display()))?;
+    let sha256 = hex_sha256(&archive);
+    std::fs::create_dir_all(blobs)?;
+    std::fs::write(blobs.join(&sha256), &archive)?;
+    Ok(ExtSourceArchive {
+        name,
+        sha256,
+        size: archive.len() as u64,
+    })
 }
 
 /// The extensions the replay's `sdk install` uses for `target` (those its
@@ -719,17 +765,8 @@ pub fn pack_ext_sources(
             bail!("extension name {name:?} cannot name a bundle directory");
         }
         let dir = base.join(&path);
-        let archive = tar_dir(&dir)
-            .with_context(|| format!("archive extension '{name}' from {}", dir.display()))?;
-        let sha256 = hex_sha256(&archive);
-        std::fs::create_dir_all(blobs)?;
-        std::fs::write(blobs.join(&sha256), &archive)?;
         moved.insert(path, format!("{WORK_DIR}/ext/{name}"));
-        out.push(ExtSourceArchive {
-            name,
-            sha256,
-            size: archive.len() as u64,
-        });
+        out.push(archive_ext(name, &dir, blobs)?);
     }
     // `moved` is keyed by the resolved path; the raw text may still template
     // it (`../extensions/bsp-{{ avocado.target.board }}`,

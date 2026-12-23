@@ -407,7 +407,7 @@ pub fn split(stage: &Path, release: Option<String>, blobs: &Path) -> Result<SdkP
 }
 
 /// The packages in `dir` with their names, sorted by name.
-fn package_files(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+pub(super) fn package_files(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let mut found = BTreeMap::new();
     for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
         let path = entry?.path();

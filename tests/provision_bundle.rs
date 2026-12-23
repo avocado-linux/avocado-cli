@@ -4092,6 +4092,7 @@ fn assemble_without_a_lock_file_says_to_install_first() {
             env: &HashMap::new(),
             provision_script: String::new(),
             composed: &composed,
+            carried: None,
         },
     )
     .unwrap_err()
@@ -5927,4 +5928,382 @@ fn carried_config_with_an_extension_that_was_never_fetched_says_to_install() {
         &[],
     );
     assert_eq!(err.unwrap_err(), never("dep"));
+}
+
+// ---------------------------------------------------------------------------
+// carried SDK packages: the pack
+// ---------------------------------------------------------------------------
+
+/// The feed of the packing machine, on its loopback address.
+const LOCAL_FEED: &str = "http://127.0.0.1:9/feed";
+const COLLECT_SCRIPT: &str = "--downloadonly";
+const PACK_SCRIPT: &str = "Packing provisioning bundle";
+/// The packages in [`carry_project`]'s SDK: two large ones and one small one.
+const SDK_FILES: [(&str, usize); 3] = [
+    ("gcc-14-r0.x86_64.rpm", 2 * LARGE),
+    ("glibc-2-r0.x86_64.rpm", LARGE),
+    ("bash-5-r0.x86_64.rpm", 20),
+];
+
+/// A project that takes its packages from [`LOCAL_FEED`] and the extension
+/// `net` from a package, with everything in place that the containers of a
+/// pack would write. The process runs in its directory.
+struct CarryProject {
+    scope: Scope,
+    dir: tempfile::TempDir,
+    packages: PathBuf,
+}
+
+fn carry_project(extra_top: &str, rules: &[Rule]) -> CarryProject {
+    use std::os::unix::fs::PermissionsExt;
+    let yaml = project_yaml(
+        extra_top,
+        "    extensions:\n      - bsp\n      - net\n    stone_manifest: boards/stone.json\n",
+        "\n  bsp:\n    source:\n      type: path\n      path: ext/bsp\n  net:\n    source:\n      type: package\n      version: '*'\n",
+    )
+    .replace(
+        "distro:\n",
+        &format!("distro:\n  repo:\n    url: {LOCAL_FEED}\n"),
+    );
+    let Packed { p, .. } = staged_project(&yaml);
+    write_rules(&p.engine, rules);
+    let Project { engine, dir } = p;
+    let root = dir.path();
+
+    let net = "extensions:\n  net: { types: [sysext] }\n";
+    let volume = format!("volume/{PACKED_TARGET}/includes/net/avocado.yaml");
+    write(root, &volume, net);
+    // The tool only says where the volume is.
+    let tool = root.join("tool");
+    write(
+        root,
+        "tool",
+        format!(
+            "#!/bin/sh\n[ \"$1\" = volume ] || exit 1\necho '{}'\n",
+            root.join("volume").display()
+        ),
+    );
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    VolumeState {
+        volume_name: VOLUME.into(),
+        source_path: root.canonicalize().unwrap().display().to_string(),
+        container_tool: tool.display().to_string(),
+    }
+    .save_to_dir(root)
+    .unwrap();
+
+    let packages = root.join(format!(".avocado/bundle-packages/default-{PACKED_TARGET}"));
+    let list = package_list(&SDK_FILES.map(|(name, _)| (name, SHA_A)));
+    write(&packages, "installed.tsv", &list);
+    write(&packages, "packed.tsv", &list);
+    write(&packages, "missing-ext", "");
+    write(&packages, "arch", format!("{}\n", std::env::consts::ARCH));
+    write(&packages, "ext/net/avocado.yaml", net);
+    for (name, size) in SDK_FILES {
+        let mut body = name.as_bytes().to_vec();
+        body.resize(size, 0);
+        write(&packages, &format!("rpms/{name}"), body);
+    }
+
+    let mut scope = Scope::new(engine);
+    fs::create_dir(root.join("out")).unwrap();
+    std::env::set_current_dir(root).unwrap();
+    scope.set_env("AVOCADO_RELEASEVER", CARRIED_RELEASE);
+    let bin = scope.path().join("index-bin");
+    write(
+        &bin,
+        "createrepo_c",
+        "#!/bin/sh\nset -e\nfor dir; do :; done\nmkdir \"$dir/repodata\"\n\
+         echo index >\"$dir/repodata/repomd.xml\"\n",
+    );
+    fs::set_permissions(bin.join("createrepo_c"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    scope.set_env("PATH", &path);
+    CarryProject {
+        scope,
+        dir,
+        packages,
+    }
+}
+
+impl CarryProject {
+    fn bundle(&self) -> PathBuf {
+        let name = format!("out/default-{PACKED_TARGET}.bundle");
+        self.dir.path().join(name)
+    }
+
+    fn pack(&self, carry_sdk: bool) -> Result<(), String> {
+        use avocado_cli::commands::runtime::provision::{
+            RuntimeProvisionCommand, RuntimeProvisionConfig,
+        };
+        let mut command = RuntimeProvisionCommand::new(RuntimeProvisionConfig {
+            runtime_name: "default".into(),
+            config_path: "avocado.yaml".into(),
+            verbose: false,
+            force: true,
+            dry_run: false,
+            target: None,
+            target_board: None,
+            provision_profile: None,
+            env_vars: None,
+            out: None,
+            container_args: None,
+            dnf_args: None,
+            state_file: None,
+            no_stamps: true,
+            runs_on: None,
+            nfs_port: None,
+            sdk_arch: None,
+        })
+        .with_pack(Some(self.dir.path().join("out")))
+        .with_carry_sdk(carry_sdk);
+        rt().block_on(command.execute())
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    /// The place of the first call that has `needle`.
+    fn call(&self, needle: &str) -> Option<usize> {
+        self.scope
+            .calls()
+            .iter()
+            .position(|c| call_text(c).contains(needle))
+    }
+
+    /// Pack over an earlier bundle, and again with no bundle there. Both fail
+    /// with the returned error, and neither changes what was there.
+    fn fails_and_leaves_the_bundle_alone(&self) -> String {
+        let earlier = self.bundle();
+        write(&earlier, "bundle.json", "earlier");
+        write(&earlier, "blobs/kept", "blob");
+        let error = self.pack(true).unwrap_err();
+        assert_eq!(files_under(&earlier), ["blobs/kept", "bundle.json"]);
+        assert_eq!(read(&earlier, "bundle.json"), "earlier");
+        assert_eq!(read(&earlier, "blobs/kept"), "blob");
+
+        fs::remove_dir_all(&earlier).unwrap();
+        assert_eq!(self.pack(true).unwrap_err(), error);
+        assert!(!earlier.exists(), "a failed pack left a bundle");
+        error
+    }
+}
+
+/// Run the body of the calling test in a process of its own and return what
+/// that printed; `None` in that process. The release and the PATH of a packing
+/// machine must not reach the tests that run beside it.
+fn alone<F: FnOnce()>(body: F) -> Option<String> {
+    const INNER: &str = "CARRY_PACK_INNER";
+    if std::env::var_os(INNER).is_some() {
+        body();
+        return None;
+    }
+    // `provision_bundle::<test>::{{closure}}`
+    let test = std::any::type_name::<F>().split("::").nth(1).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture"])
+        .env(INNER, "1")
+        .output()
+        .unwrap();
+    let said = succeeded(&out);
+    assert!(said.contains("1 passed"), "{test} did not run: {said}");
+    Some(said)
+}
+
+#[test]
+fn carry_pack_writes_the_packages_and_extension_sources_and_names_no_feed() {
+    alone(|| {
+        let project = carry_project("", &[]);
+        project.pack(true).unwrap();
+
+        let collected = project.call(COLLECT_SCRIPT).expect("packages collected");
+        let packed = project.call(PACK_SCRIPT).expect("the pack ran");
+        assert!(collected < packed, "the collection runs before the pack");
+
+        let dir = project.bundle();
+        let meta: pb::BundleMeta = serde_json::from_value(bundle_json(&dir)).unwrap();
+        assert_eq!(meta.format, 3);
+        let set = meta.sdk_packages.as_ref().expect("the bundle has packages");
+        assert_eq!(set.arch, std::env::consts::ARCH);
+        assert_eq!(set.release.as_deref(), Some(CARRIED_RELEASE));
+        let large: Vec<_> = set.files.iter().map(|f| (&*f.name, f.size)).collect();
+        assert_eq!(
+            large,
+            [
+                ("gcc-14-r0.x86_64.rpm", 2 * pb::LARGE_FILE),
+                ("glibc-2-r0.x86_64.rpm", pb::LARGE_FILE)
+            ]
+        );
+        let sources: Vec<_> = meta.ext_sources.iter().map(|e| &*e.name).collect();
+        assert_eq!(sources, ["bsp", "net"]);
+
+        let mut listed: Vec<String> = meta.blobs().into_iter().map(|b| b.sha256).collect();
+        listed.sort();
+        assert_eq!(files_under(&dir.join("blobs")), listed);
+        for blob in meta.blobs() {
+            let path = dir.join("blobs").join(&blob.sha256);
+            assert_eq!(pb::sha256_file(&path).unwrap(), blob.sha256);
+            assert_eq!(fs::metadata(&path).unwrap().len(), blob.size);
+        }
+
+        let config: serde_yaml::Value = serde_yaml::from_str(&meta.avocado_yaml).unwrap();
+        for name in ["bsp", "net"] {
+            let source = &config["extensions"][name]["source"];
+            assert_eq!(source["type"], "path", "{name}");
+            assert_eq!(source["path"], format!(".avocado-bundle/ext/{name}"));
+        }
+        assert!(!meta.env.contains_key("AVOCADO_REPO_URL"), "{:?}", meta.env);
+        let manifest = read(&dir, "bundle.json");
+        assert!(!manifest.contains("127.0.0.1"), "{manifest}");
+    });
+}
+
+#[test]
+fn carry_pack_says_how_many_packages_it_carries_their_size_and_their_architecture() {
+    let Some(said) = alone(|| carry_project("", &[]).pack(true).unwrap()) else {
+        return;
+    };
+    let written = said.find("Bundle written: ").expect("the bundle's line");
+    let carries = said
+        .find(&format!(
+            "Carries the SDK: 3 packages, 3 MiB, {}\n",
+            std::env::consts::ARCH
+        ))
+        .unwrap_or_else(|| panic!("no line about the SDK: {said}"));
+    assert!(written < carries, "{said}");
+}
+
+#[test]
+fn carry_pack_is_replayed_from_the_bundle_alone() {
+    alone(|| {
+        let packing = carry_project("", &[]);
+        packing.pack(true).unwrap();
+        let source = packing.bundle();
+        let meta = bundle_json(&source);
+        let bundle = Bundle {
+            dir: tempfile::tempdir().unwrap(),
+            meta,
+        };
+        bundle.write_meta();
+        fs::rename(source.join("blobs"), bundle.path().join("blobs")).unwrap();
+        // Nothing of the packing machine is left for the replay.
+        drop(packing);
+
+        let feed = Server::start(|_, _| reply(404, ""));
+        let p = project("x: 1\n", &[]);
+        let cwd = replay_dir();
+        let said = succeeded(&replay_online(&p, cwd.path(), &bundle, &feed.base, &[]));
+        assert!(
+            said.contains("Installing the SDK from the bundle: 3 packages"),
+            "{said}"
+        );
+        assert_installs_from_the_bundle_alone(
+            &p,
+            bundle.meta["sdk_packages"]["id"].as_str().unwrap(),
+        );
+        assert_eq!(feed.hits(), Vec::<String>::new());
+        assert_eq!(
+            read(cwd.path(), ".avocado-bundle/ext/net/avocado.yaml"),
+            "extensions:\n  net: { types: [sysext] }\n"
+        );
+    });
+}
+
+#[test]
+fn carry_pack_without_the_index_tool_stops_before_any_container() {
+    alone(|| {
+        let mut project = carry_project("", &[]);
+        // Only what the fake engine needs, so that it would record a call.
+        let bin = project.scope.path().join("engine-bin");
+        fs::create_dir(&bin).unwrap();
+        for tool in ["cat", "grep", "mkdir"] {
+            let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|dir| dir.join(tool))
+                .find(|path| path.is_file())
+                .unwrap();
+            std::os::unix::fs::symlink(real, bin.join(tool)).unwrap();
+        }
+        let support = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support");
+        let path = format!("{}:{}", support.display(), bin.display());
+        project.scope.set_env("PATH", &path);
+        let error = project.fails_and_leaves_the_bundle_alone();
+        assert_eq!(
+            error,
+            "createrepo_c not found in $PATH; install it (e.g. `pacman -S createrepo_c`, \
+         `apt install createrepo-c` or `dnf install createrepo_c`)"
+        );
+        assert_eq!(project.scope.lines(), Vec::<String>::new());
+    });
+}
+
+#[test]
+fn carry_pack_with_another_digest_leaves_no_bundle_and_keeps_an_earlier_one() {
+    alone(|| {
+        let project = carry_project("", &[]);
+        let list = package_list(&SDK_FILES.map(|(name, _)| (name, SHA_B)));
+        write(&project.packages, "packed.tsv", list);
+        let error = project.fails_and_leaves_the_bundle_alone();
+        assert!(
+            error.starts_with("the feed now has other content under the version of these"),
+            "{error}"
+        );
+        assert_eq!(project.call(PACK_SCRIPT), None, "the pack ran");
+    });
+}
+
+#[test]
+fn carry_pack_with_a_failed_collection_leaves_no_bundle_and_keeps_an_earlier_one() {
+    alone(|| {
+        let project = carry_project(
+            "",
+            &[Rule {
+                needle: COLLECT_SCRIPT,
+                exit: 1,
+                stdout: "",
+                stderr: "",
+            }],
+        );
+        let error = project.fails_and_leaves_the_bundle_alone();
+        assert_eq!(error, "Failed to collect the SDK packages for the bundle");
+        assert_eq!(project.call(PACK_SCRIPT), None, "the pack ran");
+    });
+}
+
+#[test]
+fn carry_pack_that_fails_after_the_container_leaves_no_bundle_and_keeps_an_earlier_one() {
+    alone(|| {
+        let project = carry_project(&format!("notes: {LOCAL_FEED}\n"), &[]);
+        let error = project.fails_and_leaves_the_bundle_alone();
+        assert!(error.contains("`notes:`"), "{error}");
+        assert!(project.call(PACK_SCRIPT).is_some(), "the pack did not run");
+    });
+}
+
+#[test]
+fn carry_pack_without_the_option_collects_nothing_and_keeps_the_feed() {
+    alone(|| {
+        let project = carry_project("", &[]);
+        fs::remove_dir_all(&project.packages).unwrap();
+        // It would leave this file if the pack started it.
+        let started = project.dir.path().join("index-started");
+        write(
+            project.scope.path(),
+            "index-bin/createrepo_c",
+            format!("#!/bin/sh\n: >'{}'\n", started.display()),
+        );
+        project.pack(false).unwrap();
+        assert_eq!(project.call(COLLECT_SCRIPT), None);
+        assert!(!project.packages.exists(), "a pack collected packages");
+        assert!(!started.exists(), "a pack started the index tool");
+
+        let meta = bundle_json(&project.bundle());
+        assert_eq!(meta["format"], 2);
+        assert_eq!(meta.get("sdk_packages"), None);
+        assert_eq!(meta["env"]["AVOCADO_REPO_URL"], LOCAL_FEED);
+        let config: serde_yaml::Value =
+            serde_yaml::from_str(meta["avocado_yaml"].as_str().unwrap()).unwrap();
+        assert_eq!(config["distro"]["repo"]["url"], LOCAL_FEED);
+        assert_eq!(config["extensions"]["net"]["source"]["type"], "package");
+        let sources = meta["ext_sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["name"], "bsp");
+    });
 }

@@ -1,3 +1,4 @@
+use crate::commands::provision_bundle::collect;
 #[cfg(unix)]
 use crate::utils::signing_service::{generate_helper_script, SigningService, SigningServiceConfig};
 use crate::utils::{
@@ -57,6 +58,8 @@ pub struct RuntimeProvisionCommand {
     config: RuntimeProvisionConfig,
     /// `--pack`: write a provisionable bundle here instead of running the hook.
     pack: Option<PathBuf>,
+    /// `--carry-sdk`: the bundle carries the SDK's packages and names no feed.
+    carry_sdk: bool,
     #[cfg(unix)]
     signing_service: Option<SigningService>,
     /// Pre-composed configuration to avoid reloading
@@ -68,6 +71,7 @@ impl RuntimeProvisionCommand {
         Self {
             config,
             pack: None,
+            carry_sdk: false,
             #[cfg(unix)]
             signing_service: None,
             composed_config: None,
@@ -78,6 +82,13 @@ impl RuntimeProvisionCommand {
     /// running the provisioning hook.
     pub fn with_pack(mut self, out: Option<PathBuf>) -> Self {
         self.pack = out;
+        self
+    }
+
+    /// Carry the SDK's packages in the packed bundle, for a replay that cannot
+    /// reach the package feed. Without `with_pack` it does nothing.
+    pub fn with_carry_sdk(mut self, carry: bool) -> Self {
+        self.carry_sdk = carry;
         self
     }
 
@@ -101,6 +112,10 @@ impl RuntimeProvisionCommand {
         let parsed = &composed.merged_value;
         if self.pack.is_some() {
             crate::commands::provision_bundle::check_unsigned(config, &self.config.runtime_name)?;
+        }
+        let carry_sdk = self.carry_sdk && self.pack.is_some();
+        if carry_sdk {
+            crate::commands::feed::index::require_tool()?;
         }
 
         // Get SDK configuration from interpolated config
@@ -513,7 +528,9 @@ impl RuntimeProvisionCommand {
         insert_provision_host_mounts_env(&mut env_vars, host_mounts.is_some());
 
         let mut env_snapshot = bundle_env_snapshot(&env_vars, self.config.env_vars.as_ref());
-        crate::commands::provision_bundle::carry_feed(&mut env_snapshot, config.get_repo_url());
+        if !carry_sdk {
+            crate::commands::provision_bundle::carry_feed(&mut env_snapshot, config.get_repo_url());
+        }
         let env_vars = if env_vars.is_empty() {
             None
         } else {
@@ -648,6 +665,30 @@ impl RuntimeProvisionCommand {
             run_config.signing_checksum_algorithm = Some(checksum_algo.clone());
         }
 
+        // Before the pack: this takes seconds and can fail, the pack minutes.
+        let carried = if carry_sdk {
+            let config_path = std::path::Path::new(&self.config.config_path);
+            let required =
+                crate::commands::provision_bundle::required_extensions(&composed, &target_arch)?;
+            let carried = collect::collect(collect::CollectRun {
+                composed: &composed,
+                config_path: &self.config.config_path,
+                target: &target_arch,
+                runtime: &self.config.runtime_name,
+                src_dir: &src_dir,
+                trees: collect::fetched_trees(&composed, config_path, &target_arch, &required)?,
+                container_args: self.config.container_args.as_ref(),
+                dnf_args: self.config.dnf_args.as_ref(),
+                sdk_arch: self.config.sdk_arch.as_ref(),
+                verbose: self.config.verbose,
+            })
+            .await?;
+            collect::index(&carried.stage)?;
+            Some(carried)
+        } else {
+            None
+        };
+
         let provision_result = container_helper
             .run_in_container(run_config)
             .await
@@ -673,6 +714,7 @@ impl RuntimeProvisionCommand {
                     env: &env_snapshot,
                     provision_script,
                     composed: &composed,
+                    carried: carried.as_ref(),
                 },
             )?;
             return Ok(());
