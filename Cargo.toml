@@ -132,4 +132,4 @@ rpm = { version = "0.30.2", default-features = false, features = ["payload"] }
 # wait for bytes that never arrive.
 tower = { version = "0.5", features = ["util"] }
 serial_test = "3.0"
-tough = { version = "0.22", default-features = false }
+tough = { version = "0.24", default-features = false }
