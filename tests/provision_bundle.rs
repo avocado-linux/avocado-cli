@@ -4707,3 +4707,468 @@ fn carried_replay_leaves_an_ordinary_replay_with_its_feed_and_kernel_query() {
     );
     assert!(!cwd.path().join(".avocado-bundle/packages").exists());
 }
+
+// ---------------------------------------------------------------------------
+// carried SDK packages: collecting them on the packing machine
+// ---------------------------------------------------------------------------
+
+/// The stub `rpm`. A package file of these tests holds two lines: what a list
+/// query prints for it, and its package file name. `-qa` lists the packages
+/// installed in the SDK, a signing key among them as in a real one.
+const STUB_RPM: &str = r#"#!/usr/bin/env bash
+if [ "$1" = -qa ]; then
+    [ ! -e "$WORLD/rpm-fails" ] || { echo "rpmdb: damaged" >&2; exit 1; }
+    cat "$WORLD/installed"
+    printf 'gpg-pubkey-0:1-2.(none)\t(none)\n'
+    exit 0
+fi
+[ "$1 $2 $3" = "-qp --nosignature --qf" ] || exit 64
+format=$4
+shift 4
+status=0
+for f in "$@"; do
+    if [ "$(wc -l < "$f")" -ne 2 ]; then
+        echo "error: $f: not an rpm package" >&2
+        status=1
+        continue
+    fi
+    case "$format" in
+        *SHA256HEADER*) sed -n 1p "$f" ;;
+        *) sed -n 2p "$f" | tr -d '\n' ;;
+    esac
+done
+exit "$status"
+"#;
+
+/// The stub `dnf`. It logs the packages it is asked for, and takes them from
+/// the feed under file names that are checksums.
+const STUB_DNF: &str = r#"#!/usr/bin/env bash
+packages=()
+for arg in "$@"; do
+    case "$arg" in
+        --destdir=*) dest=${arg#--destdir=} ;;
+        -*|install) ;;
+        *) packages+=("$arg") ;;
+    esac
+done
+echo "${packages[*]}" >> "$WORLD/dnf.log"
+for p in "${packages[@]}"; do
+    [ -e "$WORLD/feed/$p" ] || { echo "No match for argument: $p"; exit 1; }
+    cp "$WORLD/feed/$p" "$dest/$(sha256sum "$WORLD/feed/$p" | cut -d' ' -f1).rpm"
+done
+"#;
+
+/// An SDK container with a feed, as far as the collecting script sees them.
+struct SdkWorld {
+    dir: tempfile::TempDir,
+}
+
+impl SdkWorld {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [("rpm", STUB_RPM), ("dnf", STUB_DNF)] {
+            let path = dir.path().join("bin").join(name);
+            write(dir.path(), &format!("bin/{name}"), body);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::create_dir(dir.path().join("feed")).unwrap();
+        SdkWorld { dir }
+    }
+
+    /// The feed has `name` at version 1 with this header digest.
+    fn publish(&self, name: &str, digest: &str) {
+        write(
+            self.dir.path(),
+            &format!("feed/{name}-0:1-r0.x86_64"),
+            format!("{name}-0:1-r0.x86_64\t{digest}\n{name}-1-r0.x86_64.rpm\n"),
+        );
+    }
+
+    fn installed(&self, packages: &[(&str, &str)]) {
+        let list: String = packages
+            .iter()
+            .map(|(name, digest)| format!("{name}-0:1-r0.x86_64\t{digest}\n"))
+            .collect();
+        write(self.dir.path(), "installed", list);
+    }
+
+    fn stage(&self) -> PathBuf {
+        self.dir.path().join("the stage")
+    }
+
+    fn run(&self, trees: &[&str]) -> Output {
+        let trees: Vec<String> = trees.iter().map(|t| t.to_string()).collect();
+        let script = pb::collect::script(self.stage().to_str().unwrap(), &trees);
+        let path = std::env::var("PATH").unwrap();
+        std::process::Command::new("bash")
+            .args(["-c", &script])
+            .env("PATH", format!("{}/bin:{path}", self.dir.path().display()))
+            .env("WORLD", self.dir.path())
+            .env("TMPDIR", self.dir.path())
+            .env("AVOCADO_PREFIX", self.dir.path().join("volume"))
+            .env("AVOCADO_SDK_PREFIX", self.dir.path().join("volume/sdk"))
+            .env("DNF_SDK_HOST", "dnf --best")
+            .env("DNF_NO_SCRIPTS", "--setopt=tsflags=noscripts")
+            .env("DNF_SDK_HOST_OPTS", "--setopt=cachedir=/c")
+            .env("DNF_SDK_COMBINED_REPO_CONF", "--setopt=reposdir=/r")
+            .output()
+            .expect("run bash")
+    }
+
+    /// The packages that each dnf call asked for.
+    fn downloads(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.path().join("dnf.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let list = |name| read(&self.stage(), name);
+        pb::collect::check(&list("installed.tsv"), &list("packed.tsv")).map_err(|e| e.to_string())
+    }
+}
+
+/// An SDK with bash and zlib, both in the feed.
+fn sdk_world() -> SdkWorld {
+    let world = SdkWorld::new();
+    world.publish("bash", SHA_A);
+    world.publish("zlib", SHA_B);
+    world.installed(&[("zlib", SHA_B), ("bash", SHA_A)]);
+    world
+}
+
+const BASH_AND_ZLIB: &str = "bash-0:1-r0.x86_64 zlib-0:1-r0.x86_64";
+
+#[test]
+fn collect_first_run_downloads_the_installed_versions_and_names_the_files_after_them() {
+    let world = sdk_world();
+    succeeded(&world.run(&[]));
+    assert_eq!(world.downloads(), [BASH_AND_ZLIB]);
+    assert_eq!(
+        files_under(&world.stage().join("rpms")),
+        ["bash-1-r0.x86_64.rpm", "zlib-1-r0.x86_64.rpm"]
+    );
+    assert_eq!(world.check(), Ok(()));
+    assert_eq!(
+        read(&world.stage(), "arch").trim(),
+        std::env::consts::ARCH,
+        "the machine the script ran on"
+    );
+}
+
+#[test]
+fn collect_second_run_with_an_unchanged_sdk_downloads_nothing() {
+    let world = sdk_world();
+    succeeded(&world.run(&[]));
+    // The feed is not needed for it either.
+    fs::remove_dir_all(world.dir.path().join("feed")).unwrap();
+    let said = succeeded(&world.run(&[]));
+    assert!(said.contains("are here from the last pack"), "{said}");
+    assert_eq!(world.downloads(), [BASH_AND_ZLIB]);
+    assert_eq!(world.check(), Ok(()));
+}
+
+#[test]
+fn collect_downloads_again_when_the_installed_packages_changed() {
+    let world = sdk_world();
+    succeeded(&world.run(&[]));
+    world.publish("curl", SHA_B);
+    world.installed(&[("bash", SHA_A), ("curl", SHA_B)]);
+    succeeded(&world.run(&[]));
+    assert_eq!(
+        world.downloads(),
+        [BASH_AND_ZLIB, "bash-0:1-r0.x86_64 curl-0:1-r0.x86_64"]
+    );
+    assert_eq!(
+        files_under(&world.stage().join("rpms")),
+        ["bash-1-r0.x86_64.rpm", "curl-1-r0.x86_64.rpm"],
+        "the package that is no longer installed is gone"
+    );
+    assert_eq!(world.check(), Ok(()));
+}
+
+#[test]
+fn collect_downloads_again_when_a_kept_file_is_damaged() {
+    let world = sdk_world();
+    succeeded(&world.run(&[]));
+    write(&world.stage(), "rpms/zlib-1-r0.x86_64.rpm", "cut off");
+    succeeded(&world.run(&[]));
+    assert_eq!(world.downloads(), [BASH_AND_ZLIB, BASH_AND_ZLIB]);
+    assert_eq!(world.check(), Ok(()));
+}
+
+#[test]
+fn collect_with_a_package_that_no_feed_has_names_it_and_exits_1_with_the_advice() {
+    let world = sdk_world();
+    world.installed(&[("bash", SHA_A), ("gone", SHA_B)]);
+    let out = world.run(&[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let said = text(&out);
+    assert!(said.contains("gone-0:1-r0.x86_64"), "{said}");
+    assert!(
+        said.contains("Run 'avocado update' and 'avocado install', build again, then pack again."),
+        "{said}"
+    );
+}
+
+#[test]
+fn collect_with_a_feed_rebuilt_in_place_ends_in_a_digest_error() {
+    let world = sdk_world();
+    world.publish("zlib", SHA_A);
+    succeeded(&world.run(&[]));
+    let err = world.check().unwrap_err();
+    assert!(err.contains("zlib-0:1-r0.x86_64"), "{err}");
+    assert!(!err.contains("bash-0:1-r0.x86_64"), "{err}");
+}
+
+#[test]
+fn collect_does_not_take_an_unreadable_or_empty_sdk_for_a_complete_set() {
+    let world = sdk_world();
+    write(world.dir.path(), "rpm-fails", "");
+    let out = world.run(&[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(world.downloads(), Vec::<String>::new());
+
+    let world = sdk_world();
+    world.installed(&[]);
+    let out = world.run(&[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        text(&out).contains("The SDK has no installed package. Run 'avocado install'"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(world.downloads(), Vec::<String>::new());
+}
+
+#[test]
+fn collect_copies_the_extension_trees_and_lists_the_missing_ones() {
+    let world = sdk_world();
+    let includes = world.dir.path().join("volume/includes");
+    write(&includes, "it's here/avocado.yaml", "x: 1\n");
+    write(&includes, "not asked for/avocado.yaml", "x: 2\n");
+    succeeded(&world.run(&["it's here", "-n", "$(gone)"]));
+    assert_eq!(
+        files_under(&world.stage().join("ext")),
+        ["it's here/avocado.yaml"]
+    );
+    assert_eq!(read(&world.stage(), "missing-ext"), "-n\n$(gone)\n");
+
+    // The next pack starts from nothing: the tree is no longer used.
+    succeeded(&world.run(&[]));
+    assert_eq!(
+        files_under(&world.stage().join("ext")),
+        Vec::<String>::new()
+    );
+    assert_eq!(read(&world.stage(), "missing-ext"), "");
+}
+
+fn package_list(packages: &[(&str, &str)]) -> String {
+    packages
+        .iter()
+        .map(|(name, digest)| format!("{name}\t{digest}\n"))
+        .collect()
+}
+
+#[test]
+fn collect_check_names_a_package_with_another_digest_and_says_how_to_reinstall() {
+    let err = pb::collect::check(
+        &package_list(&[("bash-1", SHA_A), ("zlib-1", SHA_A)]),
+        &package_list(&[("bash-1", SHA_A), ("zlib-1", SHA_B)]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        err,
+        "the feed now has other content under the version of these installed SDK packages: \
+         zlib-1; run 'avocado sdk clean' and 'avocado install', then pack again"
+    );
+}
+
+#[test]
+fn collect_check_names_a_package_that_is_on_one_side_only() {
+    let both = package_list(&[("bash-1", SHA_A), ("zlib-1", SHA_B)]);
+    let one = package_list(&[("bash-1", SHA_A)]);
+    assert!(pb::collect::check(&both, &both).is_ok());
+    let missing = pb::collect::check(&both, &one).unwrap_err().to_string();
+    assert!(
+        missing.starts_with("installed SDK packages that were not collected: zlib-1;"),
+        "{missing}"
+    );
+    let extra = pb::collect::check(&one, &both).unwrap_err().to_string();
+    assert!(
+        extra.starts_with("collected packages that are not installed in the SDK: zlib-1;"),
+        "{extra}"
+    );
+}
+
+#[test]
+fn collect_check_lists_ten_names_and_counts_the_others() {
+    let names: Vec<String> = (10..22).map(|n| format!("p{n}")).collect();
+    let installed: String = names.iter().map(|n| format!("{n}\t{SHA_A}\n")).collect();
+    let err = pb::collect::check(&installed, "").unwrap_err().to_string();
+    assert!(
+        err.contains(": p10, p11, p12, p13, p14, p15, p16, p17, p18, p19 and 2 more;"),
+        "{err}"
+    );
+}
+
+#[test]
+fn collect_check_refuses_a_package_without_a_header_digest() {
+    let list = package_list(&[("old-1", "(none)")]);
+    let err = pb::collect::check(&list, &list).unwrap_err().to_string();
+    assert!(err.contains("old-1"), "{err}");
+}
+
+/// Runs `collect` against the fake engine, which runs no script: the stage
+/// holds what the test put there.
+fn collect_with(
+    scope: &Scope,
+    trees: &[&str],
+    stage: &[(&str, &str)],
+) -> Result<pb::collect::Collected, String> {
+    let config = scope.path().join("avocado.yaml");
+    fs::write(&config, plain_project()).unwrap();
+    let composed = Config::load_composed(&config, None).unwrap();
+    for (name, body) in stage {
+        let rel = format!(".avocado/bundle-packages/default-x86_64-unknown-linux-gnu/{name}");
+        write(scope.path(), &rel, body);
+    }
+    rt().block_on(pb::collect::collect(pb::collect::CollectRun {
+        composed: &composed,
+        config_path: config.to_str().unwrap(),
+        target: "x86_64-unknown-linux-gnu",
+        runtime: "default",
+        src_dir: scope.path(),
+        trees: trees.iter().map(|t| t.to_string()).collect(),
+        container_args: Some(&vec!["--label=from-cli".to_string()]),
+        dnf_args: Some(&vec!["--setopt=retries=9".to_string()]),
+        sdk_arch: None,
+        verbose: false,
+    }))
+    .map_err(|e| format!("{e:#}"))
+}
+
+fn collect_scope(rules: &[Rule]) -> Scope {
+    let engine = FakeEngine::new();
+    write_rules(&engine, rules);
+    Scope::new(engine)
+}
+
+#[test]
+fn collect_runs_the_script_with_the_settings_of_the_sdk_install() {
+    let scope = collect_scope(&[]);
+    let list = package_list(&[("bash-1", SHA_A)]);
+    let got = collect_with(
+        &scope,
+        &["bsp"],
+        &[
+            ("installed.tsv", &list),
+            ("packed.tsv", &list),
+            ("missing-ext", ""),
+        ],
+    )
+    .unwrap();
+    let rel = ".avocado/bundle-packages/default-x86_64-unknown-linux-gnu";
+    assert_eq!(got.stage, scope.path().join(rel));
+    assert_eq!(got.release.as_deref(), Some("0.1.0/apollo-edge"));
+    assert_eq!(got.trees, ["bsp"]);
+
+    let calls = scope.calls();
+    let call = calls
+        .iter()
+        .find(|c| call_text(c).contains("--downloadonly"))
+        .expect("the script ran");
+    let said = call_text(call);
+    let script = pb::collect::script(&format!("/opt/src/{rel}"), &["bsp".to_string()]);
+    assert!(said.contains(&script), "{said}");
+    assert_eq!(
+        effective(call, "AVOCADO_SDK_REPO_RELEASE").as_deref(),
+        Some("0.1.0/apollo-edge")
+    );
+    assert_eq!(
+        effective(call, "AVOCADO_DNF_ARGS").as_deref(),
+        Some("--setopt=retries=9")
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| call_text(c).contains("--label=from-cli")),
+        "the container arguments of the command line are missing"
+    );
+}
+
+#[test]
+fn collect_checks_the_digests_also_when_the_script_succeeded() {
+    let scope = collect_scope(&[]);
+    let err = collect_with(
+        &scope,
+        &[],
+        &[
+            ("installed.tsv", &package_list(&[("bash-1", SHA_A)])),
+            ("packed.tsv", &package_list(&[("bash-1", SHA_B)])),
+            ("missing-ext", ""),
+        ],
+    )
+    .err()
+    .expect("another digest is refused");
+    assert!(err.contains("bash-1"), "{err}");
+}
+
+#[test]
+fn collect_names_an_extension_whose_source_is_not_in_the_sdk_volume() {
+    let scope = collect_scope(&[]);
+    let list = package_list(&[("bash-1", SHA_A)]);
+    let err = collect_with(
+        &scope,
+        &["bsp"],
+        &[
+            ("installed.tsv", &list),
+            ("packed.tsv", &list),
+            ("missing-ext", "bsp\n"),
+        ],
+    )
+    .err()
+    .expect("a missing source is refused");
+    assert_eq!(
+        err,
+        "the source of extension 'bsp' is not in the SDK volume; \
+         run 'avocado install' and pack again"
+    );
+}
+
+#[test]
+fn collect_refuses_a_tree_that_is_not_a_plain_name_before_a_container_runs() {
+    let scope = collect_scope(&[]);
+    let err = collect_with(&scope, &["../sdk"], &[])
+        .err()
+        .expect("a path is refused");
+    assert!(err.contains("\"../sdk\""), "{err}");
+    assert_eq!(scope.calls().len(), 0);
+}
+
+#[test]
+fn collect_does_not_use_an_earlier_stage_when_the_script_fails() {
+    let scope = collect_scope(&[Rule {
+        needle: "--downloadonly",
+        exit: 1,
+        stdout: "",
+        stderr: "",
+    }]);
+    let list = package_list(&[("bash-1", SHA_A)]);
+    let err = collect_with(
+        &scope,
+        &[],
+        &[
+            ("installed.tsv", &list),
+            ("packed.tsv", &list),
+            ("missing-ext", ""),
+        ],
+    )
+    .err()
+    .expect("a failed script is an error");
+    assert_eq!(err, "Failed to collect the SDK packages for the bundle");
+}

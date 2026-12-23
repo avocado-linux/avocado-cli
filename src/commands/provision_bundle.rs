@@ -51,6 +51,7 @@ use crate::utils::config::{ComposedConfig, Config, ProvisionRubicon, RubiconStep
 use crate::utils::container::{is_docker_desktop, is_vm_routing_active, RunConfig, SdkContainer};
 use crate::utils::output::{print_info, print_success, OutputLevel};
 
+pub mod collect;
 pub mod packages;
 
 pub const FORMAT: u32 = 2;
