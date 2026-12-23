@@ -98,10 +98,16 @@ const HASH_NEEDLE: &str = "Find the active manifest";
 const HASH_JSON: &str = r#"{"targets":[],"runtime_uuid":"11111111-2222-3333-4444-555555555555"}"#;
 
 fn run_cli(config: &str, args: &[&str]) -> Run {
-    run_cli_with(config, args, false)
+    run_cli_with(config, args, false, None)
 }
 
-fn run_cli_with(config: &str, args: &[&str], answer_hash_collection: bool) -> Run {
+/// `path_first` is searched for host programs before everything else.
+fn run_cli_with(
+    config: &str,
+    args: &[&str],
+    answer_hash_collection: bool,
+    path_first: Option<&Path>,
+) -> Run {
     let mut engine = FakeEngine::new();
     engine.rule(
         "run",
@@ -123,8 +129,17 @@ fn run_cli_with(config: &str, args: &[&str], answer_hash_collection: bool) -> Ru
     fs::write(project.path().join("avocado.yaml"), config).unwrap();
     let mut argv = vec!["--offline", "--no-stamps"];
     argv.extend_from_slice(args);
-    let out = engine
-        .command(env!("CARGO_BIN_EXE_avocado"), &argv)
+    let mut command = engine.command(env!("CARGO_BIN_EXE_avocado"), &argv);
+    if let Some(first) = path_first {
+        let path = command
+            .get_envs()
+            .find_map(|(key, value)| value.filter(|_| key == "PATH"))
+            .expect("the fake engine sets PATH");
+        let dirs = std::iter::once(first.to_path_buf()).chain(std::env::split_paths(path));
+        let path = std::env::join_paths(dirs).unwrap();
+        command.env("PATH", path);
+    }
+    let out = command
         .env("AVOCADO_REPO_URL", "http://127.0.0.1:9")
         .current_dir(project.path())
         .output()
@@ -497,6 +512,7 @@ fn deploy(device: &str) -> Run {
         &deploy_config(),
         &["runtime", "deploy", "default", &device_arg],
         true,
+        None,
     )
 }
 
@@ -603,6 +619,43 @@ fn accepted_devices_reach_the_deploy_script_as_plain_values() {
             "{name}: device {device:?}"
         );
     }
+}
+
+/// The fake container runs nothing, so the pack stops where it reads the list
+/// the script would have written; by then the script is recorded.
+#[cfg(unix)]
+#[test]
+fn the_script_that_collects_sdk_packages_is_valid_bash() {
+    use std::os::unix::fs::PermissionsExt;
+    // `--carry-sdk` refuses to start without the tool; it is never run here.
+    let bin = tempfile::tempdir().unwrap();
+    let tool = bin.path().join("createrepo_c");
+    fs::write(&tool, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run = run_cli_with(
+        &deploy_config(),
+        &["provision", "default", "--pack", "bundle", "--carry-sdk"],
+        false,
+        Some(bin.path()),
+    );
+
+    assert_eq!(run.out.status.code(), Some(1), "stderr: {}", run.stderr());
+    assert!(
+        run.stderr().contains("installed.tsv"),
+        "the pack stopped somewhere else: {}",
+        run.stderr()
+    );
+    assert_eq!(
+        run.scripts
+            .iter()
+            .filter(|s| s.contains("--downloadonly"))
+            .count(),
+        1,
+        "stderr: {}",
+        run.stderr()
+    );
+    run.lint_scripts("collect_sdk_packages");
 }
 
 /// `--dnf-arg` values travel in `AVOCADO_DNF_ARGS`, which the scripts expand
