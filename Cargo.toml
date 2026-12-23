@@ -1,7 +1,9 @@
 [package]
 name = "avocado-cli"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
+rust-version = "1.100"
+publish = false
 description = "CLI for Avocado OS"
 authors = ["Avocado"]
 license = "Apache-2.0"
@@ -27,6 +29,8 @@ serde_yaml = "0.9"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 anyhow = "1.0"
 bytes = "1"
+# Read only the metadata of the exact RPM bytes uploaded to Connect.
+rpm = { version = "0.30.2", default-features = false }
 clap = { version = "4.0", features = ["derive"] }
 clap_complete = { version = "4", features = ["unstable-dynamic"] }
 serde_json = "1.0"
@@ -67,26 +71,25 @@ gzp = { version = "2.0", default-features = false, features = ["deflate_rust"] }
 tar = "0.4.41"
 uuid = { version = "1.0", features = ["v4", "v5"] }
 libc = "0.2"
-walkdir = "2.4"
+walkdir = "3.0"
 globset = "0.4"
 tempfile = "3.0"
 regex = "1.0"
 strsim = "0.11"
 # `avocado config validate` checks configs against schemas/avocado-config.json.
 # No remote $ref resolution, so no HTTP stack.
-jsonschema = { version = "0.59", default-features = false }
+jsonschema = { version = "0.61", default-features = false }
 ed25519-compact = "2.2"
 # ML-DSA-65 for experimental TUF keytypes (src/utils/update_signing.rs). Already in
 # the tree through rustls/rcgen, so this links no new crypto library.
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 rand = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 sha2 = "0.11"
 blake3 = "1.5"
 chrono = { version = "0.4", features = ["serde"] }
 cryptoki = "0.12"
 rpassword = "7.3"
-tough = { version = "0.22", default-features = false }
 semver = "1"
 crossterm = "0.29"
 num_cpus = "1.16"
@@ -98,7 +101,7 @@ num_cpus = "1.16"
 axum = "0.8"
 rustls = "0.23"
 tokio-rustls = "0.26"
-rcgen = { version = "0.13", default-features = false, features = [
+rcgen = { version = "0.14", default-features = false, features = [
     "crypto",
     "pem",
     "aws_lc_rs",
@@ -107,12 +110,12 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 # Docker Engine API client behind `utils::engine`, so container commands need
 # no docker CLI on the host. Default features only: unix socket, named pipe and
 # plain HTTP; no TLS or ssh transport.
-bollard = "0.21"
+bollard = "0.22"
 
 # Process liveness and termination for the `avocado vm` lifecycle on Windows,
 # where there is no kill(2). Already in the dependency graph via tokio.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Console",
     "Win32_System_IO",
@@ -122,9 +125,11 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# Build small RPM fixtures with real target provides.
+rpm = { version = "0.30.2", default-features = false, features = ["payload"] }
 # `oneshot` drives the write router directly, so a body stream that ERRORS can be
 # injected deterministically - a truncated real HTTP body just makes the server
 # wait for bytes that never arrive.
 tower = { version = "0.5", features = ["util"] }
-tokio-test = "0.4"
-serial_test = "3.0"
+serial_test = "4.0"
+tough = { version = "0.24", default-features = false }

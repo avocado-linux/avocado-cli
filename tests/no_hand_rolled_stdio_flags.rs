@@ -15,6 +15,14 @@
 //!
 //! If this fails: don't add an exemption. Call `ContainerStdio::decide`
 //! with detected capabilities and push `.flags()`.
+//!
+//! Structural rule guarded: the literals `"-i"` / `"-t"` / `"-it"` appear
+//! nowhere under `src/` except `utils/interactivity.rs`. No lint expresses
+//! this (clippy has no "forbidden string literal" check, and `disallowed_*`
+//! lints only cover paths and methods), and a behavior test cannot reach it
+//! because the flags are assembled at ~100 call sites that spawn docker. A
+//! failing run means a site hand-rolled a PTY/stdin flag and bypassed the
+//! "is stdin a terminal?" check.
 
 use std::fs;
 use std::path::{Path, PathBuf};

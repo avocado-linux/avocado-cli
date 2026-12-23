@@ -10,13 +10,50 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::commands::connect::client;
-use crate::utils::output::{print_info, print_success, OutputLevel};
+use crate::utils::config::Config;
+use crate::utils::output::{print_info, print_success, print_warning, OutputLevel};
 
 fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .use_rustls_tls()
         .build()
         .context("Failed to build HTTP client")
+}
+
+/// Longest server message printed. A gateway page or a runaway body must not flood the terminal.
+const MAX_REASON_CHARS: usize = 300;
+
+/// The body comes from the network: a control character (an ANSI escape, a newline) must not
+/// reach the terminal, and the length is capped.
+fn printable(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let flat = flat.trim();
+    match flat.char_indices().nth(MAX_REASON_CHARS) {
+        Some((cut, _)) => format!("{}...", &flat[..cut]),
+        None => flat.to_string(),
+    }
+}
+
+/// The server's own reason from a JSON error body (`{"error": code, "message": text}`),
+/// with the code beside it. `None` when the body has no usable `message`.
+fn server_reason(body: &str) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_str(body).ok()?;
+    let message = printable(doc.get("message")?.as_str()?);
+    if message.is_empty() {
+        return None;
+    }
+    match doc
+        .get("error")
+        .and_then(|e| e.as_str())
+        .map(printable)
+        .filter(|e| !e.is_empty())
+    {
+        Some(code) => Some(format!("{message} ({code})")),
+        None => Some(message),
+    }
 }
 
 /// Map connect API errors to plain, actionable messages.
@@ -27,7 +64,12 @@ fn api_error(status: u16, body: &str) -> anyhow::Error {
         }
         422 => format!("the request was rejected as invalid: {body}"),
         401 => "not authenticated — run 'avocado connect auth login'".to_string(),
-        403 => "not authorized — extension publish is super-admin only for now".to_string(),
+        // A 403 is not always "not a super-admin": the server states its own reason, for
+        // example a tenant org publishing into a public channel.
+        403 => match server_reason(body) {
+            Some(reason) => format!("not authorized: {reason}"),
+            None => "not authorized — extension publish is super-admin only for now".to_string(),
+        },
         404 => "not found".to_string(),
         _ => format!("HTTP {status}: {body}"),
     };
@@ -260,9 +302,331 @@ fn classify_http_error(code: u16, body: &str, id: &str) -> PollErr {
     }
 }
 
+/// Where a publish lands, decided from flags, environment and config before
+/// any request is made.
+#[derive(Debug, PartialEq, Eq)]
+struct PublishTarget {
+    /// Sent as `organization_id`.
+    organization_id: Option<String>,
+    /// Sent as `target_channel`.
+    channel: String,
+    /// `private channel <release>/<channel>` or `public channel ...`, the one
+    /// description both output lines use.
+    label: String,
+}
+
+/// One channel segment as the server accepts it for a branch:
+/// `[a-z0-9][a-z0-9._-]{0,62}`, without `..` and without a `-target`, `-sdk` or `-snap`
+/// token.
+fn is_channel_segment(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
+        && s.len() <= 63
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+        && !s.contains("..")
+        && !s
+            .split('-')
+            .skip(1)
+            .any(|token| matches!(token, "target" | "sdk" | "snap"))
+}
+
+/// A plain channel value starting with `orgs/` is the hand-written private form, not the
+/// public feed; the server checks that the organization is the publisher's own.
+fn names_private_channel(plain_channel: Option<&str>) -> bool {
+    plain_channel.is_some_and(|c| c.starts_with("orgs/"))
+}
+
+/// Install builds its feed path as `orgs/<distro.org>/<channel>`, so with `distro.org`
+/// set only `orgs/<distro.org>/<one branch segment>` is the project's own private channel.
+fn names_own_private_channel(distro_org: &str, plain_channel: Option<&str>) -> bool {
+    plain_channel
+        .and_then(|c| c.strip_prefix("orgs/"))
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(org, branch)| {
+            org.eq_ignore_ascii_case(distro_org) && is_channel_segment(branch)
+        })
+}
+
+/// The server reads a channel without an `orgs/<org>/` prefix as the public feed, so a
+/// publish for a project with `distro.org` must name a private target or stop here.
+fn distro_org_guard(
+    org: Option<&str>,
+    distro_org: Option<&str>,
+    flag_given: bool,
+    plain_channel: Option<&str>,
+) -> Result<()> {
+    let Some(distro_org) = distro_org else {
+        return Ok(());
+    };
+    if let Some(org) = org {
+        if !org.eq_ignore_ascii_case(distro_org) {
+            anyhow::bail!(
+                "publish organization {org} differs from distro.org {distro_org}: pass --org {distro_org}, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed"
+            );
+        }
+    }
+    if flag_given || names_own_private_channel(distro_org, plain_channel) {
+        return Ok(());
+    }
+    let problem = match plain_channel {
+        Some(c) if names_private_channel(plain_channel) => {
+            format!("channel '{c}' is not a private channel of that organization")
+        }
+        Some(c) => format!("channel '{c}' would be the public feed"),
+        None => "the plain channel would be the public feed".to_string(),
+    };
+    let org_arg = if org.is_none() {
+        format!("--org {distro_org} ")
+    } else {
+        String::new()
+    };
+    anyhow::bail!(
+        "distro.org (or AVOCADO_DISTRO_ORG) is {distro_org} but no private target was named: {problem}. Pass {org_arg}--private-channel <branch> to publish into orgs/{distro_org}/<branch>, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed"
+    )
+}
+
+/// The distro organization that governs a publish covering `machines`, each paired with the
+/// organization its config resolves to (`distro.target-<machine>` blocks included).
+///
+/// All machines of one publish go into one channel, so one organization has to govern it: two
+/// machines that resolve different ones (ASCII case-insensitive, as the guard compares) are
+/// refused with both named, before the guard runs. A machine that resolves none takes no part
+/// in the comparison, since publishing it into the organization's private channel cannot leak
+/// it. The guard then runs on the one organization and its refusal names the machines that
+/// carry it. Pure, so every refusal is decided with no credentials and no network.
+fn machines_distro_org(
+    machines: &[(String, Option<String>)],
+    org: Option<&str>,
+    flag_given: bool,
+    plain_channel: Option<&str>,
+) -> Result<Option<String>> {
+    let with_org: Vec<(&str, &str)> = machines
+        .iter()
+        .filter_map(|(machine, distro_org)| Some((machine.as_str(), distro_org.as_deref()?)))
+        .collect();
+    let Some(&(first_machine, first_org)) = with_org.first() else {
+        return Ok(None);
+    };
+    if let Some(&(other_machine, other_org)) = with_org
+        .iter()
+        .find(|(_, distro_org)| !distro_org.eq_ignore_ascii_case(first_org))
+    {
+        anyhow::bail!(
+            "machines {first_machine} and {other_machine} resolve different distro.org values ({first_org} and {other_org}): all machines of one publish go into one channel, so package and publish separate RPMs for each organization"
+        );
+    }
+    let names = with_org
+        .iter()
+        .map(|(machine, _)| *machine)
+        .collect::<Vec<_>>()
+        .join(", ");
+    distro_org_guard(org, Some(first_org), flag_given, plain_channel)
+        .map_err(|e| anyhow::anyhow!("{e} (distro.org resolved for machines: {names})"))?;
+    Ok(Some(first_org.to_string()))
+}
+
+/// Collect target blocks that can change the resolved organization. Overrides
+/// are folded before interpolation, so a templated base org can depend on any
+/// field in the block, even if the block has no org key.
+fn target_block_machines(config_yaml: &str) -> Result<Vec<String>> {
+    let root: serde_yaml::Value = serde_yaml::from_str(config_yaml)?;
+    let Some(serde_yaml::Value::Mapping(distro)) = root.get("distro") else {
+        return Ok(Vec::new());
+    };
+    let templated_org = distro
+        .get("org")
+        .and_then(serde_yaml::Value::as_str)
+        .is_some_and(|org| org.contains("{{"));
+    Ok(distro
+        .iter()
+        .filter_map(|(key, block)| {
+            let machine = key.as_str()?.strip_prefix("target-")?;
+            if !templated_org {
+                block.get("org")?;
+            }
+            Some(machine.to_string())
+        })
+        .collect())
+}
+
+/// Pure so every refusal is decided with no credentials and no network.
+fn resolve_publish_target(
+    org: Option<&str>,
+    distro_org: Option<&str>,
+    private_branch: Option<&str>,
+    release: &str,
+    plain_channel: Option<&str>,
+) -> Result<PublishTarget> {
+    distro_org_guard(org, distro_org, private_branch.is_some(), plain_channel)?;
+    if let Some(branch) = private_branch {
+        let org = org.context(
+            "--private-channel needs an organization: pass --org <org-id> or set connect.org in avocado.yaml",
+        )?;
+        anyhow::ensure!(
+            is_channel_segment(branch),
+            "--private-channel takes one branch name such as main: lowercase letters, digits, '.', '_' or '-', starting with a letter or digit, at most 63 characters, without '..' or a -target, -sdk or -snap token; the organization comes from --org or connect.org"
+        );
+        // parse_str also takes other spellings; the server wants lowercase hyphenated only.
+        let uuid = uuid::Uuid::parse_str(org)
+            .ok()
+            .filter(|_| org.len() == 36)
+            .with_context(|| {
+                format!(
+                    "--private-channel needs the organization's UUID in hyphenated 8-4-4-4-12 form, got '{org}': pass --org <org-uuid> or set connect.org to it"
+                )
+            })?;
+        let org = uuid.hyphenated().to_string();
+        let channel = format!("orgs/{org}/{branch}");
+        return Ok(PublishTarget {
+            organization_id: Some(org),
+            label: format!("private channel {release}/{channel}"),
+            channel,
+        });
+    }
+    let channel = plain_channel.context(
+        "no target feed channel - set distro.channel in avocado.yaml (or AVOCADO_DISTRO_CHANNEL)",
+    )?;
+    let kind = if names_private_channel(plain_channel) {
+        "private"
+    } else {
+        "public"
+    };
+    Ok(PublishTarget {
+        organization_id: org.map(str::to_string),
+        channel: channel.to_string(),
+        label: format!("{kind} channel {release}/{channel}"),
+    })
+}
+
+/// `AVOCADO_DISTRO_ORG`, an empty value counting as none (as in
+/// `Config::get_distro_org`). Used when there is no config to load, so no machine's
+/// block can set an organization for it to override.
+fn env_distro_org() -> Option<String> {
+    std::env::var("AVOCADO_DISTRO_ORG")
+        .ok()
+        .filter(|o| !o.is_empty())
+}
+
+/// Serializes the panic hook swap in `rpm_targets`.
+static PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The `avocado-target(<machine>)` provides of an RPM.
+#[derive(Debug, PartialEq, Eq)]
+struct RpmTargets {
+    /// Machine names, in provide order, without repeats.
+    machines: Vec<String>,
+    /// The RPM provides `avocado-target(*)`: the feed server expands it to every target.
+    wildcard: bool,
+}
+
+/// Read the RPM header's provides. A header the crate cannot parse is an error, never
+/// "no provides": a refused read must not look like a legacy RPM that targets everything.
+fn rpm_targets(bytes: &[u8]) -> Result<RpmTargets> {
+    // rpm 0.30.2 slices the header store at an entry's stored offset without a bounds
+    // check, so an offset past the end panics instead of returning an error. The file is
+    // untrusted input; turn that panic into the same refusal as any other bad header.
+    // The panic hook is process-global: it is silenced for the parse so the default
+    // hook does not print the panic text, and restored once catch_unwind returns, on the
+    // unwind path too. PANIC_HOOK_LOCK serializes the swap, so parallel callers (the
+    // test harness) never take another caller's silent hook as the original. A poisoned
+    // lock is recovered: a panic under it is what this code expects.
+    let _lock = PANIC_HOOK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let parsed = std::panic::catch_unwind(|| {
+        let mut input = bytes;
+        rpm::PackageMetadata::parse(&mut input)
+    });
+    std::panic::set_hook(hook);
+    let metadata = parsed
+        .map_err(|_| anyhow::anyhow!("cannot read RPM header: malformed header offsets"))?
+        .context("cannot read RPM header")?;
+    let mut targets = RpmTargets {
+        machines: Vec::new(),
+        wildcard: false,
+    };
+    for provide in metadata
+        .get_provides()
+        .context("cannot read RPM provides")?
+    {
+        let Some(rest) = provide.name.strip_prefix("avocado-target(") else {
+            continue;
+        };
+        let machine = rest
+            .strip_suffix(')')
+            .filter(|s| !s.is_empty())
+            .context("invalid avocado-target provide in RPM")?;
+        // Ingest treats only an exact `*` as the wildcard; `imx*` is a literal machine name.
+        if machine == "*" {
+            targets.wildcard = true;
+        } else if !targets.machines.iter().any(|m| m == machine) {
+            targets.machines.push(machine.to_string());
+        }
+    }
+    Ok(targets)
+}
+
+/// Ingest routes by the RPM's provides, and `--targets` is only recorded in the request.
+/// A machine the RPM does not provide has no routing at all, so it is refused, naming
+/// both lists. A list narrower than the provides is the shape the shared release
+/// workflow runs (one matrix leg per machine against an RPM stamped for all of them), so
+/// it publishes and the returned warning says the package still goes to every provided
+/// machine. A wildcard RPM is not compared: ingest routes it to every target. An RPM
+/// with no target provide never reaches this check: `execute` refuses it first.
+fn check_targets_match_rpm(requested: &[String], rpm: &RpmTargets) -> Result<Option<String>> {
+    if rpm.wildcard || rpm.machines.is_empty() {
+        return Ok(None);
+    }
+    let unprovided: Vec<&str> = requested
+        .iter()
+        .filter(|m| !rpm.machines.contains(m))
+        .map(String::as_str)
+        .collect();
+    if !unprovided.is_empty() {
+        anyhow::bail!(
+            "--targets does not match the RPM's avocado-target provides: the RPM provides [{}], --targets asked for [{}] (the RPM does not provide: {}). List only machines the RPM provides, or repackage the RPM for the machines you want",
+            rpm.machines.join(", "),
+            requested.join(", "),
+            unprovided.join(", ")
+        );
+    }
+    if rpm.machines.iter().all(|m| requested.contains(m)) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "--targets is narrower than the RPM: the RPM provides [{}], --targets asked for [{}]; the package is still routed to every machine the RPM provides, because ingest routes by the RPM's provides and --targets is only recorded",
+        rpm.machines.join(", "),
+        requested.join(", ")
+    )))
+}
+
+/// Ingest routes by the RPM's provides. The request's target_machines is only
+/// a record of the request, so it cannot narrow the set checked here.
+/// An empty result means the RPM names no machine: a wildcard (`execute` has already
+/// refused an RPM with no target provide, which ingest rejects after the upload).
+fn guarded_machines(listed: &[String], bytes: &[u8]) -> Result<Vec<String>> {
+    let provided = rpm_targets(bytes)?;
+    if provided.wildcard || provided.machines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut machines = listed.to_vec();
+    for machine in provided.machines {
+        if !machines.contains(&machine) {
+            machines.push(machine);
+        }
+    }
+    Ok(machines)
+}
+
 pub struct ExtPublishCommand {
     pub config: String,
+    /// `-C`/`--config` was typed on the command line, not filled in by the default.
+    pub config_explicit: bool,
     pub org: Option<String>,
+    pub private_channel: Option<String>,
     pub profile: Option<String>,
     pub rpm: String,
     pub name: Option<String>,
@@ -281,23 +645,201 @@ impl ExtPublishCommand {
         // platform (Peridio) org, which connect fills in server-side for super-admins.
         // When given (flag or connect.org), it publishes into that tenant org and
         // selects a matching auth profile.
-        // Load the project config once — it drives the org fallback, the target machines, AND
-        // the target feed (release/channel) below.
-        let project_cfg = crate::utils::config::load_config(&self.config).ok();
+        // Read once: reopening /dev/fd/N can share the first read's EOF offset,
+        // even when the descriptor points at a regular file.
+        let yaml = match std::fs::read_to_string(&self.config) {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                anyhow::ensure!(
+                    !self.config_explicit,
+                    "config file {} not found: a path given with -C/--config must exist",
+                    self.config
+                );
+                None
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot read config file {}", self.config))
+            }
+        };
+        let project_cfg = yaml
+            .as_deref()
+            .map(|content| {
+                crate::utils::config_lint::warn_ignored_keys_once(Path::new(&self.config), content);
+                Config::load_from_yaml_str(content)
+                    .with_context(|| format!("Failed to parse YAML config file: {}", self.config))
+            })
+            .transpose()?;
         let org = self.org.clone().or_else(|| {
             project_cfg
                 .as_ref()
                 .and_then(|c| c.connect.as_ref())
                 .and_then(|c| c.org.clone())
         });
+        // Target machines: an explicit --targets overrides; otherwise derive from the
+        // project's avocado.yaml `supported_targets` (never a hardcoded list). A wildcard or
+        // unset `supported_targets` ("all targets") yields an empty list here - the RPM still
+        // carries an `avocado-target(*)` provide, and the feed server expands it to every
+        // known target feed on ingest.
+        let machines: Vec<String> = match &self.targets {
+            Some(t) => {
+                let listed: Vec<String> = t
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                // An empty override (an unset CI variable in `--targets "$TARGETS"`) would
+                // discard supported_targets and publish for all targets, past the
+                // per-machine guard below.
+                anyhow::ensure!(
+                    !listed.is_empty(),
+                    "--targets names no machine: omit it to publish for supported_targets"
+                );
+                // `*` is the wildcard of supported_targets; here it would be one machine
+                // named `*` that matches no per-machine block.
+                anyhow::ensure!(
+                    !listed.iter().any(|m| m.contains('*')),
+                    "--targets takes machine names, not a wildcard: omit it to publish for supported_targets"
+                );
+                listed
+            }
+            None => match project_cfg.as_ref().and_then(|c| c.get_supported_targets()) {
+                // An empty list, or a string other than `*`, names no machine. It is not
+                // "all targets" (that is `*` or no key) and would skip the per-machine guard.
+                Some(listed) => {
+                    anyhow::ensure!(
+                        !listed.is_empty(),
+                        "supported_targets names no machine: list the machines, or use '*' for all targets"
+                    );
+                    // An entry of exactly `*` makes the list all targets (`package` records
+                    // it as `avocado-target(*)`), not a machine named `*` that matches no
+                    // per-machine block. Any other entry is a machine name, matched literally
+                    // as `Config::is_target_supported` does, so `imx*` is not a glob.
+                    if listed.iter().any(|m| m == "*") {
+                        Vec::new()
+                    } else {
+                        listed
+                    }
+                }
+                None => Vec::new(),
+            },
+        };
+
+        // Target feed release/channel: AVOCADO_DISTRO_RELEASE/CHANNEL env > distro.release/channel
+        // in avocado.yaml. The target is resolved before login so every refusal needs no
+        // credentials. A publish for an organization whose build config names a private feed
+        // (distro.org) must name a private target; see `resolve_publish_target`.
+        let target_release = project_cfg
+            .as_ref()
+            .and_then(|c| c.get_distro_release())
+            .or_else(|| std::env::var("AVOCADO_DISTRO_RELEASE").ok())
+            .context(
+                "no target feed release - set distro.release in avocado.yaml (or AVOCADO_DISTRO_RELEASE)",
+            )?;
+        let plain_channel = project_cfg
+            .as_ref()
+            .and_then(|c| c.get_distro_channel())
+            .or_else(|| std::env::var("AVOCADO_DISTRO_CHANNEL").ok());
+        let path = Path::new(&self.rpm);
+        let bytes = std::fs::read(path).with_context(|| format!("Failed to read {}", self.rpm))?;
+        // Read before the target is resolved, so a corrupt header or a --targets the RPM
+        // contradicts is refused with no credentials and no request.
+        let provided = rpm_targets(&bytes)?;
+        anyhow::ensure!(
+            provided.wildcard || !provided.machines.is_empty(),
+            "{} has no avocado-target provide: ingest rejects such an RPM after the upload and marks the version failed. Repackage it with `avocado ext package` so it carries one",
+            self.rpm
+        );
+        // Only an explicit --targets is compared. A list derived from supported_targets is
+        // exempt: about a dozen existing org-guard tests use one longer than the RPM's
+        // provides, and checking it is a separate change.
+        if self.targets.is_some() {
+            if let Some(warning) = check_targets_match_rpm(&machines, &provided)? {
+                print_warning(&warning, OutputLevel::Normal);
+            }
+        }
+        if provided.wildcard {
+            print_info(
+                "RPM provides avocado-target(*) (wildcard): it publishes for every target",
+                OutputLevel::Normal,
+            );
+            if self.targets.is_some() {
+                // The list still goes out as target_machines, so it is not ignored, but
+                // the wildcard provide decides where ingest routes the package.
+                print_warning(
+                    &format!(
+                        "--targets {} is sent as target_machines, but the RPM's avocado-target(*) provide routes it to every target",
+                        machines.join(", ")
+                    ),
+                    OutputLevel::Normal,
+                );
+            }
+        }
+        let distro_org = if let (Some(content), Some(cfg)) = (yaml.as_deref(), project_cfg.as_ref())
+        {
+            let blocks = target_block_machines(content)
+                .with_context(|| format!("cannot parse {}", self.config))?;
+            // Include RPM targets when a block can change the resolved org.
+            // Inspect the same bytes that will be hashed and uploaded.
+            let guarded = if machines.is_empty() || blocks.is_empty() {
+                machines.clone()
+            } else {
+                guarded_machines(&machines, &bytes)?
+            };
+            let load_org = |machine: &str, label: &str| -> Result<Option<String>> {
+                Ok(
+                    Config::load_from_yaml_str_for_target(content, Some(machine))
+                        .with_context(|| format!("cannot load {} for {label}", self.config))?
+                        .get_distro_org(),
+                )
+            };
+            let mut machine_orgs = Vec::new();
+            if guarded.is_empty() {
+                machine_orgs.push(("the default target".to_string(), cfg.get_distro_org()));
+                if !blocks.is_empty() {
+                    // Resolve the inherited org even if the default target clears it.
+                    let mut other = "no-target-block".to_string();
+                    while blocks.contains(&other) {
+                        other.push('_');
+                    }
+                    let label = "machines without a block";
+                    machine_orgs.push((label.to_string(), load_org(&other, label)?));
+                }
+            }
+            for machine in if guarded.is_empty() { blocks } else { guarded } {
+                let resolved = load_org(&machine, &format!("machine {machine}"))?;
+                machine_orgs.push((machine, resolved));
+            }
+            machines_distro_org(
+                &machine_orgs,
+                org.as_deref(),
+                self.private_channel.is_some(),
+                plain_channel.as_deref(),
+            )?
+        } else {
+            env_distro_org()
+        };
+        let PublishTarget {
+            organization_id,
+            channel: target_channel,
+            label: target_label,
+        } = resolve_publish_target(
+            org.as_deref(),
+            distro_org.as_deref(),
+            self.private_channel.as_deref(),
+            &target_release,
+            plain_channel.as_deref(),
+        )?;
+
         let cfg = client::load_config()?
             .context("Not logged in. Run 'avocado connect auth login' first.")?;
-        let (_name, profile) = cfg.resolve_profile(self.profile.as_deref(), org.as_deref())?;
+        // The resolved organization, not the raw one: stored profiles carry the lowercase id
+        // and the lookup is an exact match, so another spelling of the same UUID would pick
+        // the default profile's token and server. Unchanged for a publish without the flag.
+        let (_name, profile) =
+            cfg.resolve_profile(self.profile.as_deref(), organization_id.as_deref())?;
         let api = profile.api_url.trim_end_matches('/').to_string();
         let token = profile.token.clone();
 
-        let path = Path::new(&self.rpm);
-        let bytes = std::fs::read(path).with_context(|| format!("Failed to read {}", self.rpm))?;
         let size = bytes.len() as u64;
         let sha = sha256_hex(&bytes);
 
@@ -322,49 +864,14 @@ impl ExtPublishCommand {
         if name.is_empty() || version.is_empty() {
             anyhow::bail!("could not determine extension name/version — pass --name and --version");
         }
-        // Target machines: an explicit --targets overrides; otherwise derive from the
-        // project's avocado.yaml `supported_targets` (never a hardcoded list). A wildcard or
-        // unset `supported_targets` ("all targets") yields an empty list here — the RPM still
-        // carries an `avocado-target(*)` provide, and the feed server expands it to every
-        // known target feed on ingest.
-        let machines: Vec<String> = match &self.targets {
-            Some(t) => t
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            None => project_cfg
-                .as_ref()
-                .and_then(|c| c.get_supported_targets())
-                .unwrap_or_default(),
-        };
-
-        // Target feed = the configured distro release/channel (AVOCADO_DISTRO_RELEASE/CHANNEL
-        // env > distro.release/channel in avocado.yaml). There is no separate publish flag: the
-        // feed you publish into always matches the distro you're configured to build, so the two
-        // can't silently diverge. To publish into a different feed, change the distro config/env.
-        let target_release = project_cfg
-            .as_ref()
-            .and_then(|c| c.get_distro_release())
-            .or_else(|| std::env::var("AVOCADO_DISTRO_RELEASE").ok())
-            .context(
-                "no target feed release — set distro.release in avocado.yaml (or AVOCADO_DISTRO_RELEASE)",
-            )?;
-        let target_channel = project_cfg
-            .as_ref()
-            .and_then(|c| c.get_distro_channel())
-            .or_else(|| std::env::var("AVOCADO_DISTRO_CHANNEL").ok())
-            .context(
-                "no target feed channel — set distro.channel in avocado.yaml (or AVOCADO_DISTRO_CHANNEL)",
-            )?;
 
         let client = http_client()?;
 
         // 1. reserve version + get presigned staging URL (409 if taken)
-        let org_label = org.as_deref().unwrap_or("platform");
+        let org_label = organization_id.as_deref().unwrap_or("platform");
         print_info(
             &format!(
-                "Publishing {name}-{version}-{release}.{arch} to {target_release}/{target_channel} via {api} (org {org_label})..."
+                "Publishing {name}-{version}-{release}.{arch} to {target_label} via {api} (org {org_label})..."
             ),
             OutputLevel::Normal,
         );
@@ -372,7 +879,7 @@ impl ExtPublishCommand {
             .post(format!("{api}/api/admin/extensions/publish"))
             .bearer_auth(&token)
             .json(&serde_json::json!({
-                "organization_id": org,
+                "organization_id": organization_id,
                 "name": name,
                 "version": version,
                 "release": release,
@@ -430,7 +937,7 @@ impl ExtPublishCommand {
         }
 
         print_success(
-            &format!("Published {name}-{version}; ingest queued."),
+            &format!("Published {name}-{version} to {target_label}; ingest queued."),
             OutputLevel::Normal,
         );
         print_info(
@@ -945,5 +1452,699 @@ mod tests {
         .await
         .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    const ORG: &str = "11111111-1111-1111-1111-111111111111";
+    const OTHER_ORG: &str = "22222222-2222-2222-2222-222222222222";
+
+    fn target(
+        org: Option<&str>,
+        distro_org: Option<&str>,
+        channel: Option<&str>,
+    ) -> Result<PublishTarget> {
+        resolve_publish_target(org, distro_org, None, "2026", channel)
+    }
+
+    /// A publish that names `--private-channel <branch>`; no distro.org.
+    fn flagged(org: Option<&str>, branch: &str, channel: Option<&str>) -> Result<PublishTarget> {
+        resolve_publish_target(org, None, Some(branch), "2026", channel)
+    }
+
+    fn refusal(r: Result<PublishTarget>) -> String {
+        r.expect_err("expected a refusal").to_string()
+    }
+
+    #[test]
+    fn publish_target_without_org_or_distro_org_is_a_public_publish() {
+        assert_eq!(
+            target(None, None, Some("edge")).unwrap(),
+            PublishTarget {
+                organization_id: None,
+                channel: "edge".into(),
+                label: "public channel 2026/edge".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn publish_target_with_org_and_plain_channel_is_left_to_the_server() {
+        assert_eq!(
+            target(Some(ORG), None, Some("edge")).unwrap(),
+            PublishTarget {
+                organization_id: Some(ORG.into()),
+                channel: "edge".into(),
+                label: "public channel 2026/edge".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn publish_target_labels_an_orgs_channel_value_private() {
+        let channel = format!("orgs/{ORG}/main");
+        let t = target(Some(ORG), None, Some(&channel)).unwrap();
+        assert_eq!(t.channel, channel);
+        assert_eq!(t.label, format!("private channel 2026/{channel}"));
+    }
+
+    #[test]
+    fn publish_target_distro_org_with_an_orgs_channel_value_is_not_the_leak() {
+        // The refusal says the channel would be public; an orgs/ value is not.
+        let channel = format!("orgs/{ORG}/main");
+        let t = target(Some(ORG), Some(ORG), Some(&channel)).unwrap();
+        assert_eq!(t.channel, channel);
+        assert_eq!(t.label, format!("private channel 2026/{channel}"));
+    }
+
+    #[test]
+    fn publish_target_without_a_channel_says_what_to_set() {
+        let msg = refusal(target(None, None, None));
+        assert!(msg.contains("no target feed channel"), "{msg}");
+        assert!(msg.contains("AVOCADO_DISTRO_CHANNEL"), "{msg}");
+    }
+
+    #[test]
+    fn publish_target_refuses_an_org_that_differs_from_distro_org() {
+        assert_eq!(
+            refusal(target(Some(OTHER_ORG), Some(ORG), Some("next"))),
+            format!(
+                "publish organization {OTHER_ORG} differs from distro.org {ORG}: pass --org {ORG}, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed"
+            )
+        );
+    }
+
+    #[test]
+    fn publish_target_refuses_distro_org_without_a_private_target() {
+        assert_eq!(
+            refusal(target(Some(ORG), Some(ORG), Some("next"))),
+            format!(
+                "distro.org (or AVOCADO_DISTRO_ORG) is {ORG} but no private target was named: channel 'next' would be the public feed. Pass --private-channel <branch> to publish into orgs/{ORG}/<branch>, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed"
+            )
+        );
+    }
+
+    #[test]
+    fn publish_target_distro_org_refuses_an_orgs_channel_of_another_organization() {
+        // Install reads orgs/<distro.org>/<channel>, so a channel naming another
+        // organization (or nesting a path) can never be the feed this project builds from.
+        for bad in [
+            format!("orgs/{OTHER_ORG}/main"),
+            format!("orgs/{ORG}/a/b"),
+            format!("orgs/{ORG}/"),
+            format!("orgs/{ORG}/Main"),
+            "orgs/".to_string(),
+        ] {
+            let msg = refusal(target(Some(ORG), Some(ORG), Some(&bad)));
+            assert!(msg.contains("no private target was named"), "{bad}: {msg}");
+            assert!(msg.contains(&format!("channel '{bad}'")), "{bad}: {msg}");
+            assert!(!msg.contains("public feed"), "{bad}: {msg}");
+            assert!(msg.contains("--private-channel <branch>"), "{bad}: {msg}");
+        }
+    }
+
+    #[test]
+    fn publish_target_distro_org_accepts_its_own_orgs_channel_in_any_case() {
+        let lower = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
+        let channel = format!("orgs/{}/main", lower.to_uppercase());
+        let t = target(Some(lower), Some(lower), Some(&channel)).unwrap();
+        assert_eq!(t.channel, channel);
+    }
+
+    #[test]
+    fn publish_target_distro_org_refusal_asks_for_org_when_none_is_set() {
+        let msg = refusal(target(None, Some(ORG), Some("next")));
+        assert!(
+            msg.contains(&format!("Pass --org {ORG} --private-channel <branch>")),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn publish_target_distro_org_refusal_does_not_need_a_channel() {
+        let msg = refusal(target(Some(ORG), Some(ORG), None));
+        assert!(
+            msg.contains("the plain channel would be the public feed"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn publish_target_org_match_ignores_ascii_case_before_refusing_for_no_target() {
+        // Same organization in another case is not a mismatch; the refusal
+        // that fires is the missing private target.
+        let lower = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
+        let msg = refusal(target(
+            Some(&lower.to_uppercase()),
+            Some(lower),
+            Some("next"),
+        ));
+        assert!(msg.contains("no private target was named"), "{msg}");
+        assert!(!msg.contains("differs"), "{msg}");
+    }
+
+    #[test]
+    fn publish_target_flag_builds_the_org_channel_and_ignores_the_plain_one() {
+        let channel = format!("orgs/{ORG}/main");
+        let expected = PublishTarget {
+            organization_id: Some(ORG.into()),
+            label: format!("private channel 2026/{channel}"),
+            channel,
+        };
+        assert_eq!(flagged(Some(ORG), "main", Some("edge")).unwrap(), expected);
+        assert_eq!(flagged(Some(ORG), "main", None).unwrap(), expected);
+    }
+
+    #[test]
+    fn publish_target_flag_lowercases_the_org_in_channel_and_organization_id() {
+        let lower = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
+        let t = flagged(Some(&lower.to_uppercase()), "dev", None).unwrap();
+        assert_eq!(t.organization_id.as_deref(), Some(lower));
+        assert_eq!(t.channel, format!("orgs/{lower}/dev"));
+    }
+
+    #[test]
+    fn publish_target_flag_with_the_distro_org_is_allowed() {
+        let t = resolve_publish_target(Some(ORG), Some(ORG), Some("main"), "2026", Some("next"))
+            .unwrap();
+        assert_eq!(t.channel, format!("orgs/{ORG}/main"));
+    }
+
+    #[test]
+    fn publish_target_flag_still_refuses_an_org_that_differs_from_distro_org() {
+        let msg = refusal(resolve_publish_target(
+            Some(OTHER_ORG),
+            Some(ORG),
+            Some("main"),
+            "2026",
+            None,
+        ));
+        assert!(msg.contains("differs from distro.org"), "{msg}");
+        assert!(msg.contains(ORG) && msg.contains(OTHER_ORG), "{msg}");
+    }
+
+    #[test]
+    fn publish_target_flag_without_an_org_names_where_to_set_one() {
+        assert_eq!(
+            refusal(flagged(None, "main", Some("edge"))),
+            "--private-channel needs an organization: pass --org <org-id> or set connect.org in avocado.yaml"
+        );
+    }
+
+    #[test]
+    fn publish_target_flag_takes_one_branch_segment() {
+        let branch_refusal = "--private-channel takes one branch name such as main: lowercase letters, digits, '.', '_' or '-', starting with a letter or digit, at most 63 characters, without '..' or a -target, -sdk or -snap token; the organization comes from --org or connect.org";
+        let too_long = "a".repeat(64);
+        for bad in [
+            "",
+            "a/b",
+            "Main",
+            "..",
+            ".x",
+            "-x",
+            "a b",
+            "ä",
+            "a..b",
+            "x-sdk",
+            "x-target",
+            "edge-snap-1",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                refusal(flagged(Some(ORG), bad, None)),
+                branch_refusal,
+                "{bad:?}"
+            );
+        }
+        let longest = "a".repeat(63);
+        for good in [
+            "main",
+            "dev",
+            "a",
+            "0x",
+            "release-1.2_x",
+            "sdkish",
+            "snapshot",
+            longest.as_str(),
+        ] {
+            assert!(flagged(Some(ORG), good, None).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn publish_target_flag_refuses_an_org_that_is_not_a_hyphenated_uuid() {
+        for bad in [
+            "acme",
+            "11111111111111111111111111111111",
+            "{11111111-1111-1111-1111-111111111111}",
+            "11111111-1111-1111-1111-11111111111g",
+        ] {
+            let msg = refusal(flagged(Some(bad), "main", None));
+            assert!(msg.contains(bad) && msg.contains("UUID"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn publish_target_uuid_refusal_names_the_required_form() {
+        let msg = refusal(flagged(
+            Some("11111111111111111111111111111111"),
+            "main",
+            None,
+        ));
+        assert!(msg.contains("hyphenated 8-4-4-4-12"), "{msg}");
+    }
+
+    #[test]
+    fn distro_org_guard_without_an_org_only_asks_for_one_when_no_flag_is_given() {
+        // With no --org, the flag has no organization to check yet: it must not be
+        // refused here.
+        assert!(distro_org_guard(None, Some(ORG), true, None).is_ok());
+        let msg = distro_org_guard(None, Some(ORG), false, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains(&format!("Pass --org {ORG} --private-channel")),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn distro_org_guard_still_refuses_a_different_org_when_the_flag_is_given() {
+        let msg = distro_org_guard(Some(OTHER_ORG), Some(ORG), true, None)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("differs from distro.org"), "{msg}");
+    }
+
+    #[test]
+    fn publish_target_flag_checks_the_branch_before_the_org_uuid() {
+        let msg = refusal(flagged(Some("acme"), "a/b", None));
+        assert!(msg.contains("takes one branch name"), "{msg}");
+    }
+
+    const HEX_ORG: &str = "abcdefab-abcd-abcd-abcd-abcdefabcdef";
+
+    /// `(machine, resolved distro.org)` pairs as the command builds them.
+    fn machines(pairs: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+        pairs
+            .iter()
+            .map(|(m, o)| (m.to_string(), o.map(str::to_string)))
+            .collect()
+    }
+
+    fn machines_refusal(
+        pairs: &[(&str, Option<&str>)],
+        org: Option<&str>,
+        flag_given: bool,
+    ) -> String {
+        machines_distro_org(&machines(pairs), org, flag_given, Some("next"))
+            .expect_err("expected a refusal")
+            .to_string()
+    }
+
+    #[test]
+    fn machines_distro_org_is_none_when_no_machine_sets_one() {
+        let none = machines(&[("a", None), ("b", None)]);
+        assert_eq!(
+            machines_distro_org(&none, Some(ORG), false, Some("next")).unwrap(),
+            None
+        );
+        assert_eq!(machines_distro_org(&[], None, false, None).unwrap(), None);
+    }
+
+    #[test]
+    fn machines_distro_org_refuses_an_org_on_the_second_machine_naming_only_it() {
+        // The guard's own sentence, then the machine that carries the organization.
+        let guard = distro_org_guard(Some(ORG), Some(ORG), false, Some("next"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            machines_refusal(&[("qemu", None), ("imx93", Some(ORG))], Some(ORG), false),
+            format!("{guard} (distro.org resolved for machines: imx93)")
+        );
+    }
+
+    #[test]
+    fn machines_distro_org_names_every_machine_that_carries_the_org() {
+        let msg = machines_refusal(
+            &[("a", Some(ORG)), ("b", None), ("c", Some(ORG))],
+            Some(ORG),
+            false,
+        );
+        assert!(
+            msg.ends_with("(distro.org resolved for machines: a, c)"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn target_block_machines_lists_the_machines_whose_block_has_an_org_key() {
+        let yaml = "distro:\n  org: base\n  target-imx93:\n    org: aaa\n  target-rpi5:\n    channel: edge\n  target-empty:\n    org: ''\n  target-null:\n    org: ~\n  repo: x\ntarget-other:\n  org: ignored\n";
+        assert_eq!(
+            target_block_machines(yaml).unwrap(),
+            vec!["imx93", "empty", "null"]
+        );
+        assert!(target_block_machines("name: x\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn machines_distro_org_returns_the_org_when_a_private_target_is_named() {
+        let pairs = machines(&[("qemu", None), ("imx93", Some(ORG))]);
+        assert_eq!(
+            machines_distro_org(&pairs, Some(ORG), true, Some("next")).unwrap(),
+            Some(ORG.to_string())
+        );
+    }
+
+    #[test]
+    fn machines_distro_org_refuses_machines_that_disagree_naming_both() {
+        // The disagreement wins over the guard, with the flag or without it.
+        let pairs = [("imx93", Some(ORG)), ("rpi4", Some(OTHER_ORG))];
+        let expected = format!(
+            "machines imx93 and rpi4 resolve different distro.org values ({ORG} and {OTHER_ORG}): all machines of one publish go into one channel, so package and publish separate RPMs for each organization"
+        );
+        assert_eq!(machines_refusal(&pairs, Some(ORG), true), expected);
+        assert_eq!(machines_refusal(&pairs, Some(ORG), false), expected);
+        assert_eq!(machines_refusal(&pairs, None, false), expected);
+    }
+
+    #[test]
+    fn machines_distro_org_compares_orgs_ignoring_ascii_case() {
+        let upper = HEX_ORG.to_uppercase();
+        let pairs = machines(&[("a", Some(HEX_ORG)), ("b", Some(upper.as_str()))]);
+        assert_eq!(
+            machines_distro_org(&pairs, Some(HEX_ORG), true, Some("next")).unwrap(),
+            Some(HEX_ORG.to_string())
+        );
+    }
+
+    #[test]
+    fn machines_distro_org_ignores_a_machine_with_no_org_in_the_comparison() {
+        let pairs = machines(&[("a", Some(ORG)), ("b", None), ("c", Some(ORG))]);
+        assert_eq!(
+            machines_distro_org(&pairs, Some(ORG), true, Some("next")).unwrap(),
+            Some(ORG.to_string())
+        );
+    }
+
+    #[test]
+    fn machines_distro_org_refuses_a_publish_org_that_differs_naming_the_machine() {
+        assert_eq!(
+            machines_refusal(&[("imx93", Some(ORG))], Some(OTHER_ORG), true),
+            format!(
+                "publish organization {OTHER_ORG} differs from distro.org {ORG}: pass --org {ORG}, or clear distro.org / AVOCADO_DISTRO_ORG if this publish is not for that feed (distro.org resolved for machines: imx93)"
+            )
+        );
+    }
+
+    /// An RPM header block: magic, reserved, entry count, data size, index, data.
+    /// Each entry is `(tag, type, count, data)`; data is laid out in the order given.
+    fn header_block(entries: &[(u32, u32, u32, Vec<u8>)]) -> Vec<u8> {
+        let mut index = Vec::new();
+        let mut data = Vec::new();
+        for (tag, ty, count, bytes) in entries {
+            index.extend_from_slice(&tag.to_be_bytes());
+            index.extend_from_slice(&ty.to_be_bytes());
+            index.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            index.extend_from_slice(&count.to_be_bytes());
+            data.extend_from_slice(bytes);
+        }
+        let mut out = vec![0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0];
+        out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend(index);
+        out.extend(data);
+        out
+    }
+
+    /// A minimal RPM: 96-byte lead, an empty signature header, and a main header
+    /// holding only the provides tags (PROVIDENAME 1047, PROVIDEFLAGS 1112,
+    /// PROVIDEVERSION 1113).
+    fn minimal_rpm(provides: &[&str]) -> Vec<u8> {
+        let mut lead = vec![0xed, 0xab, 0xee, 0xdb, 3, 0, 0, 0, 0, 0];
+        lead.resize(96, 0);
+        let n = provides.len() as u32;
+        let flags: Vec<u8> = provides.iter().flat_map(|_| 0u32.to_be_bytes()).collect();
+        let names: Vec<u8> = provides
+            .iter()
+            .flat_map(|p| p.bytes().chain(std::iter::once(0)))
+            .collect();
+        let versions: Vec<u8> = provides.iter().map(|_| 0u8).collect();
+        let mut out = lead;
+        out.extend(header_block(&[]));
+        // PROVIDENAME's data goes last, so its final NUL is the last byte of the store.
+        out.extend(header_block(&[
+            (1112, 4, n, flags),
+            (1113, 8, n, versions),
+            (1047, 8, n, names),
+        ]));
+        out
+    }
+
+    const MAIN_HEADER: usize = 96 + 16;
+
+    fn targets(machines: &[&str], wildcard: bool) -> RpmTargets {
+        RpmTargets {
+            machines: machines.iter().map(|m| m.to_string()).collect(),
+            wildcard,
+        }
+    }
+
+    fn listed(machines: &[&str]) -> Vec<String> {
+        machines.iter().map(|m| m.to_string()).collect()
+    }
+
+    #[test]
+    fn rpm_targets_collects_the_avocado_target_provides_of_a_minimal_rpm() {
+        let rpm = minimal_rpm(&[
+            "acme-ext",
+            "avocado-target(qemux86-64)",
+            "avocado-target(imx93)",
+        ]);
+        assert_eq!(
+            rpm_targets(&rpm).unwrap(),
+            targets(&["qemux86-64", "imx93"], false)
+        );
+    }
+
+    #[test]
+    fn rpm_targets_flags_the_wildcard_provide() {
+        let rpm = minimal_rpm(&["acme-ext", "avocado-target(*)"]);
+        assert_eq!(rpm_targets(&rpm).unwrap(), targets(&[], true));
+    }
+
+    #[test]
+    fn rpm_targets_of_an_rpm_with_no_target_provide_is_empty() {
+        let rpm = minimal_rpm(&["acme-ext"]);
+        assert_eq!(rpm_targets(&rpm).unwrap(), targets(&[], false));
+    }
+
+    #[test]
+    fn rpm_targets_refuses_an_empty_machine_name() {
+        let rpm = minimal_rpm(&["avocado-target()"]);
+        assert!(rpm_targets(&rpm).is_err());
+    }
+
+    #[test]
+    fn rpm_targets_refuses_bad_lead_magic() {
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        rpm[0] = 0;
+        assert!(rpm_targets(&rpm).is_err());
+    }
+
+    #[test]
+    fn rpm_targets_refuses_bad_main_header_magic() {
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        rpm[MAIN_HEADER] = 0;
+        assert!(rpm_targets(&rpm).is_err());
+    }
+
+    #[test]
+    fn rpm_targets_refuses_every_truncation_of_the_header() {
+        let rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        for len in 0..rpm.len() {
+            assert!(
+                rpm_targets(&rpm[..len]).is_err(),
+                "a header cut at {len} of {} bytes was accepted",
+                rpm.len()
+            );
+        }
+    }
+
+    #[test]
+    fn rpm_targets_refuses_an_index_count_past_the_end() {
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        rpm[MAIN_HEADER + 8..MAIN_HEADER + 12].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+        assert!(rpm_targets(&rpm).is_err());
+    }
+
+    #[test]
+    fn rpm_targets_refuses_a_data_size_past_the_end() {
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        rpm[MAIN_HEADER + 12..MAIN_HEADER + 16].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+        assert!(rpm_targets(&rpm).is_err());
+    }
+
+    #[test]
+    fn rpm_targets_refuses_a_provide_offset_past_the_end() {
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        // The third index entry is PROVIDENAME; its offset is the third field.
+        let at = MAIN_HEADER + 16 + 2 * 16 + 8;
+        rpm[at..at + 4].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+        // Pins the caught-panic path: the crate returns no Err for this header.
+        let err = format!("{:#}", rpm_targets(&rpm).unwrap_err());
+        assert!(err.contains("malformed header offsets"), "{err}");
+    }
+
+    static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Parallel callers must leave the hook that was installed before them in place. Two
+    /// overlapping swaps used to leave the silent hook behind for the whole process.
+    #[test]
+    fn rpm_targets_restores_the_panic_hook_under_parallel_callers() {
+        use std::sync::atomic::Ordering;
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        let at = MAIN_HEADER + 16 + 2 * 16 + 8;
+        rpm[at..at + 4].copy_from_slice(&0x00ff_ffffu32.to_be_bytes());
+
+        let original = {
+            let _lock = PANIC_HOOK_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let original = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|info| {
+                if info.payload().downcast_ref::<&str>() == Some(&"hook-probe") {
+                    PROBES.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+            original
+        };
+
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..200 {
+                        assert!(rpm_targets(&rpm).is_err());
+                    }
+                });
+            }
+        });
+
+        // Probe under the lock: another test's parse may be mid-swap, with the silent
+        // hook installed, until it releases it.
+        let (before, after) = {
+            let _lock = PANIC_HOOK_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = PROBES.load(Ordering::SeqCst);
+            let _ = std::panic::catch_unwind(|| panic!("hook-probe"));
+            let after = PROBES.load(Ordering::SeqCst);
+            std::panic::set_hook(original);
+            (before, after)
+        };
+        assert_eq!(
+            after,
+            before + 1,
+            "the hook installed before the parses was lost"
+        );
+    }
+
+    #[test]
+    fn rpm_targets_refuses_an_unterminated_provide_string() {
+        let mut rpm = minimal_rpm(&["avocado-target(imx93)"]);
+        // The store ends with the provide name's NUL; overwrite it.
+        let last = rpm.len() - 1;
+        assert_eq!(rpm[last], 0);
+        rpm[last] = b'x';
+        let err = format!("{:#}", rpm_targets(&rpm).unwrap_err());
+        assert!(err.contains("unterminated"), "{err}");
+    }
+
+    #[test]
+    fn target_check_accepts_the_same_machines_in_any_order_without_a_warning() {
+        let rpm = targets(&["a", "b"], false);
+        assert_eq!(
+            check_targets_match_rpm(&listed(&["b", "a"]), &rpm).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn target_check_accepts_a_wildcard_rpm_for_any_list() {
+        let rpm = targets(&[], true);
+        assert_eq!(
+            check_targets_match_rpm(&listed(&["a"]), &rpm).unwrap(),
+            None
+        );
+        assert_eq!(check_targets_match_rpm(&[], &rpm).unwrap(), None);
+    }
+
+    #[test]
+    fn target_check_leaves_an_rpm_with_no_target_provide_to_the_caller() {
+        // `execute` refuses it before this check runs.
+        assert_eq!(
+            check_targets_match_rpm(&listed(&["a"]), &targets(&[], false)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn target_check_warns_on_a_list_narrower_than_the_provides_naming_both() {
+        let warning = check_targets_match_rpm(&listed(&["a"]), &targets(&["a", "b"], false))
+            .unwrap()
+            .expect("a narrower list warns");
+        assert!(warning.contains("RPM provides [a, b]"), "{warning}");
+        assert!(warning.contains("--targets asked for [a]"), "{warning}");
+        assert!(warning.contains("narrower"), "{warning}");
+        assert!(
+            warning.contains("still routed to every machine the RPM provides"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn target_check_refuses_a_machine_the_rpm_lacks_naming_both() {
+        let err = check_targets_match_rpm(&listed(&["a", "c"]), &targets(&["a"], false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("RPM provides [a]"), "{err}");
+        assert!(err.contains("--targets asked for [a, c]"), "{err}");
+        assert!(err.contains("does not provide: c"), "{err}");
+    }
+
+    #[test]
+    fn target_check_refuses_an_unknown_machine_even_when_the_list_is_also_narrower() {
+        let err = check_targets_match_rpm(&listed(&["c"]), &targets(&["a", "b"], false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not provide: c"), "{err}");
+    }
+
+    #[test]
+    fn rpm_targets_takes_only_an_exact_star_as_the_wildcard() {
+        assert_eq!(
+            rpm_targets(&minimal_rpm(&["avocado-target(imx*)"])).unwrap(),
+            targets(&["imx*"], false)
+        );
+        assert_eq!(
+            rpm_targets(&minimal_rpm(&["avocado-target(*)"])).unwrap(),
+            targets(&[], true)
+        );
+    }
+
+    #[test]
+    fn nevra_takes_noarch_and_aarch64_with_an_r0_release() {
+        for arch in ["noarch", "aarch64"] {
+            let name = format!("acme-ext-1.0.0-r0.{arch}.rpm");
+            assert_eq!(
+                parse_nevra(Path::new(&name)).unwrap(),
+                (
+                    "acme-ext".to_string(),
+                    "1.0.0".to_string(),
+                    "r0".to_string(),
+                    arch.to_string()
+                )
+            );
+        }
     }
 }

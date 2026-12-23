@@ -2,56 +2,218 @@ name: Test Suite (Reusable)
 
 on:
   workflow_call:
+    inputs:
+      run-coverage:
+        description: Run the production coverage job (about 38 minutes). Off until it is stable.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test Suite
+  fmt-clippy:
+    name: Format and clippy
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        rust: [stable]
-
+    timeout-minutes: 15
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: ${{ matrix.rust }}
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Install cmake
         run: sudo apt-get update && sudo apt-get install -y cmake
 
       - name: Cache dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ubuntu-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ubuntu-cargo-fmt-clippy-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ubuntu-cargo-
+            ubuntu-cargo-fmt-clippy-
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-      - name: Build
-        run: cargo build --verbose
+  test:
+    name: Test (stable, sandboxed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Debug builds parse the full CLI in the test threads' default 2 MiB
+      # stack; the clap tree is deep enough to overflow it.
+      RUST_MIN_STACK: 8388608
+      CI: true
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Run tests
-        # Debug builds parse the full CLI in the test threads' default 2 MiB
-        # stack; the clap tree is now deep enough to overflow it.
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y cmake createrepo-c swtpm tpm2-tools libtpm2-pkcs11-1
+
+      - name: Cache dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ubuntu-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ubuntu-cargo-test-
+
+      - name: Fetch and build (networked)
+        run: |
+          cargo fetch --locked
+          cargo build --locked --all-targets
+
+      - name: Sandbox egress probe
+        # The script probes 1.1.1.1:443 (must fail) and loopback (must work)
+        # before running its command. A runner whose namespace can route out
+        # fails here, before any test runs.
+        run: |
+          rc=0
+          scripts/test-sandbox.sh true >"$RUNNER_TEMP/probe.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/probe.log"
+          if [ "$rc" -ne 0 ]; then
+            if grep -q 'is reachable' "$RUNNER_TEMP/probe.log"; then
+              echo "::error::sandbox has network: the namespace can reach 1.1.1.1:443"
+            else
+              echo "::error::sandbox could not run (exit $rc): see log above"
+            fi
+            exit "$rc"
+          fi
+          echo "sandbox probe passed: no egress, loopback works"
+
+      - name: Run tests (offline, sandboxed)
+        run: scripts/test-sandbox.sh cargo test --locked --no-fail-fast --offline
+
+  coverage:
+    name: Production coverage
+    # Paused: the instrumented run takes about 38 minutes and fails on load-dependent
+    # tests, which holds every pull request. Pass run-coverage: true from a caller
+    # once the job is stable and fast enough to run on a pull request (run it by
+    # hand with scripts/coverage-production.sh meanwhile).
+    if: ${{ inputs.run-coverage }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUST_MIN_STACK: 8388608
+      CI: true
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-llvm-cov@0.9.4
+
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y cmake createrepo-c swtpm tpm2-tools libtpm2-pkcs11-1
+
+      - name: Cache dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ubuntu-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ubuntu-cargo-coverage-
+
+      - name: Fetch dependencies (networked)
+        run: cargo fetch --locked
+
+      # The parser that decides which lines count as production: a regression
+      # in it would otherwise read as a coverage figure, not as a failure.
+      - name: Self-test the coverage script
+        run: scripts/coverage-production.sh --self-test
+
+      - name: Production coverage against the floor
+        # Runs cargo llvm-cov inside the sandbox; CARGO_NET_OFFLINE is passed
+        # through so the instrumented build cannot reach the registry.
         env:
-          RUST_MIN_STACK: 8388608
-        run: cargo test --verbose
+          CARGO_NET_OFFLINE: "true"
+        run: scripts/coverage-production.sh
+
+      - name: Coverage exclusions
+        run: scripts/coverage-production.sh --check-exclusions
+
+  coverage-floor-ratchet:
+    name: Coverage floor ratchet
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Compare coverage-floor.txt with the base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          head_val=$(tr -d '[:space:]' < coverage-floor.txt)
+          if base_raw=$(git show "origin/${BASE_REF}:coverage-floor.txt" 2>/dev/null); then
+            base_val=$(printf '%s' "$base_raw" | tr -d '[:space:]')
+          else
+            base_val=0
+          fi
+          echo "base coverage floor: ${base_val}"
+          echo "head coverage floor: ${head_val}"
+          if ! awk -v h="$head_val" -v b="$base_val" 'BEGIN { exit !(h < b) }'; then
+            echo "coverage floor not lowered"
+            exit 0
+          fi
+          echo "::error::coverage-floor.txt lowered: ${base_val} -> ${head_val}"
+          exit 1
+
+  floor-compiler:
+    name: Check minimum Rust (1.100.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install minimum Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+
+      - name: Install cmake
+        run: sudo apt-get update && sudo apt-get install -y cmake
+
+      - name: Check all targets on the minimum compiler
+        run: cargo check --locked --all-targets

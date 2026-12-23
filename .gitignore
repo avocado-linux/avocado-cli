@@ -3,7 +3,8 @@
 **/*.rs.bk
 
 # Transient cross-compile config written by avocado-cli-compile.sh during `ext package`
-/.cargo/
+/.cargo/*
+!/.cargo/audit.toml
 
 # Cargo lock file (uncomment if this is a library)
 # Cargo.lock
@@ -42,6 +43,7 @@ Thumbs.db
 
 # Testing artifacts
 coverage/
+!tests/fixtures/coverage/
 *.profraw
 
 # Avocado state directories
@@ -63,3 +65,6 @@ docs/_build/
 __pycache__/
 *.pyc
 /target-install/
+
+# Profiling output (contains home-directory paths)
+/prof/

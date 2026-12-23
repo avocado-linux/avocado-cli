@@ -1,0 +1,72 @@
+[
+  {
+    "format": 1,
+    "components": [
+      {
+        "name": "ros-humble-rclcpp",
+        "version": "16.0.8",
+        "purl": "pkg:generic/ros-humble-rclcpp@16.0.8",
+        "license": "Apache-2.0",
+        "supplier": "Open Robotics",
+        "homepage": "https://github.com/ros2/rclcpp"
+      },
+      {
+        "name": "ros-humble-std-msgs",
+        "version": "4.2.4",
+        "purl": "pkg:generic/ros-humble-std-msgs@4.2.4",
+        "license": "Apache-2.0"
+      },
+      {
+        "name": "my-robot-bringup",
+        "version": "0.1.0",
+        "purl": "pkg:generic/my-robot-bringup@0.1.0"
+      }
+    ]
+  },
+  {
+    "format": 1,
+    "components": [
+      {
+        "name": "serde",
+        "version": "1.0.203",
+        "purl": "pkg:cargo/serde@1.0.203",
+        "license": "MIT OR Apache-2.0",
+        "homepage": "https://serde.rs"
+      },
+      {
+        "name": "tokio",
+        "version": "1.38.0",
+        "purl": "pkg:cargo/tokio@1.38.0",
+        "license": "MIT"
+      },
+      {
+        "name": "my-agent",
+        "version": "0.3.1",
+        "purl": "pkg:cargo/my-agent@0.3.1"
+      }
+    ]
+  },
+  {
+    "format": 1,
+    "components": [
+      {
+        "name": "numpy",
+        "version": "1.26.4",
+        "purl": "pkg:pypi/numpy@1.26.4",
+        "license": "BSD-3-Clause",
+        "homepage": "https://numpy.org"
+      },
+      {
+        "name": "requests",
+        "version": "2.32.3",
+        "purl": "pkg:pypi/requests@2.32.3",
+        "license": "Apache-2.0"
+      },
+      {
+        "name": "my-service",
+        "version": "2.0.0",
+        "purl": "pkg:pypi/my-service@2.0.0"
+      }
+    ]
+  }
+]

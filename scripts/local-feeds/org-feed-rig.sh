@@ -10,7 +10,7 @@
 # Skips cleanly when python's `cryptography` is unavailable, so the stdlib-only
 # rig (run.sh) stays runnable everywhere.
 set -uo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 HERE=$PWD
 ROOT=$(cd ../.. && pwd)
 AVOCADO=${AVOCADO:-$ROOT/target/debug/avocado}
@@ -28,11 +28,43 @@ ok()  { PASS=$((PASS+1)); echo "ok   $*"; }
 bad() { FAIL=$((FAIL+1)); echo "FAIL $*"; }
 die() { echo "error: $*" >&2; exit 1; }
 
+# The CLI pins every org feed to a snapshot, so a feed has to publish one: the
+# named repositories as they stood at snapshot 1, under snapshots/1/, and a
+# pointer naming it beside the target repository, where the server writes it.
+publish_snapshot() {
+  local root=$1 repo
+  shift
+  mkdir -p "$root/snapshots/1/target" "$root/target/$TARGET"
+  for repo in "$@"; do
+    cp -R "$root/target/$repo" "$root/snapshots/1/target/$repo"
+  done
+  printf '{"id": "1", "created": "2026-12-15T00:00:00Z"}\n' \
+    > "$root/target/$TARGET/snapshots-latest.json"
+}
+
+# The snapshot id repos.private is pinned to in the project's lock, or `none`.
+# A lock that cannot be read prints nothing, which no check here reads as `none`.
+pinned_snapshot() {
+  python3 -I -c '
+import json, sys
+lock = json.load(open(sys.argv[1]))
+pin = lock["targets"].get(sys.argv[2], {}).get("feed-snapshots", {}).get("private")
+print(pin["snapshot"] if pin else "none")
+' "$PROJ/avocado.lock" "$TARGET"
+}
+
 python3 -c 'import cryptography' 2>/dev/null \
-  || { echo "skipped: python3 `cryptography` is not installed (needed for ES256)"; exit 0; }
+  || { echo "skipped: python3 'cryptography' is not installed (needed for ES256)"; exit 0; }
 [[ -x $AVOCADO ]] || die "no avocado binary at $AVOCADO (cargo build first)"
 
-cleanup() { [[ -n ${EDGE_PID:-} ]] && kill "$EDGE_PID" 2>/dev/null; }
+# shellcheck disable=SC2329  # reached only through the EXIT trap below
+cleanup() {
+  [[ -n ${EDGE_PID:-} ]] && kill "$EDGE_PID" 2>/dev/null
+  [[ -n ${EDGE2_PID:-} ]] && kill "$EDGE2_PID" 2>/dev/null
+  [[ -n ${EDGE3_PID:-} ]] && kill "$EDGE3_PID" 2>/dev/null
+  [[ -n ${EDGE4_PID:-} ]] && kill "$EDGE4_PID" 2>/dev/null
+  return 0
+}
 trap cleanup EXIT
 
 rm -rf "$WORK"; mkdir -p "$WORK"
@@ -65,7 +97,12 @@ rpmbuild --quiet -bb --define "_topdir $WORK/rpmbuild" "$WORK/hello-private.spec
 cp "$WORK"/rpmbuild/RPMS/noarch/*.rpm "$REPODIR/"
 command -v createrepo_c >/dev/null || die "createrepo_c is required"
 createrepo_c --quiet "$REPODIR" || die "createrepo_c failed"
-ok "built hello-private 1.0 into a private feed with repodata"
+# The server always publishes `<name>-ext` next to the target repository and the
+# extension half is strict, so an empty one must exist or dnf fails on the 404.
+mkdir -p "$FEEDROOT/target/$TARGET-ext"
+createrepo_c --quiet "$FEEDROOT/target/$TARGET-ext" || die "createrepo_c failed (ext repo)"
+publish_snapshot "$FEEDROOT" "$TARGET" "$TARGET-ext"
+ok "built hello-private 1.0 into a private feed with repodata and a snapshot"
 
 # --- the stand-in Connect + edge ---------------------------------------------
 PORT=$(python3 -c "import socket;s=socket.socket();s.bind(('',0));print(s.getsockname()[1]);s.close()")
@@ -81,8 +118,11 @@ done
 BASE="http://127.0.0.1:$PORT"
 OBJ="private/$REL/orgs/$ORG/$BRANCH/target/$TARGET/repodata/repomd.xml"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/$OBJ")
-[[ $code == 401 ]] && ok "the feed challenges anonymous access (401)" \
-                   || bad "expected 401 from the feed, got $code"
+if [[ $code == 401 ]]; then
+  ok "the feed challenges anonymous access (401)"
+else
+  bad "expected 401 from the feed, got $code"
+fi
 
 # --- a project whose only feed is the private one -----------------------------
 PROJ=$WORK/project
@@ -121,7 +161,7 @@ export AVOCADO_CONNECT_TOKEN=$PAT
 export AVOCADO_CONNECT_URL=$BASE
 
 # --- the CLI resolves, mints, and hands dnf a working repo --------------------
-cd "$PROJ"
+cd "$PROJ" || die "cannot cd to $PROJ"
 # The SDK has to exist before any dnf passthrough: dnf dies on a missing rpmrc
 # inside the container before it makes a single HTTP request. This is the one
 # network step, and it pulls from the public feed, not the private one.
@@ -135,18 +175,57 @@ fi
 
 if "$AVOCADO" --no-tui sdk dnf --dnf-arg --nogpgcheck repoquery hello-private \
      > "$WORK/dnf.log" 2>&1; then
-  grep -q "hello-private" "$WORK/dnf.log" \
-    && ok "dnf resolved hello-private from the private feed" \
-    || bad "dnf ran but did not find hello-private (see $WORK/dnf.log)"
+  if grep -q "hello-private" "$WORK/dnf.log"; then
+    ok "dnf resolved hello-private from the private feed"
+  else
+    bad "dnf ran but did not find hello-private (see $WORK/dnf.log)"
+  fi
 else
   bad "the dnf passthrough failed (see $WORK/dnf.log)"
+fi
+
+# The extension half is strict, so dnf must have read the (empty) `-ext` repo.
+# Both halves come from the pinned snapshot, never from the channel head.
+CHAN="GET /private/$REL/orgs/$ORG/$BRANCH"
+if grep -qF "$CHAN/snapshots/1/target/$TARGET-ext/repodata/repomd.xml status=200" "$WORK/edge.log"; then
+  ok "dnf read the extension repository from the snapshot (snapshots/1/target/$TARGET-ext)"
+else
+  bad "no 200 for snapshots/1/target/$TARGET-ext/repodata/repomd.xml in the edge log"
+fi
+if grep -qF "$CHAN/snapshots/1/target/$TARGET/repodata/repomd.xml status=200" "$WORK/edge.log"; then
+  ok "dnf read the target repository from the snapshot (snapshots/1/target/$TARGET)"
+else
+  bad "no 200 for snapshots/1/target/$TARGET/repodata/repomd.xml in the edge log"
+fi
+if grep -qF "$CHAN/target/$TARGET/repodata/repomd.xml status=200" "$WORK/edge.log" \
+  || grep -qF "$CHAN/target/$TARGET-ext/repodata/repomd.xml status=200" "$WORK/edge.log"; then
+  bad "dnf read the channel head although the feed is pinned"
+else
+  ok "dnf never read the channel head"
+fi
+
+# The pin: recorded once, in the lock, from the pointer. Two invocations ran
+# (`sdk install`, then the passthrough) and only the first needed to ask.
+if [[ $(pinned_snapshot) == 1 ]]; then
+  ok "avocado.lock pins repos.private to snapshot 1"
+else
+  bad "avocado.lock has no feed-snapshots entry for repos.private (got '$(pinned_snapshot)')"
+fi
+POINTER_READS=$(grep -c "$CHAN/target/$TARGET/snapshots-latest.json status=200" "$WORK/edge.log" || true)
+if [[ ${POINTER_READS:-0} -eq 1 ]]; then
+  ok "the snapshot pointer was read once"
+else
+  bad "expected one read of snapshots-latest.json, got ${POINTER_READS:-0}"
 fi
 
 # --- the canonical document must record the org, never the token --------------
 DOC="$PROJ/.avocado/feeds/$TARGET.json"
 if [[ -f $DOC ]]; then
-  grep -q "connect:$ORG" "$DOC" && ok "canonical document records connect:$ORG" \
-                                || bad "canonical document has no org identity"
+  if grep -q "connect:$ORG" "$DOC"; then
+    ok "canonical document records connect:$ORG"
+  else
+    bad "canonical document has no org identity"
+  fi
   if grep -qE '"password"|eyJ[A-Za-z0-9_-]{10}' "$DOC"; then
     bad "canonical document contains a token — it must never be written down"
   else
@@ -163,14 +242,23 @@ fi
 # because every container run re-minted. A per-minute limit on the mint endpoint
 # would then refuse an ordinary build.
 MINTS=$(grep -c "POST /api/orgs/$ORG/feed-tokens status=200" "$WORK/edge.log" || true)
-[[ ${MINTS:-0} -eq 2 ]] && ok "one feed token per invocation ($MINTS mints for 2 invocations)" \
-                        || bad "expected 2 mints (one per invocation), got ${MINTS:-0}"
+if [[ ${MINTS:-0} -eq 2 ]]; then
+  ok "one feed token per invocation ($MINTS mints for 2 invocations)"
+else
+  bad "expected 2 mints (one per invocation), got ${MINTS:-0}"
+fi
 AUTHED=$(grep -c "GET /private/.* status=200" "$WORK/edge.log" || true)
-[[ ${AUTHED:-0} -ge 1 ]] && ok "authenticated feed reads succeeded ($AUTHED)" \
-                         || bad "no authenticated reads reached the feed"
+if [[ ${AUTHED:-0} -ge 1 ]]; then
+  ok "authenticated feed reads succeeded ($AUTHED)"
+else
+  bad "no authenticated reads reached the feed"
+fi
 UA=$(grep -oE "key=[0-9a-f]+" "$WORK/edge.log" | head -1)
-[[ -n $UA ]] && ok "requests carried the client identity ($UA)" \
-             || bad "no client identity in the feed's request log"
+if [[ -n $UA ]]; then
+  ok "requests carried the client identity ($UA)"
+else
+  bad "no client identity in the feed's request log"
+fi
 
 # The tier must be the one the mint issued, not a constant. edge.py is started
 # with --tier 3, so a hard-coded tier/1 fails here. Without this the tier in the
@@ -181,6 +269,151 @@ if grep -qE "GET /private/.* tier=3" "$WORK/edge.log"; then
   ok "feed requests carried the minted tier (saw: $TIERS)"
 else
   bad "feed requests did not carry the minted tier 3 (saw: $TIERS)"
+fi
+
+# --- an extension-only feed: the target repository is absent ------------------
+# The server always publishes `<name>-ext`, but a feed may have no target
+# packages, so the CLI marks only the target half skip_if_unavailable. dnf must
+# try target/$TARGET, take the 404, and still read target/$TARGET-ext. The SDK
+# image's dnf.conf defaults skip_if_unavailable to True, which would rescue a
+# target half the CLI forgot to mark, so the query overrides it to False: the
+# target half then survives only through its own repo file. A second
+# edge instance is needed because the edge strips the path through the branch, so
+# one instance cannot serve two roots. The SDK volume from above is reused; there
+# is no second `sdk install`.
+FEEDROOT2=$WORK/feed-ext
+mkdir -p "$FEEDROOT2/target/$TARGET-ext"
+cp "$WORK"/rpmbuild/RPMS/noarch/*.rpm "$FEEDROOT2/target/$TARGET-ext/"
+createrepo_c --quiet "$FEEDROOT2/target/$TARGET-ext" || die "createrepo_c failed (ext-only feed)"
+publish_snapshot "$FEEDROOT2" "$TARGET-ext"
+PORT2=$(python3 -c "import socket;s=socket.socket();s.bind(('',0));print(s.getsockname()[1]);s.close()")
+python3 "$HERE/edge.py" --dir "$FEEDROOT2" --port "$PORT2" --pat "$PAT" --org "$ORG" --tier 3 \
+  --window 60 --limit-anon 1000 --limit-tier 1:5000 --limit-tier 3:5000 > "$WORK/edge-ext.log" 2>&1 &
+EDGE2_PID=$!
+for _ in $(seq 1 40); do
+  curl -sf -o /dev/null "http://127.0.0.1:$PORT2/.well-known/jwks.json" && break
+  sleep 0.25
+done
+export AVOCADO_CONNECT_URL=http://127.0.0.1:$PORT2
+
+# A different feed is a different pin: the one recorded above names the first
+# edge's host, and a pin that no longer matches is refused. `unlock` drops it.
+if "$AVOCADO" --no-tui unlock --target "$TARGET" > "$WORK/unlock.log" 2>&1 && [[ $(pinned_snapshot) == none ]]; then
+  ok "unlock dropped the feed pin"
+else
+  bad "unlock left a feed pin behind (see $WORK/unlock.log)"
+fi
+
+if "$AVOCADO" --no-tui sdk dnf --dnf-arg --nogpgcheck \
+     --dnf-arg --setopt=skip_if_unavailable=False repoquery hello-private \
+     > "$WORK/dnf-ext.log" 2>&1; then
+  if grep -q "hello-private" "$WORK/dnf-ext.log"; then
+    ok "dnf found hello-private on an extension-only feed"
+  else
+    bad "dnf ran but did not find hello-private on the extension-only feed (see $WORK/dnf-ext.log)"
+  fi
+else
+  bad "the dnf passthrough failed on the extension-only feed (see $WORK/dnf-ext.log)"
+fi
+SUB="$CHAN/snapshots/1/target/$TARGET"
+if grep -qF "$SUB/repodata/repomd.xml status=404" "$WORK/edge-ext.log"; then
+  ok "the missing target repository was tried and skipped (404)"
+else
+  bad "no 404 for the target repository in the extension-only edge log"
+fi
+if grep -qF "$SUB-ext/repodata/repomd.xml status=200" "$WORK/edge-ext.log"; then
+  ok "the extension repository was read from the snapshot (200)"
+else
+  bad "no 200 for the extension repository in the extension-only edge log"
+fi
+if [[ $(pinned_snapshot) == 1 ]]; then
+  ok "an extension-only feed is pinned from its pointer"
+else
+  bad "no pin for the extension-only feed (got '$(pinned_snapshot)')"
+fi
+MINTS2=$(grep -c "POST /api/orgs/$ORG/feed-tokens status=200" "$WORK/edge-ext.log" || true)
+if [[ ${MINTS2:-0} -eq 1 ]]; then
+  ok "one feed token for the extension-only invocation"
+else
+  bad "expected 1 mint on the extension-only feed, got ${MINTS2:-0}"
+fi
+
+# --- a feed with no extension repository: the extension half is required -------
+# The image default (skip_if_unavailable=True) must not be able to rescue the
+# extension half, so this query carries no setopt override: dnf has to fail on
+# target/$TARGET-ext, and the failure has to name that repository.
+FEEDROOT3=$WORK/feed-noext
+mkdir -p "$FEEDROOT3/target/$TARGET"
+cp "$WORK"/rpmbuild/RPMS/noarch/*.rpm "$FEEDROOT3/target/$TARGET/"
+createrepo_c --quiet "$FEEDROOT3/target/$TARGET" || die "createrepo_c failed (no-ext feed)"
+publish_snapshot "$FEEDROOT3" "$TARGET"
+PORT3=$(python3 -c "import socket;s=socket.socket();s.bind(('',0));print(s.getsockname()[1]);s.close()")
+python3 "$HERE/edge.py" --dir "$FEEDROOT3" --port "$PORT3" --pat "$PAT" --org "$ORG" --tier 3 \
+  --window 60 --limit-anon 1000 --limit-tier 1:5000 --limit-tier 3:5000 > "$WORK/edge-noext.log" 2>&1 &
+EDGE3_PID=$!
+for _ in $(seq 1 40); do
+  curl -sf -o /dev/null "http://127.0.0.1:$PORT3/.well-known/jwks.json" && break
+  sleep 0.25
+done
+export AVOCADO_CONNECT_URL=http://127.0.0.1:$PORT3
+
+"$AVOCADO" --no-tui unlock --target "$TARGET" > "$WORK/unlock3.log" 2>&1 || bad "unlock failed (see $WORK/unlock3.log)"
+
+if "$AVOCADO" --no-tui sdk dnf --dnf-arg --nogpgcheck repoquery hello-private \
+     > "$WORK/dnf-noext.log" 2>&1; then
+  bad "dnf succeeded although the feed has no extension repository (see $WORK/dnf-noext.log)"
+else
+  ok "dnf failed when the extension repository is missing"
+fi
+if grep -q "Failed to download metadata for repo 'private-ext'" "$WORK/dnf-noext.log"; then
+  ok "dnf failed to download metadata for the extension repository"
+else
+  bad "dnf did not report a metadata failure for private-ext (see $WORK/dnf-noext.log)"
+fi
+if grep -qF "$SUB-ext/repodata/repomd.xml status=404" "$WORK/edge-noext.log"; then
+  ok "the missing extension repository was requested and answered 404"
+else
+  bad "no 404 for the extension repository in the no-extension edge log"
+fi
+
+# --- a channel with no snapshot pointer: there is no unpinned fallback --------
+FEEDROOT4=$WORK/feed-nopointer
+mkdir -p "$FEEDROOT4/target/$TARGET" "$FEEDROOT4/target/$TARGET-ext"
+cp "$WORK"/rpmbuild/RPMS/noarch/*.rpm "$FEEDROOT4/target/$TARGET/"
+createrepo_c --quiet "$FEEDROOT4/target/$TARGET" || die "createrepo_c failed (no-pointer feed)"
+createrepo_c --quiet "$FEEDROOT4/target/$TARGET-ext" || die "createrepo_c failed (no-pointer ext repo)"
+PORT4=$(python3 -c "import socket;s=socket.socket();s.bind(('',0));print(s.getsockname()[1]);s.close()")
+python3 "$HERE/edge.py" --dir "$FEEDROOT4" --port "$PORT4" --pat "$PAT" --org "$ORG" --tier 3 \
+  --window 60 --limit-anon 1000 --limit-tier 1:5000 --limit-tier 3:5000 > "$WORK/edge-nopointer.log" 2>&1 &
+EDGE4_PID=$!
+for _ in $(seq 1 40); do
+  curl -sf -o /dev/null "http://127.0.0.1:$PORT4/.well-known/jwks.json" && break
+  sleep 0.25
+done
+export AVOCADO_CONNECT_URL=http://127.0.0.1:$PORT4
+
+"$AVOCADO" --no-tui unlock --target "$TARGET" > "$WORK/unlock4.log" 2>&1 || bad "unlock failed (see $WORK/unlock4.log)"
+if "$AVOCADO" --no-tui sdk dnf --dnf-arg --nogpgcheck repoquery hello-private \
+     > "$WORK/dnf-nopointer.log" 2>&1; then
+  bad "the invocation succeeded although the channel serves no snapshot pointer (see $WORK/dnf-nopointer.log)"
+else
+  ok "the invocation failed when the channel serves no snapshot pointer"
+fi
+if grep -q "serves no snapshot pointer" "$WORK/dnf-nopointer.log"; then
+  ok "the error says the channel serves no snapshot pointer"
+else
+  bad "the output does not say the channel serves no snapshot pointer (see $WORK/dnf-nopointer.log)"
+fi
+if [[ $(pinned_snapshot) == none ]]; then
+  ok "no pin was recorded for a channel without a pointer"
+else
+  bad "a pin was recorded for a channel without a pointer"
+fi
+if grep -qF "$CHAN/target/$TARGET/snapshots-latest.json status=404" "$WORK/edge-nopointer.log" \
+  && ! grep -qF "repodata/repomd.xml status=200" "$WORK/edge-nopointer.log"; then
+  ok "the pointer was asked for and answered 404, and no repository was read"
+else
+  bad "the edge log does not show a 404 pointer and no repository read"
 fi
 
 echo

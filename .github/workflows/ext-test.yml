@@ -27,17 +27,20 @@ jobs:
   cli:
     name: Build the CLI under test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # Built once and shared, rather than per leg: this is a host tool that drives the
       # build, so it is identical for every (target, feed) combination below.
       # --locked matches avocado-cli-compile.sh -- fail on a stale Cargo.lock instead of
       # silently re-resolving.
       - name: cargo build --release
         run: cargo build --release --locked --bin avocado
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: avocado-cli-under-test
           path: target/release/avocado
@@ -48,6 +51,7 @@ jobs:
     needs: cli
     name: Build ${{ matrix.target }} @ ${{ matrix.distro-release }}/${{ matrix.distro-channel }}
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -65,12 +69,15 @@ jobs:
     env:
       AVOCADO_DISTRO_RELEASE: ${{ matrix.distro-release }}
       AVOCADO_DISTRO_CHANNEL: ${{ matrix.distro-channel }}
+      # Whether the Docker Hub login below can run. A flag, not the token itself, so
+      # the secret stays out of every other step's environment.
+      HAVE_DOCKERHUB_LOGIN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Into the runner temp dir, never the checkout: the checkout is the project root
       # that `package_files` globs walk, and `ext build` stages what it finds there.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: avocado-cli-under-test
           path: ${{ runner.temp }}/cli
@@ -93,6 +100,19 @@ jobs:
           fi
           echo "Program version (Cargo.toml): $v"
           echo "AVOCADO_EXT_VERSION=$v" >> "$GITHUB_ENV"
+
+      # `sdk install` pulls the SDK image from Docker Hub. Anonymous pulls from shared
+      # runner IPs hit Docker Hub's rate limit, which comes back as a 429 or as a
+      # misleading "incorrect username or password". A read-only token gets the
+      # higher authenticated limit. Fork PRs, and Dependabot PRs unless the same
+      # secrets are also set for Dependabot, receive no secrets: they skip the
+      # login and pull anonymously, as before.
+      - name: Log in to Docker Hub
+        if: env.HAVE_DOCKERHUB_LOGIN == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       # Explicit install sequence. -f is required: CI has no TTY to answer the dnf
       # y/n prompts. --no-tui streams plain sequential output into the job log, and

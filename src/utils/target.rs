@@ -219,18 +219,6 @@ pub fn validate_and_log_target(
     Ok(resolution.target)
 }
 
-/// Get target from configuration.
-///
-/// # Arguments
-/// * `config` - The configuration structure
-///
-/// # Returns
-/// Target from configuration or None
-#[allow(dead_code)]
-pub fn get_target_from_config(config: &Config) -> Option<String> {
-    config.get_target()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -20,6 +20,7 @@
 //! - Run tests
 //! - Clean up
 
+use serial_test::serial;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -144,8 +145,37 @@ fn tpm_pkcs11_available() -> bool {
     get_pkcs11_module_path(&DeviceType::Tpm).is_ok()
 }
 
+/// Decide whether a TPM-backed test may run. Returns true when swtpm and the
+/// TPM PKCS#11 library are present. A missing prerequisite panics, naming it,
+/// so a test never reports PASS without having run. The one way out is a
+/// developer setting AVOCADO_ALLOW_NO_SWTPM=1 locally, which prints a loud
+/// SKIPPED line and returns false; CI=true overrides that and always panics.
+fn require_tpm_prerequisites() -> bool {
+    let missing = if !SwtpmInstance::is_available() {
+        Some("swtpm is not on PATH (install: sudo apt install swtpm swtpm-tools)")
+    } else if !tpm_pkcs11_available() {
+        Some(
+            "the TPM PKCS#11 library is not installed (install: sudo apt install libtpm2-pkcs11-1)",
+        )
+    } else {
+        None
+    };
+    let Some(reason) = missing else {
+        return true;
+    };
+
+    let in_ci = env::var("CI").map(|v| v == "true").unwrap_or(false);
+    let opted_out = env::var("AVOCADO_ALLOW_NO_SWTPM")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if opted_out && !in_ci {
+        eprintln!("SKIPPED (AVOCADO_ALLOW_NO_SWTPM=1): {reason}");
+        return false;
+    }
+    panic!("TPM prerequisite missing: {reason}. Local developers without swtpm can set AVOCADO_ALLOW_NO_SWTPM=1 to skip; CI=true never skips.");
+}
+
 #[test]
-#[ignore] // Run with: cargo test --test pkcs11_integration_test -- --ignored
 fn test_pkcs11_uri_parsing() {
     use avocado_cli::utils::pkcs11_devices::parse_pkcs11_uri;
 
@@ -167,7 +197,6 @@ fn test_pkcs11_uri_parsing() {
 }
 
 #[test]
-#[ignore] // Run with: cargo test --test pkcs11_integration_test -- --ignored
 fn test_pkcs11_uri_building() {
     use avocado_cli::utils::pkcs11_devices::build_pkcs11_uri;
 
@@ -181,7 +210,6 @@ fn test_pkcs11_uri_building() {
 }
 
 #[test]
-#[ignore] // Run with: cargo test --test pkcs11_integration_test -- --ignored
 fn test_device_type_parsing() {
     use avocado_cli::utils::pkcs11_devices::DeviceType;
     use std::str::FromStr;
@@ -198,7 +226,6 @@ fn test_device_type_parsing() {
 }
 
 #[test]
-#[ignore] // Run with: cargo test --test pkcs11_integration_test -- --ignored
 fn test_auth_method_parsing() {
     use avocado_cli::utils::pkcs11_devices::Pkcs11AuthMethod;
     use std::str::FromStr;
@@ -222,30 +249,33 @@ fn test_auth_method_parsing() {
 }
 
 #[test]
-#[ignore] // Run with: cargo test --test pkcs11_integration_test -- --ignored
 fn test_keyid_generation() {
     use avocado_cli::utils::pkcs11_devices::generate_keyid_from_public_key;
 
     let test_key = b"test public key data";
     let keyid = generate_keyid_from_public_key(test_key);
 
-    assert!(keyid.starts_with("sha256-"));
-    assert_eq!(keyid.len(), 7 + 16); // "sha256-" + 16 hex chars
+    // The key ID is the full lowercase hex SHA-256 of the public key bytes
+    // (generate_keyid_from_public_key), with no prefix.
+    assert_eq!(
+        keyid,
+        "748f3737d98f66a92ca085e9732b6f1d319b6a6f8d06d662f2728f2cffc8f2a9"
+    );
 
     // Test determinism
     let keyid2 = generate_keyid_from_public_key(test_key);
     assert_eq!(keyid, keyid2);
 }
 
+// Every test that starts a TPM simulator is #[serial]: they share one port pair,
+// one state directory and the process-wide TPM2TOOLS_TCTI, so running two at
+// once makes the second swtpm fail to bind and the first test's Drop delete the
+// state the others are using.
 #[test]
+#[serial]
+#[ignore = "needs a provisioned tpm2-pkcs11 store (TPM2_PKCS11_STORE); CI has none, so these never ran on main either. Run with --ignored once the store is provisioned"]
 fn test_tpm_connection() {
-    if !SwtpmInstance::is_available() {
-        eprintln!("swtpm not available, skipping test. Install: sudo apt install swtpm");
-        return;
-    }
-
-    if !tpm_pkcs11_available() {
-        eprintln!("TPM PKCS#11 library not available, skipping test. Install: sudo apt install libtpm2-pkcs11-1");
+    if !require_tpm_prerequisites() {
         return;
     }
 
@@ -285,14 +315,10 @@ fn test_tpm_connection() {
 }
 
 #[test]
+#[serial]
+#[ignore = "needs a provisioned tpm2-pkcs11 store (TPM2_PKCS11_STORE); CI has none, so these never ran on main either. Run with --ignored once the store is provisioned"]
 fn test_tpm_key_generation() {
-    if !SwtpmInstance::is_available() {
-        eprintln!("swtpm not available, skipping test. Install: sudo apt install swtpm");
-        return;
-    }
-
-    if !tpm_pkcs11_available() {
-        eprintln!("TPM PKCS#11 library not available, skipping test. Install: sudo apt install libtpm2-pkcs11-1");
+    if !require_tpm_prerequisites() {
         return;
     }
 
@@ -320,9 +346,10 @@ fn test_tpm_key_generation() {
         !public_key_bytes.is_empty(),
         "Public key bytes should not be empty"
     );
+    assert_eq!(keyid.len(), 64, "KeyID should be a 64-char hex SHA-256");
     assert!(
-        keyid.starts_with("sha256-"),
-        "KeyID should start with sha256-"
+        keyid.chars().all(|c| c.is_ascii_hexdigit()),
+        "KeyID should be hex: {keyid}"
     );
     assert_eq!(algo_str, "ecdsa-p256", "Algorithm should be ecdsa-p256");
 
@@ -333,14 +360,10 @@ fn test_tpm_key_generation() {
 }
 
 #[test]
+#[serial]
+#[ignore = "needs a provisioned tpm2-pkcs11 store (TPM2_PKCS11_STORE); CI has none, so these never ran on main either. Run with --ignored once the store is provisioned"]
 fn test_tpm_signing() {
-    if !SwtpmInstance::is_available() {
-        eprintln!("swtpm not available, skipping test. Install: sudo apt install swtpm");
-        return;
-    }
-
-    if !tpm_pkcs11_available() {
-        eprintln!("TPM PKCS#11 library not available, skipping test. Install: sudo apt install libtpm2-pkcs11-1");
+    if !require_tpm_prerequisites() {
         return;
     }
 
@@ -382,7 +405,7 @@ fn test_tpm_signing() {
 
 /// Manual test instructions for hardware devices
 #[test]
-#[ignore]
+#[ignore = "prints manual hardware-testing instructions and asserts nothing"]
 fn test_manual_instructions() {
     println!("\n=== Manual Hardware Testing Instructions ===\n");
     println!("The automated tests use a software TPM (swtpm).");
@@ -403,14 +426,10 @@ fn test_manual_instructions() {
 }
 
 #[test]
+#[serial]
+#[ignore = "needs a provisioned tpm2-pkcs11 store (TPM2_PKCS11_STORE); CI has none, so these never ran on main either. Run with --ignored once the store is provisioned"]
 fn test_end_to_end_tpm_workflow() {
-    if !SwtpmInstance::is_available() {
-        eprintln!("swtpm not available, skipping test. Install: sudo apt install swtpm");
-        return;
-    }
-
-    if !tpm_pkcs11_available() {
-        eprintln!("TPM PKCS#11 library not available, skipping test. Install: sudo apt install libtpm2-pkcs11-1");
+    if !require_tpm_prerequisites() {
         return;
     }
 
@@ -479,14 +498,10 @@ fn test_end_to_end_tpm_workflow() {
 }
 
 #[test]
+#[serial]
+#[ignore = "needs a provisioned tpm2-pkcs11 store (TPM2_PKCS11_STORE); CI has none, so these never ran on main either. Run with --ignored once the store is provisioned"]
 fn test_tpm_key_registration_and_removal() {
-    if !SwtpmInstance::is_available() {
-        eprintln!("swtpm not available, skipping test. Install: sudo apt install swtpm");
-        return;
-    }
-
-    if !tpm_pkcs11_available() {
-        eprintln!("TPM PKCS#11 library not available, skipping test. Install: sudo apt install libtpm2-pkcs11-1");
+    if !require_tpm_prerequisites() {
         return;
     }
 

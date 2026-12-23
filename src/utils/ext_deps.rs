@@ -1032,7 +1032,7 @@ impl DependencyGraph {
 /// `runtimes.<name>.extensions` entries plus everything reached through
 /// `depends_on`.
 ///
-/// [`Config::get_runtime_extension_dependencies_detailed`] answers the
+/// `Config::get_runtime_extension_dependencies_detailed` answers the
 /// narrower question — the authored entries alone. That is the right input
 /// for ordering and for choosing which stamps to require, but it is the wrong
 /// answer to "is this extension part of the runtime?". `install` walks the

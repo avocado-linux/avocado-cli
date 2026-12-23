@@ -19,6 +19,13 @@
 //! - [`qemu`]    — assembles + spawns the `qemu-system-*` process.
 //! - [`boot_sync`] — boot handshake (qga `guest-sync` polling).
 //! - [`lifecycle`] — high-level `start` / `stop` / `status`.
+//!
+//! Nothing under this module writes to stdout: `ensure_routed_for_process`
+//! runs before the command dispatches, and that command may own stdout
+//! (`avocado sbom > sbom.json`). Use `print_warning_stderr` /
+//! `print_info_stderr`. The lint covers `println!`/`print!` only; the
+//! stdout-printing helpers (`print_warning`, `print_info`, ...) are not caught.
+#![deny(clippy::print_stdout)]
 
 pub mod boot_sync;
 pub mod channel;

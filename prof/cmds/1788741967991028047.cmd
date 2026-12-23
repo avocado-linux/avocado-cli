@@ -1,1 +1,0 @@
-/opt/_avocado/qemux86-64/includes/avocado-ext-sshd-dev/avocado.yaml

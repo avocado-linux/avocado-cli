@@ -1,11 +1,9 @@
 use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-mod commands;
-mod completion;
-mod utils;
+use avocado_cli::{commands, completion, utils};
 
 use utils::config::Config;
 
@@ -188,8 +186,8 @@ enum Commands {
     Init {
         /// Directory to initialize (defaults to current directory). When
         /// `--name` is also given, the project is created at
-        /// <directory>/<name>/ instead of being written directly into
-        /// <directory>.
+        /// `<directory>/<name>/` instead of being written directly into
+        /// `<directory>`.
         directory: Option<String>,
         /// Target architecture (e.g., "qemux86-64")
         #[arg(long)]
@@ -538,7 +536,7 @@ enum Commands {
         /// Target architecture
         #[arg(short, long)]
         target: Option<String>,
-        /// Device to deploy to as [user@]host[:port] (e.g. root@192.168.1.100:2222)
+        /// Device to deploy to as `[user@]host[:port]` (e.g. root@192.168.1.100:2222)
         #[arg(short = 'd', long = "device", required = true)]
         device: String,
         /// Additional arguments to pass to the container runtime
@@ -566,7 +564,7 @@ enum Commands {
         #[command(subcommand)]
         command: SigningKeysCommands,
     },
-    /// Operator-held recovery key for an encrypted /var (runtimes.<r>.var.recovery)
+    /// Operator-held recovery key for an encrypted /var (`runtimes.<r>.var.recovery`)
     #[command(name = "var-key")]
     VarKey {
         #[command(subcommand)]
@@ -735,8 +733,8 @@ enum ConnectCommands {
         #[arg(long)]
         profile: Option<String>,
         /// Output format (human prose or NDJSON event stream)
-        #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
-        output: crate::utils::output_format::OutputFormat,
+        #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
+        output: avocado_cli::utils::output_format::OutputFormat,
     },
     /// Remove connect configuration (connect section, connect-config extension, and device config overlay)
     Clean {
@@ -747,8 +745,8 @@ enum ConnectCommands {
         #[arg(short = 'C', long, default_value = "avocado.yaml")]
         config: String,
         /// Output format (human prose or single JSON object)
-        #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
-        output: crate::utils::output_format::OutputFormat,
+        #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
+        output: avocado_cli::utils::output_format::OutputFormat,
     },
     /// Manage organizations
     Orgs {
@@ -843,8 +841,8 @@ enum ConnectCommands {
         #[arg(long)]
         deploy_max_failures: Option<u32>,
         /// Output format (human prose or NDJSON event stream)
-        #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
-        output: crate::utils::output_format::OutputFormat,
+        #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
+        output: avocado_cli::utils::output_format::OutputFormat,
     },
     /// Deploy a runtime to a cohort
     Deploy {
@@ -884,8 +882,8 @@ enum ConnectCommands {
         #[arg(long)]
         profile: Option<String>,
         /// Output format (human prose or NDJSON event stream)
-        #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
-        output: crate::utils::output_format::OutputFormat,
+        #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
+        output: avocado_cli::utils::output_format::OutputFormat,
     },
     /// Retrieve the Connect server's TUF signing public key
     ServerKey {
@@ -1030,8 +1028,8 @@ enum ConnectOrgsCommands {
         #[arg(long)]
         profile: Option<String>,
         /// Output format (human prose or single JSON object)
-        #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
-        output: crate::utils::output_format::OutputFormat,
+        #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
+        output: avocado_cli::utils::output_format::OutputFormat,
     },
 }
 
@@ -1041,9 +1039,23 @@ enum ConnectExtCommands {
     Publish {
         /// Path to the extension RPM (from `avocado ext package`)
         rpm: String,
-        /// Organization ID (or set connect.org in avocado.yaml)
+        /// Organization ID (or set connect.org in avocado.yaml). With
+        /// --private-channel it is the organization whose channel is published
+        /// into, and must be its hyphenated UUID
         #[arg(long)]
         org: Option<String>,
+        /// Publish into the organization's private channel `orgs/<org>/<BRANCH>`
+        /// instead of the distro channel. The organization comes from --org or
+        /// connect.org; the release still comes from distro.release. Command
+        /// line only: no environment variable or avocado.yaml key sets it.
+        /// Needed, unless the channel already names `orgs/<org>/...`, when a
+        /// published machine resolves a distro.org. Checks requested machines
+        /// and the RPM's avocado-target provides. For all targets, checks the
+        /// default target, inherited distro.org and every target block that can
+        /// change it. An org under repos describes a read-only source and does
+        /// not affect this check.
+        #[arg(long, value_name = "BRANCH")]
+        private_channel: Option<String>,
         /// Extension name (default: parsed from the RPM filename)
         #[arg(long)]
         name: Option<String>,
@@ -1056,11 +1068,15 @@ enum ConnectExtCommands {
         /// Extension arch (default: parsed, else noarch)
         #[arg(long)]
         arch: Option<String>,
-        /// Override the target machines (comma-separated). Defaults to the project's
-        /// `supported_targets` from avocado.yaml; only pass this to override that.
+        /// Override the requested machines (comma-separated, default: supported_targets).
+        /// Ingest routes by the RPM's avocado-target provides, so this only records the
+        /// request: a list narrower than the provides warns and the package still goes to
+        /// every provided machine, a machine the RPM does not provide is refused, and an
+        /// RPM that provides avocado-target(*) is accepted for any list.
         #[arg(long)]
         targets: Option<String>,
-        /// Path to avocado.yaml configuration file
+        /// Path to avocado.yaml configuration file. A path given here must exist;
+        /// only the default avocado.yaml may be absent
         #[arg(short = 'C', long, default_value = "avocado.yaml")]
         config: String,
         /// Profile name (defaults to the active default profile)
@@ -1121,8 +1137,8 @@ enum ConnectProjectsCommands {
         #[arg(long)]
         profile: Option<String>,
         /// Output format (human prose or single JSON object)
-        #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
-        output: crate::utils::output_format::OutputFormat,
+        #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
+        output: avocado_cli::utils::output_format::OutputFormat,
     },
     /// Create a new project
     Create {
@@ -1142,8 +1158,8 @@ enum ConnectProjectsCommands {
         #[arg(long)]
         profile: Option<String>,
         /// Output format (human prose or single JSON object)
-        #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
-        output: crate::utils::output_format::OutputFormat,
+        #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
+        output: avocado_cli::utils::output_format::OutputFormat,
     },
     /// Delete a project
     Delete {
@@ -1360,8 +1376,8 @@ enum ConnectCohortsCommands {
         #[arg(long)]
         profile: Option<String>,
         /// Output format (human prose or single JSON object)
-        #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
-        output: crate::utils::output_format::OutputFormat,
+        #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
+        output: avocado_cli::utils::output_format::OutputFormat,
     },
     /// Create a new cohort
     Create {
@@ -1424,8 +1440,8 @@ enum ConnectRuntimesCommands {
         #[arg(long)]
         profile: Option<String>,
         /// Output format (human prose or single JSON object)
-        #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
-        output: crate::utils::output_format::OutputFormat,
+        #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
+        output: avocado_cli::utils::output_format::OutputFormat,
     },
 }
 
@@ -1545,7 +1561,7 @@ enum ConfigCommands {
 /// Arguments shared by `avocado login` and `avocado connect auth login`.
 #[derive(clap::Args)]
 struct LoginArgs {
-    /// API URL (defaults to https://connect.peridio.com or AVOCADO_CONNECT_URL env var)
+    /// API URL (defaults to <https://connect.peridio.com> or AVOCADO_CONNECT_URL env var)
     #[arg(long)]
     url: Option<String>,
     /// Profile name (defaults to "default")
@@ -2048,7 +2064,7 @@ enum RuntimeCommands {
         /// Target architecture
         #[arg(short, long)]
         target: Option<String>,
-        /// Device to deploy to as [user@]host[:port] (e.g. root@192.168.1.100:2222)
+        /// Device to deploy to as `[user@]host[:port]` (e.g. root@192.168.1.100:2222)
         #[arg(short = 'd', long = "device", required = true)]
         device: String,
         /// Additional arguments to pass to the container runtime
@@ -2122,7 +2138,27 @@ fn validate_runtime_required(config_path: &str, runtime: &str) -> Result<()> {
 fn resolve_runtime_at_path(config_path: &str, cli_runtime: Option<&str>) -> Result<String> {
     let config = Config::load(config_path)
         .with_context(|| format!("Failed to load config: {config_path}"))?;
-    crate::utils::runtime::validate_and_log_runtime(cli_runtime, &config)
+    avocado_cli::utils::runtime::validate_and_log_runtime(cli_runtime, &config)
+}
+/// Resolve the runtime an `ext` subcommand works against, or `None` for the
+/// legacy per-target layout.
+///
+/// A runtime the caller named, with `--runtime` or `AVOCADO_RUNTIME`, that
+/// cannot be resolved is an error: dropping it would run the command against
+/// the legacy layout and exit 0 for a mistyped name. With no runtime named, an
+/// unresolvable runtime (no `runtimes:` block, or several with no default)
+/// keeps the legacy `None`.
+fn resolve_ext_runtime(config_path: &str, cli_runtime: Option<&str>) -> Result<Option<String>> {
+    match resolve_runtime_at_path(config_path, cli_runtime) {
+        Ok(runtime) => Ok(Some(runtime)),
+        Err(e)
+            if cli_runtime.is_some()
+                || avocado_cli::utils::runtime::get_runtime_from_env().is_some() =>
+        {
+            Err(e)
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 /// Park the CLI `--target-board` value in the process-scoped interpolation
@@ -2132,7 +2168,7 @@ fn resolve_runtime_at_path(config_path: &str, cli_runtime: Option<&str>) -> Resu
 /// sites that compose config with a `None` board parameter (extension
 /// discovery, composed-config first pass), which the threaded parameter alone
 /// does not cover. The returned value only feeds the (now redundant) explicit
-/// threading; see [`crate::utils::interpolation::avocado`]'s override doc for
+/// threading; see [`avocado_cli::utils::interpolation::avocado`]'s override doc for
 /// the channel boundary. The dual role - mutate the global, pass the value
 /// through - is intentional so every dispatch arm routes its `--target-board`
 /// through one call.
@@ -2144,7 +2180,7 @@ fn resolve_runtime_at_path(config_path: &str, cli_runtime: Option<&str>) -> Resu
 /// Passing `None` clears any prior value, keeping resolution on the env/config
 /// chain.
 fn park_target_board(target_board: Option<String>) -> Option<String> {
-    crate::utils::interpolation::set_cli_target_board_override(target_board.clone());
+    avocado_cli::utils::interpolation::set_cli_target_board_override(target_board.clone());
     target_board
 }
 
@@ -2183,12 +2219,12 @@ fn run_with_json_lifecycle(
     action: &'static str,
     target: Option<&str>,
     runtime: Option<&str>,
-) -> Option<crate::utils::output_format::JsonOutputGuard> {
+) -> Option<avocado_cli::utils::output_format::JsonOutputGuard> {
     if !output.is_json() {
         return None;
     }
-    let guard = crate::utils::output_format::JsonOutputGuard::enable();
-    crate::utils::output_format::emit_json_event(&serde_json::json!({
+    let guard = avocado_cli::utils::output_format::JsonOutputGuard::enable();
+    avocado_cli::utils::output_format::emit_json_event(&serde_json::json!({
         "event": "start",
         "action": action,
         "target": target,
@@ -2201,7 +2237,7 @@ fn run_with_json_lifecycle(
 /// unchanged. Call before anything loads the config: the runtime is resolved
 /// from it first.
 fn park_env_flags(env_args: Option<Vec<String>>) -> Option<Vec<String>> {
-    crate::utils::interpolation::env::set_flag_overrides(
+    avocado_cli::utils::interpolation::env::set_flag_overrides(
         parse_env_vars(env_args.as_ref()).unwrap_or_default(),
     );
     env_args
@@ -2266,6 +2302,18 @@ fn attach_completers(mut cmd: clap::Command) -> clap::Command {
 
 fn cli_command_with_completers() -> clap::Command {
     attach_completers(Cli::command())
+}
+
+/// Whether `-C`/`--config` was typed on the `connect ext publish` command line, as
+/// opposed to the default `avocado.yaml` clap fills in. Only the parser knows: comparing
+/// the string to the default would read a hand-typed `-C avocado.yaml` as the default.
+fn publish_config_is_explicit(matches: &clap::ArgMatches) -> bool {
+    matches
+        .subcommand_matches("connect")
+        .and_then(|m| m.subcommand_matches("ext"))
+        .and_then(|m| m.subcommand_matches("publish"))
+        .and_then(|m| m.value_source("config"))
+        == Some(clap::parser::ValueSource::CommandLine)
 }
 
 fn needs_vm_routing(cmd: &Commands) -> bool {
@@ -2370,7 +2418,12 @@ async fn main() -> Result<()> {
     // immediately and we fall through to normal CLI dispatch.
     clap_complete::CompleteEnv::with_factory(cli_command_with_completers).complete();
 
-    let cli = Cli::parse();
+    // `Parser::parse` without discarding the matches: the value source of an option is only
+    // readable from them. `from_arg_matches` borrows them, where the `_mut` variant would
+    // take the values out and hide where each came from.
+    let matches = Cli::command().get_matches();
+    let cli =
+        Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.format(&mut Cli::command()).exit());
 
     // Set AVOCADO_NO_TUI env var so all should_use_tui() calls respect --no-tui
     if cli.no_tui {
@@ -2705,7 +2758,7 @@ async fn main() -> Result<()> {
             // ... --env K=V`, and the bundled avocado.yaml may read `{{ env.K }}`.
             let env = park_env_flags(env);
             if let Some(source) = bundle {
-                return crate::commands::provision_bundle::BundleProvision {
+                return avocado_cli::commands::provision_bundle::BundleProvision {
                     source,
                     profile: provision_profile.clone(),
                     env_vars: build_env_vars(provision_profile.as_ref(), env.as_ref()),
@@ -2721,7 +2774,7 @@ async fn main() -> Result<()> {
             // resolved target. Same `--config` / `--target` /
             // `--output` flags so callers stay uniform.
             if list {
-                let cmd = crate::commands::profiles::ProfilesListCommand {
+                let cmd = avocado_cli::commands::profiles::ProfilesListCommand {
                     config_path: config,
                     target: target.or(cli.target.clone()),
                     output,
@@ -2747,7 +2800,7 @@ async fn main() -> Result<()> {
             let config_path = config.clone();
             let target = target.or(cli.target);
             let provision_cmd =
-                ProvisionCommand::new(crate::commands::provision::ProvisionConfig {
+                ProvisionCommand::new(avocado_cli::commands::provision::ProvisionConfig {
                     runtime,
                     config_path: config,
                     verbose,
@@ -2767,7 +2820,7 @@ async fn main() -> Result<()> {
                 })
                 .with_pack(pack);
             if let Some(rubicon) = rubicon {
-                return crate::commands::provision_remote::RemoteProvision {
+                return avocado_cli::commands::provision_remote::RemoteProvision {
                     rubicon,
                     via,
                     vm,
@@ -2909,7 +2962,9 @@ async fn main() -> Result<()> {
                 target.or(cli.target),
                 container_args,
                 dnf_args,
-            );
+            )
+            .with_no_stamps(cli.no_stamps)
+            .with_sdk_arch(cli.sdk_arch.clone());
             sign_cmd.execute().await?;
             Ok(())
         }
@@ -3064,7 +3119,7 @@ async fn main() -> Result<()> {
                     resolve_runtime_at_path(&config, name.as_deref().or(runtime.as_deref()))?;
 
                 let mut provision_cmd = RuntimeProvisionCommand::new(
-                    crate::commands::runtime::provision::RuntimeProvisionConfig {
+                    avocado_cli::commands::runtime::provision::RuntimeProvisionConfig {
                         runtime_name: runtime,
                         config_path: config,
                         verbose,
@@ -3230,7 +3285,7 @@ async fn main() -> Result<()> {
                 // for any project with a sole runtime, including the implicit
                 // one. None for projects without runtimes keeps the per-target
                 // install.
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let install_cmd = ExtInstallCommand::new(
                     name.or(extension),
                     config,
@@ -3286,7 +3341,7 @@ async fn main() -> Result<()> {
                 // Resolve runtime when caller asked for it (or env / default
                 // runtime would resolve). Fall through to None for projects
                 // without runtimes so legacy per-target builds keep working.
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let build_cmd = ExtBuildCommand::new(
                     extension,
                     config,
@@ -3317,7 +3372,7 @@ async fn main() -> Result<()> {
                 let extension = name.or(extension).context(
                     "extension name is required (provide as positional or -e/--extension)",
                 )?;
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let checkout_cmd = ExtCheckoutCommand::new(
                     extension,
                     ext_path,
@@ -3359,7 +3414,7 @@ async fn main() -> Result<()> {
                 container_args,
                 dnf_args,
             } => {
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let dnf_cmd = ExtDnfCommand::new(
                     config,
                     extension,
@@ -3388,7 +3443,7 @@ async fn main() -> Result<()> {
                 let extension = name.or(extension).context(
                     "extension name is required (provide as positional or -e/--extension)",
                 )?;
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let clean_cmd = ExtCleanCommand::new(
                     extension,
                     config,
@@ -3417,7 +3472,7 @@ async fn main() -> Result<()> {
                 let extension = name.or(extension).context(
                     "extension name is required (provide as positional or -e/--extension)",
                 )?;
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let image_cmd = ExtImageCommand::new(
                     extension,
                     config,
@@ -3447,7 +3502,7 @@ async fn main() -> Result<()> {
                 let extension = name.or(extension).context(
                     "extension name is required (provide as positional or -e/--extension)",
                 )?;
-                let resolved_runtime = resolve_runtime_at_path(&config, runtime.as_deref()).ok();
+                let resolved_runtime = resolve_ext_runtime(&config, runtime.as_deref())?;
                 let package_cmd = ExtPackageCommand::new(
                     config,
                     extension,
@@ -3942,7 +3997,7 @@ async fn main() -> Result<()> {
                 Ok(())
             }
             HitlCommands::Status => {
-                let tool = crate::utils::container::SdkContainer::new().container_tool;
+                let tool = avocado_cli::utils::container::SdkContainer::new().container_tool;
                 commands::hitl::status(&tool)
             }
             HitlCommands::Stop {
@@ -3950,12 +4005,12 @@ async fn main() -> Result<()> {
                 target,
                 all,
             } => {
-                let tool = crate::utils::container::SdkContainer::new().container_tool;
+                let tool = avocado_cli::utils::container::SdkContainer::new().container_tool;
                 let identity = if all {
                     None
                 } else {
                     let config = Config::load(&config_path)?;
-                    let target = crate::utils::target::validate_and_log_target(
+                    let target = avocado_cli::utils::target::validate_and_log_target(
                         target.or(cli.target).as_deref(),
                         &config,
                     )?;
@@ -3968,9 +4023,9 @@ async fn main() -> Result<()> {
                 target,
                 follow,
             } => {
-                let tool = crate::utils::container::SdkContainer::new().container_tool;
+                let tool = avocado_cli::utils::container::SdkContainer::new().container_tool;
                 let config = Config::load(&config_path)?;
-                let target = crate::utils::target::validate_and_log_target(
+                let target = avocado_cli::utils::target::validate_and_log_target(
                     target.or(cli.target).as_deref(),
                     &config,
                 )?;
@@ -4158,7 +4213,7 @@ async fn main() -> Result<()> {
                         profile,
                     },
             } => {
-                crate::commands::connect::hub::BundleUploadCommand {
+                avocado_cli::commands::connect::hub::BundleUploadCommand {
                     file,
                     name,
                     org,
@@ -4169,7 +4224,7 @@ async fn main() -> Result<()> {
             }
             ConnectCommands::Provision(a) => {
                 let a = *a;
-                crate::commands::connect::hub::ProvisionJobCommand {
+                avocado_cli::commands::connect::hub::ProvisionJobCommand {
                     vm: a.vm,
                     rubicon: a.rubicon,
                     bundle: a.bundle,
@@ -4245,6 +4300,7 @@ async fn main() -> Result<()> {
                 ConnectExtCommands::Publish {
                     rpm,
                     org,
+                    private_channel,
                     name,
                     version,
                     release,
@@ -4258,7 +4314,9 @@ async fn main() -> Result<()> {
                 } => {
                     let cmd = commands::connect::ext::ExtPublishCommand {
                         config,
+                        config_explicit: publish_config_is_explicit(&matches),
                         org,
+                        private_channel,
                         profile,
                         rpm,
                         name,
@@ -4997,8 +5055,8 @@ enum ExtCommands {
         force: bool,
         /// Fail instead of updating avocado.lock: a declared extension with
         /// no lock entry, a pinned version that moved, or a pin that cannot
-        /// satisfy the current requirements. Never writes the lock. Use this
-        /// in CI.
+        /// satisfy the current requirements, or an `org:` feed with no pin in
+        /// the lock. Never writes the lock. Use this in CI.
         #[arg(long)]
         locked: bool,
         /// Extension name (deprecated, use positional argument)
@@ -5478,7 +5536,7 @@ enum VmCommands {
         /// Organization ID (default: the profile's org).
         #[arg(long)]
         org: Option<String>,
-        /// Name for the claim token / VM (default: vm-<hostname>).
+        /// Name for the claim token / VM (default: `vm-<hostname>`).
         #[arg(long)]
         name: Option<String>,
         /// Claim again even if the VM is already connected.
@@ -5552,8 +5610,8 @@ enum VmCommands {
         #[arg(short = 'y', long)]
         yes: bool,
         /// Output format (human prose or single JSON object).
-        #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
-        output: crate::utils::output_format::OutputFormat,
+        #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
+        output: avocado_cli::utils::output_format::OutputFormat,
     },
 }
 
@@ -5589,8 +5647,8 @@ struct RubiconArgs {
     #[arg(short = 'C', long, default_value = "avocado.yaml", global = true)]
     config: String,
     /// Where to look for boards (auto: this machine's VM, then Connect).
-    #[arg(long, value_enum, default_value_t = crate::commands::provision_remote::Via::Auto, global = true)]
-    via: crate::commands::provision_remote::Via,
+    #[arg(long, value_enum, default_value_t = avocado_cli::commands::provision_remote::Via::Auto, global = true)]
+    via: avocado_cli::commands::provision_remote::Via,
     /// Connect only: the VM, when several know a board.
     #[arg(long, global = true)]
     vm: Option<String>,
@@ -5746,8 +5804,8 @@ struct ProvisionRemoteArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub rubicon: Option<String>,
     /// With --rubicon: force the hub (auto: local VM first, then Connect).
-    #[arg(long, value_enum, default_value_t = crate::commands::provision_remote::Via::Auto, requires = "rubicon")]
-    pub via: crate::commands::provision_remote::Via,
+    #[arg(long, value_enum, default_value_t = avocado_cli::commands::provision_remote::Via::Auto, requires = "rubicon")]
+    pub via: avocado_cli::commands::provision_remote::Via,
     /// With --rubicon via Connect: the VM, when several know the board.
     #[arg(long, requires = "rubicon")]
     pub vm: Option<String>,
@@ -5797,8 +5855,8 @@ enum VmConfigCommands {
         /// Dotted key path, e.g. `network.dns` or `network.dns_search`.
         key: String,
         /// Output format (human plain text or JSON `{key, value}`).
-        #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
-        output: crate::utils::output_format::OutputFormat,
+        #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
+        output: avocado_cli::utils::output_format::OutputFormat,
     },
     /// Set a dotted key. Multiple values become a list (e.g.
     /// `vm config set network.dns 1.1.1.1 8.8.8.8`).
@@ -5818,8 +5876,8 @@ enum VmConfigCommands {
     /// Print the entire config (YAML by default, JSON with `--output json`).
     /// The same JSON shape is what avocado-desktop reads to render its UI.
     List {
-        #[arg(long, value_enum, default_value_t = crate::utils::output_format::OutputFormat::Human)]
-        output: crate::utils::output_format::OutputFormat,
+        #[arg(long, value_enum, default_value_t = avocado_cli::utils::output_format::OutputFormat::Human)]
+        output: avocado_cli::utils::output_format::OutputFormat,
     },
 }
 
@@ -5883,7 +5941,7 @@ enum HitlCommands {
     },
     /// Re-run the extension lifecycle on a device after rebuilding what it is served
     Sync {
-        /// Device as [user@]host, e.g. root@192.168.1.77
+        /// Device as `[user@]host`, e.g. root@192.168.1.77
         #[arg(short, long)]
         device: String,
     },
@@ -6265,6 +6323,236 @@ mod tests {
             .unwrap()
     }
 
+    /// Every leaf subcommand of the CLI as a path, skipping clap's auto `help`.
+    fn leaf_paths(cmd: &clap::Command, prefix: &[String], out: &mut Vec<Vec<String>>) {
+        for sub in cmd.get_subcommands() {
+            if sub.get_name() == "help" {
+                continue;
+            }
+            let mut path = prefix.to_vec();
+            path.push(sub.get_name().to_string());
+            if sub.has_subcommands() {
+                leaf_paths(sub, &path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Placeholder argv for the required arguments of `cmd` (ancestor
+    /// arguments are emitted by the caller right after the ancestor's name).
+    fn required_args(cmd: &clap::Command) -> Vec<String> {
+        let mut argv = Vec::new();
+        for arg in cmd.get_arguments().filter(|a| a.is_required_set()) {
+            let value = arg
+                .get_possible_values()
+                .first()
+                .map(|v| v.get_name().to_string())
+                .unwrap_or_else(|| "1".to_string());
+            if arg.is_positional() {
+                argv.push(value);
+                continue;
+            }
+            let flag = match (arg.get_long(), arg.get_short()) {
+                (Some(l), _) => format!("--{l}"),
+                (None, Some(s)) => format!("-{s}"),
+                (None, None) => continue,
+            };
+            argv.push(flag);
+            if arg.get_action().takes_values() {
+                argv.push(value);
+            }
+        }
+        argv
+    }
+
+    /// Parse a leaf path into its `Commands` value, supplying a placeholder
+    /// for every required argument along the path. Arguments that are only
+    /// conditionally required (`required_unless_present`, groups) are not
+    /// flagged by `is_required_set`, so clap's own "missing" report is
+    /// followed until the parse succeeds.
+    fn parse_leaf(root: &clap::Command, path: &[String]) -> Commands {
+        let mut argv = vec!["avocado".to_string()];
+        let mut cur = root;
+        for name in path {
+            argv.push(name.clone());
+            cur = cur.find_subcommand(name).expect("path is a real command");
+            argv.extend(required_args(cur));
+        }
+        for _ in 0..8 {
+            match Cli::try_parse_from(&argv) {
+                Ok(cli) => return cli.command,
+                Err(e) if e.kind() == clap::error::ErrorKind::MissingRequiredArgument => {
+                    let missing = e
+                        .get(clap::error::ContextKind::InvalidArg)
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    let before = argv.len();
+                    for item in missing.split(", ") {
+                        let mut words = item.split_whitespace();
+                        match words.next() {
+                            Some(first) if first.starts_with('-') => {
+                                argv.push(first.to_string());
+                                if words.next().is_some() {
+                                    argv.push("1".to_string());
+                                }
+                            }
+                            Some(_) => argv.push("1".to_string()),
+                            None => {}
+                        }
+                    }
+                    assert!(argv.len() > before, "cannot satisfy {argv:?}: {e}");
+                }
+                Err(e) => panic!("leaf {argv:?} should parse: {e}"),
+            }
+        }
+        panic!("leaf {argv:?} still missing required arguments");
+    }
+
+    /// Leaf subcommands that never start a container, so `needs_vm_routing`
+    /// is correctly false for them. A new leaf must be routed or listed here.
+    const NO_CONTAINER_COMMANDS: &[&[&str]] = &[
+        // `init` only scaffolds files from templates (init.rs has no engine call)
+        &["init"],
+        // `vm *` manages the avocado-vm itself; routing through the VM to manage the VM is circular (main() skips Vm)
+        &["vm", "start"],
+        &["vm", "stop"],
+        &["vm", "status"],
+        &["vm", "shell"],
+        &["vm", "logs"],
+        &["vm", "rebuild"],
+        &["vm", "reset"],
+        &["vm", "config", "get"],
+        &["vm", "config", "set"],
+        &["vm", "config", "unset"],
+        &["vm", "config", "list"],
+        &["vm", "connect"],
+        &["vm", "rubicon", "add"],
+        &["vm", "rubicon", "list"],
+        &["vm", "rubicon", "remove"],
+        &["vm", "service", "install"],
+        &["vm", "service", "uninstall"],
+        &["vm", "service", "status"],
+        &["vm", "supervise"],
+        &["vm", "update"],
+        // hub-only `rubicon` actions talk to a Rubicon hub over the network; routing could auto-start the VM for them
+        &["rubicon", "list"],
+        &["rubicon", "add"],
+        &["rubicon", "remove"],
+        &["rubicon", "label"],
+        &["rubicon", "claim"],
+        &["rubicon", "update"],
+        &["rubicon", "cancel"],
+        // `container dev status` only reads the session record written by `up`; see the exclusion note in needs_vm_routing
+        &["container", "dev", "status"],
+        // config inspection and validation read avocado.yaml, no SDK container
+        &["config", "show"],
+        &["config", "schema"],
+        &["config", "validate"],
+        // `feed index` indexes a local directory in-process
+        &["feed", "index"],
+        // self-update and shell completion run on the host
+        &["upgrade"],
+        &["completion"],
+        // signing-keys registry and var-key operate on the host keystore / config, no engine
+        &["signing-keys", "create"],
+        &["signing-keys", "import"],
+        &["signing-keys", "list"],
+        &["signing-keys", "remove"],
+        &["var-key", "enroll"],
+        &["var-key", "derive"],
+        // `unlock` edits the lock file on the host
+        &["unlock"],
+        // `login` and `connect *` other than `connect upload` are Connect API calls (hub.rs, auth.rs, keys, trust, ...), no engine; `connect provision` submits a job to a hub
+        &["login"],
+        &["connect", "auth", "login"],
+        &["connect", "auth", "logout"],
+        &["connect", "auth", "status"],
+        &["connect", "bundle", "upload"],
+        &["connect", "provision"],
+        &["connect", "init"],
+        &["connect", "clean"],
+        &["connect", "orgs", "list"],
+        &["connect", "ext", "publish"],
+        &["connect", "ext", "status"],
+        &["connect", "ext", "list"],
+        &["connect", "projects", "list"],
+        &["connect", "projects", "create"],
+        &["connect", "projects", "delete"],
+        &["connect", "devices", "list"],
+        &["connect", "devices", "create"],
+        &["connect", "devices", "delete"],
+        &["connect", "devices", "reclaim", "list"],
+        &["connect", "devices", "reclaim", "approve"],
+        &["connect", "devices", "reclaim", "deny"],
+        &["connect", "devices", "reclaim", "delete"],
+        &["connect", "cohorts", "list"],
+        &["connect", "cohorts", "create"],
+        &["connect", "cohorts", "delete"],
+        &["connect", "runtimes", "list"],
+        &["connect", "claim-tokens", "list"],
+        &["connect", "claim-tokens", "create"],
+        &["connect", "claim-tokens", "delete"],
+        &["connect", "deploy"],
+        &["connect", "server-key"],
+        &["connect", "keys", "register"],
+        &["connect", "keys", "approve"],
+        &["connect", "keys", "list"],
+        &["connect", "keys", "retire"],
+        &["connect", "trust", "status"],
+        &["connect", "trust", "promote-root"],
+        &["connect", "trust", "rotate-server-key"],
+    ];
+
+    #[test]
+    fn routing_every_leaf_subcommand_is_classified() {
+        let (leaf_count, problems) = on_big_stack(|| {
+            let root = Cli::command();
+            let mut leaves = Vec::new();
+            leaf_paths(&root, &[], &mut leaves);
+            let mut problems: Vec<String> = Vec::new();
+            for leaf in &leaves {
+                let routed = needs_vm_routing(&parse_leaf(&root, leaf));
+                let listed = NO_CONTAINER_COMMANDS
+                    .iter()
+                    .any(|p| p.iter().copied().eq(leaf.iter().map(String::as_str)));
+                let name = leaf.join(" ");
+                match (routed, listed) {
+                    (false, false) => problems.push(format!(
+                        "`{name}` is neither routed by needs_vm_routing nor in NO_CONTAINER_COMMANDS"
+                    )),
+                    (true, true) => problems.push(format!(
+                        "`{name}` is routed AND listed in NO_CONTAINER_COMMANDS"
+                    )),
+                    _ => {}
+                }
+            }
+            for entry in NO_CONTAINER_COMMANDS {
+                let real = leaves
+                    .iter()
+                    .any(|l| l.iter().map(String::as_str).eq(entry.iter().copied()));
+                if !real {
+                    problems.push(format!(
+                        "NO_CONTAINER_COMMANDS entry `{}` is not a real leaf subcommand (stale)",
+                        entry.join(" ")
+                    ));
+                }
+            }
+            (leaves.len(), problems)
+        });
+        assert!(leaf_count > 0, "no leaf subcommands found");
+        assert!(
+            problems.is_empty(),
+            "routing classification:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        on_big_stack(|| Cli::command().debug_assert());
+    }
+
     /// `--interactive` is the flag the desktop drives; it needs `--rubicon`.
     #[test]
     fn provision_interactive_needs_a_rubicon() {
@@ -6613,5 +6901,67 @@ mod tests {
         };
         assert!(!args("0"));
         assert!(args("1"));
+    }
+
+    /// The value source of `--private-channel` for a publish command line, or
+    /// None when the line does not parse.
+    fn private_channel_source(
+        extra: &'static [&'static str],
+    ) -> Option<Option<clap::parser::ValueSource>> {
+        use clap::CommandFactory;
+        on_big_stack(move || {
+            let mut argv = vec!["avocado", "connect", "ext", "publish", "x.rpm"];
+            argv.extend_from_slice(extra);
+            let matches = Cli::command().try_get_matches_from(argv).ok()?;
+            let publish = matches
+                .subcommand_matches("connect")?
+                .subcommand_matches("ext")?
+                .subcommand_matches("publish")?;
+            Some(publish.value_source("private_channel"))
+        })
+    }
+
+    #[test]
+    fn ext_publish_private_channel_comes_from_the_command_line_only() {
+        use clap::parser::ValueSource;
+        // clap's `env` feature is off, so an `env =` attribute would not even
+        // compile; what is left to pin is that there is no default either.
+        assert_eq!(
+            private_channel_source(&["--private-channel", "main"]),
+            Some(Some(ValueSource::CommandLine))
+        );
+        assert_eq!(private_channel_source(&[]), Some(None));
+        assert_eq!(private_channel_source(&["--private-channel"]), None);
+    }
+
+    /// What `publish_config_is_explicit` says for a full command line.
+    fn config_is_explicit(argv: Vec<&'static str>) -> bool {
+        use clap::CommandFactory;
+        on_big_stack(move || {
+            let matches = Cli::command().try_get_matches_from(argv).unwrap();
+            publish_config_is_explicit(&matches)
+        })
+    }
+
+    #[test]
+    fn ext_publish_config_is_explicit_only_when_typed() {
+        let publish = vec!["avocado", "connect", "ext", "publish", "x.rpm"];
+        let with = |extra: &[&'static str]| [publish.clone(), extra.to_vec()].concat();
+        // Every spelling is typed, and so is the default value typed by hand.
+        for extra in [
+            &["-C", "x.yaml"][..],
+            &["-Cx.yaml"],
+            &["--config", "x.yaml"],
+            &["--config=x.yaml"],
+            &["-C", "avocado.yaml"],
+        ] {
+            assert!(config_is_explicit(with(extra)), "{extra:?}");
+        }
+        // Omitted: clap fills in the default, which is not typed.
+        assert!(!config_is_explicit(publish.clone()));
+        // `-C` on another subcommand is not the publish command's.
+        assert!(!config_is_explicit(vec![
+            "avocado", "connect", "ext", "list", "-C", "x.yaml"
+        ]));
     }
 }

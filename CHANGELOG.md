@@ -8,26 +8,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **`source_date_epoch` also pins SDK package RPMs.** With the key set,
-  `avocado sdk package` exports `SOURCE_DATE_EPOCH` to the packaging step and
-  builds each RPM with its build time and file times fixed to that value, so the
-  same inputs produce the same RPM. Unset, SDK package RPMs keep their natural
-  times, as before. The schema description of `source_date_epoch` now says so.
-- **`distro.org` takes the whole distro from an organization's private feed.**
-  `distro: { release: 2026, channel: next, org: <org-id> }` points the SDK and
-  target repositories at `https://repos.peridio.com/private/<release>/orgs/<org>/<channel>`
-  (an explicit `distro.repo.url` still wins). The CLI mints one Connect feed
-  token per run, from your login or `AVOCADO_CONNECT_TOKEN`/`AVOCADO_CONNECT_URL`
-  in CI, and sends it to every distro repository: the SDK host and target
-  repositories, the rootfs, initramfs, runtime and extension sysroots, add-on
-  feeds, and the CLI's own snapshot and preflight requests. The token never
-  reaches dnf's command line, logs or the SDK volume: dnf reads it from private,
-  in-memory copies of the distro's repo files. Third-party `repos:` feeds never
-  get it, and under `distro.org` a `repos:` feed may not take a distro repo name
-  (`avocado-sdk`, `<target>-*`). Snapshot pinning works as on the public feed,
-  and the lock's `repo-snapshot` and the SBOM's feed provenance record the `org`. `AVOCADO_DISTRO_ORG`
-  overrides the key; an empty value clears it. Omit `org` for Avocado's
-  public feed, which is unchanged.
 - **A runtime can declare a post-update `health` block.** Under
   `runtimes.<name>.health`, `units`, `commands`, `network` (`none` or
   `default-route`), `settle_seconds` and `deadline_seconds` describe what a
@@ -48,7 +28,225 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   devices that were already nudged: activation reaches every device in the
   cohort at once.
 
+## [1.3.0] - 2026-12-18
+
+### Added
+- **The SBOM lists components an extension ships in
+  `usr/share/avocado/sbom.d`.** An install step can write one or more JSON
+  files (format 1) into that directory of the extension tree, each declaring
+  components with a name, a version and a non-RPM package URL, and
+  `avocado sbom` and `connect upload` report them as packages of the
+  extension's scope, marked with the file that declared them. Up to 16 files of
+  at most 512 KiB and at most 1,000 components are read per extension, and
+  `connect upload` warns when an image's SBOM lists more than 10,000 packages.
+  An invalid file, a file that is or
+  sits below a symbolic link, or a file beyond a limit is skipped with a
+  warning that names it, and the scan still completes. The format has no hash
+  member. See `docs/features/sbom-fragments.md`.
+- **The SBOM warns about an extension that builds content and reports
+  nothing.** When an extension of the configuration has a compile section or an
+  install script, is part of the scan, and its scope holds no RPM package and no
+  fragment component, the SBOM emits a warning that names the extension and the
+  content. A fragment with an empty `components` array records that the
+  extension has nothing to report and silences it. The warning changes neither
+  the document nor the exit status.
+
 ### Changed
+- **`connect ext publish` checks `--targets` against the RPM before any
+  request.** The feed routes a package by the `avocado-target(<machine>)`
+  provides in the RPM header, so `--targets` only records the request. The
+  publish now reads the header first and refuses a `--targets` that names a
+  machine the RPM does not provide, printing both lists. A `--targets` narrower
+  than the provides prints a warning naming both lists and publishes, since the
+  package is still routed to every provided machine. An RPM that provides
+  `avocado-target(*)` is accepted for any list and the output says it is a
+  wildcard; only that exact provide is the wildcard, so `avocado-target(imx*)`
+  is a literal machine name. A header that cannot be read (truncated, bad magic,
+  offsets past the end, an unterminated string) is refused, so a corrupt RPM is
+  no longer uploaded unread, and so is an RPM with no `avocado-target` provide,
+  which ingest rejects after the upload. A `supported_targets`-derived list is not checked;
+  only an explicit `--targets` is. A wildcard RPM with `--targets` prints a
+  warning and publishes as before.
+
+### Fixed
+- **A package extension declared with a release, such as `0.3.1-r0`, keeps
+  replaying the lock entry that holds it.** An `-rN` suffix in `avocado.yaml`
+  is read as a semver pre-release, which never matched a lock entry
+  `0.3.1-r0` or `0.3.1-r0.<arch>`, so an unchanged project was judged stale.
+  A declaration now also matches when it equals the locked version and release.
+  Versions such as `1.0.0-rc.1` keep their pre-release reading. When a
+  declaration still does not match, the `--locked` message names the form the
+  CLI requests and says to declare the version without the release, and that an
+  epoch in a declaration never matches the lock. Offline, an installed
+  extension whose declared version moved past the lock is still kept, and the
+  fetch now prints a warning saying the declared version was not applied.
+- **The lock now names a package whose name carries the kernel version.**
+  An extension, runtime, rootfs or initramfs package declared with
+  `{{ avocado.kernel.version }}` in its name was installed under the resolved
+  name but looked up in the installed-package query under the template. The
+  query split it into junk
+  tokens that match nothing, so the package got no entry in `avocado.lock`
+  while its siblings did. The query now uses the resolved name, so the lock
+  records such a package with its version and repo, and the removed-package
+  check compares the resolved names, so the package is not read as removed on
+  the next run.
+- **`avocado install` picks up a changed `version:` of a package extension.**
+  The lock entry of a package extension decided the requested version even
+  after `avocado.yaml` declared a different one, so a bump from 0.3.1 to 0.3.2
+  kept installing 0.3.1 until the entry was deleted by hand, and `ext fetch`
+  skipped an installed extension whose lock entry was stale. Only an exact
+  version is re-resolved when the yaml changes: it now resolves from the feed
+  and the lock is re-recorded. A `*` or a glob such as `0.3.*` keeps following
+  the lock, as does a declaration the lock still matches, so a clean reinstall
+  gives the same lock. Offline mode keeps an installed extension as it is,
+  without refreshing the lock. Other extensions and the distro pin are
+  untouched. A pinned dependency the yaml now declares at another exact
+  version is no longer replayed from the lock. `ext fetch --locked` now refuses
+  a stale entry before it runs a transaction.
+- **`connect auth login` stops waiting when its link expires.** The browser
+  login used to wait forever after announcing a 5 minute expiry. It now exits
+  non-zero with "login expired after 5 minutes" once that passes. Logging in
+  with `--org` for an organization you are not in now sends the browser an
+  `org_not_member` error, so the login page can say why instead of showing a
+  generic failure.
+
+## [1.3.0-rc.1] - 2026-12-16
+
+### Added
+- **An `org:` feed is pinned in `avocado.lock`.** The first time a command uses
+  an `org:` feed, the CLI reads `snapshots-latest.json` from the feed's channel
+  (`<release>/orgs/<org>/<channel>/target/<target>/`) with the feed token and
+  records the snapshot under `feed-snapshots.<name>`: release, channel,
+  snapshot id, the feed URL, the snapshot's creation time and the org. Every
+  later run reads both repositories of the feed, `<name>` and `<name>-ext`, from
+  `snapshots/<id>` and not from the channel head, so a clean and a rebuild
+  install the same packages. The pin is kept apart from the distro's
+  `repo-snapshot`, so each one drifts, and is reported, on its own, and one pin
+  covers both repositories because they are published in one snapshot. A feed
+  scoped with `stages:` is pinned by the first command whose stage reads it, so
+  an `ext fetch` of a project whose org feed is `stages: [rootfs]` neither logs
+  in for it nor reads its pointer, and `ext fetch --locked` does not fail on
+  its missing pin.
+  `avocado update` and `avocado unlock` drop it, and the next install pins the
+  latest snapshot. The lock is written as version 9 only while it holds such a
+  pin, and as version 8 otherwise.
+- **An `org:` feed also reads the organization's extension repository.** A
+  `repos:` entry with `org: <org-id>` now resolves to two repositories under the
+  entry's release and channel: `<name>` at `target/<target>` and `<name>-ext`
+  at `target/<target>-ext`. Both carry the entry's `stages`, `targets` and
+  priority, and share the one feed token. The target repository is optional
+  (`skip_if_unavailable=1`): dnf skips it when the organization publishes only
+  extensions. The extension repository is required (`skip_if_unavailable=0`).
+  Both hold whatever default the SDK image's dnf.conf sets. A `repos:` entry
+  cannot define `<name>-ext` next to an `org:` feed `<name>`. An `org:` feed
+  name cannot end in `-target`, because its `-ext` half would match the
+  built-in `*-target-ext` glob, and with `distro.org` set it cannot equal the
+  target name. The lock still records one feed per `repos:` entry.
+  An extension that must come from the extension repository alone sets
+  `source.repo_name: <name>-ext`. A project with an `org:` feed rebuilds its
+  sysroots once after upgrading, because the resolved feed set the build is
+  keyed on gained a feed.
+- **`source_date_epoch` also pins SDK package RPMs.** With the key set,
+  `avocado sdk package` exports `SOURCE_DATE_EPOCH` to the packaging step and
+  builds each RPM with its build time and file times fixed to that value, so the
+  same inputs produce the same RPM. Unset, SDK package RPMs keep their natural
+  times, as before. The schema description of `source_date_epoch` now says so.
+- **`distro.org` takes the whole distro from an organization's private feed.**
+  `distro: { release: 2026, channel: next, org: <org-id> }` points the SDK and
+  target repositories at `https://repos.peridio.com/private/<release>/orgs/<org>/<channel>`
+  (an explicit `distro.repo.url` still wins). The CLI mints one Connect feed
+  token per run, from your login or `AVOCADO_CONNECT_TOKEN`/`AVOCADO_CONNECT_URL`
+  in CI, and sends it to every distro repository: the SDK host and target
+  repositories, the rootfs, initramfs, runtime and extension sysroots, add-on
+  feeds, and the CLI's own snapshot and preflight requests. The token never
+  reaches dnf's command line, logs or the SDK volume: dnf reads it from private,
+  in-memory copies of the distro's repo files. Third-party `repos:` feeds never
+  get it, and under `distro.org` a `repos:` feed may not take a distro repo name
+  (`avocado-sdk`, `<target>-*`). Snapshot pinning works as on the public feed,
+  and the lock's `repo-snapshot` and the SBOM's feed provenance record the `org`. `AVOCADO_DISTRO_ORG`
+  overrides the key; an empty value clears it. Omit `org` for Avocado's
+  public feed, which is unchanged.
+- **`avocado connect ext publish --private-channel <BRANCH>` publishes into an
+  organization's private channel.** It targets `orgs/<org>/<BRANCH>` of the
+  publish organization (`--org`, else `connect.org`, a lowercase hyphenated
+  UUID) and takes the release from `distro.release`.
+- **`avocado connect ext publish` resolves `distro.org` for each machine it
+  publishes.** The guard checks the requested machines (`--targets` or
+  `supported_targets`) and the RPM's `avocado-target(...)` provides, which
+  determine where Connect distributes the package. A narrower request cannot
+  hide a private machine. If the RPM declares a wildcard or no targets, or the
+  request covers all targets, the guard checks the default target, every
+  `distro.target-<machine>` block that can change the organization (including
+  overrides used by a templated `org`), and the base
+  `distro.org` inherited by machines without a block. A `supported_targets`
+  list containing `*`, including `[imx93, '*']`, sends `target_machines: []`.
+  The config is read once, so `-C /dev/stdin` works for multiple machines.
+  `AVOCADO_DISTRO_ORG` overrides every machine's organization. An empty
+  value clears it. An `org` in `repos` describes a feed the project reads
+  and does not affect publishing.
+
+### Changed
+- **An `org:` feed must have a snapshot to pin, and a pinned project needs this
+  CLI.** A channel that serves no snapshot pointer (404, or the 403 a CDN
+  answers for a missing object) now stops the install with an error that names
+  the feed, the channel and the pointer URL. There is no unpinned fallback:
+  publish a snapshot to the channel, or remove the feed from `avocado.yaml`. A
+  5xx is reported as an unavailable feed, with the feed, channel and status and
+  no advice to change the config. Changing a feed's `release:` or
+  `channel:` in `avocado.yaml` pins that feed again from the new channel's
+  pointer and prints `Re-pinned repos.<name>: ...` with the old and new
+  snapshot; other feeds' pins are untouched. The line also says package
+  versions stay locked, that `avocado update` drops every pin and that the next
+  install re-resolves them. It and the `Pinned` line go to stderr, show under
+  the progress display and stay quiet under `--output json`. A pin whose host
+  or org no longer matches the feed is an error that names the field, says
+  only a change of release or channel re-pins by itself, and says to run
+  `avocado update` and then `avocado install` (update drops every pin of the
+  target and re-resolves its packages; install pins the feed again).
+  The CLI will not read the snapshot pointer with `tls_verify: false`,
+  because it sends the feed token with that request, so an `org:` feed that sets
+  it cannot be pinned (a feed already pinned is read as before). A project that
+  holds a pin is written as lock version 9, which the released 1.2.0 refuses
+  with `Lock file version 9 is newer than supported version 8` on the commands
+  that load the lock: `install`, `build`, `fetch`, `update`, `unlock`,
+  `sdk install`, `rootfs install`, `ext install`, `runtime install` and
+  `runtime build`. Not every command loads it. 1.2.0's `sdk dnf` and `sdk run`
+  load the lock only to record the feed set, print that error as an info line
+  and carry on, reading the org feed from its live channel head, so a teammate
+  on 1.2.0 can run them against the head of a channel the project pins.
+  `sbom`, `ext list` and `runtime list` did not read the lock in the check. That
+  is not a regression, since 1.2.0 never pinned an org feed. A project that
+  pins an org feed should set `cli_requirement` to a release that has pinning,
+  so every older CLI stops at load. A project with no pin is still written as
+  version 8 and is read as before. A pin of a feed that leaves the
+  config is dropped, and so is the reason for version 9. `ext fetch --locked`
+  never records a pin: an `org:` feed with no pin in the lock is an error that
+  names the feed and says `avocado install` records one,
+  and the command asks the feed for nothing and writes nothing for it, and a
+  pin that no longer matches the feed is an error there instead of a re-pin. A
+  project with an `org:` feed rebuilds its sysroots once after upgrading,
+  because the feed's paths move into its snapshot. A project that builds more
+  than one target must scope each `org:` feed with `targets:`. An unscoped feed
+  applies to every target, and a channel has `target/<machine>-ext` and a
+  snapshot pointer only for the machines it was rendered for, so for any other
+  target dnf fails on the missing extension repository, or the install stops
+  because no pointer is served, with an error that names `targets:`. A pinned
+  project sees an extension published later only after the render that
+  publishes it moves the channel's pointer and `avocado update` is run.
+- **The runtime version is no longer stamped into the rootfs image's
+  `os-release`.** `avocado build` wrote `AVOCADO_RUNTIME_VERSION` into the
+  image, and the version changes on every build. A freshly built rootfs image
+  (a clean checkout or CI cache, `avocado clean`, or a changed rootfs input)
+  therefore differed from the last one even when the OS was the same, and so
+  did its OS bundle. avocadoctl compares the bundle hash, so a device took such
+  a runtime as a new OS, wrote the other slot and rebooted for an update that
+  only changed an extension. `AVOCADO_OS_BUILD_ID` and `AVOCADO_RUNTIME_NAME`
+  are still stamped, and `avocadoctl runtime list` still reports the active
+  runtime's version. The first update from an image built before this change
+  to one built after it still applies an OS bundle once, because the two
+  differ by that line.
+  An existing rootfs image is rebuilt once after upgrading, so a builder with
+  a warm cache and a clean one produce the same OS bundle.
 - **`--connect-sign` help and the local-deploy warning name a claimed device.**
   They said the flag is for a device that has received a Connect OTA update. A
   device claimed in Connect holds the Connect server key as its trust anchor
@@ -111,8 +309,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing so the field cannot be written. avocadoctl refuses to stream a
   runtime without that field, so until a release carries this change, a runtime
   built by an earlier CLI cannot stream to a device running that avocadoctl.
+- **`avocado connect ext publish` refuses a publish that would reach the public
+  feed from a project on a private feed.** With `distro.org` (or
+  `AVOCADO_DISTRO_ORG`) set, a script must add `--private-channel <branch>`, or
+  clear `distro.org` for a public publish.
+- **`avocado connect ext publish` fails on an `avocado.yaml` that exists but
+  cannot be loaded.** A missing default `avocado.yaml` is still fine (an
+  explicit `-C` path must exist, see below).
+- **An uppercase organization UUID in `distro.org` or an `org:` feed is
+  refused.** Write it in lowercase, the form publish uses in the feed path.
+- **`avocado connect ext publish` fails on a `-C` path that does not exist.**
+  An explicit `-C`/`--config` path that does not exist, a dangling symlink
+  included, used to read as an
+  absent config, so a typo hid a `distro.org` that lives only in that file and
+  the publish went to the public channel. It is now an error that names the
+  path. The default `avocado.yaml` may still be absent, so CI that publishes
+  with environment variables alone is unaffected. A job that passes `-C` to a
+  file present only on some runners drops `-C` or creates the file.
+- **`avocado connect ext publish` refuses machines that disagree on
+  `distro.org` and an empty `--targets`.** Package machines for different
+  organizations in separate RPMs. An empty variable in `--targets "$TARGETS"`
+  now fails. Omit the flag to use `supported_targets`. A config that loads for
+  the default target but not for a listed machine stops the publish, naming the
+  machine. A `supported_targets` that is an empty list or a string other than
+  `*`, and a `--targets` wildcard, name no machine and are errors too: all
+  targets is `supported_targets: '*'` or no key, which is also how a project
+  that lists machines publishes an all-targets package.
+- **Building the CLI from source needs Rust 1.100 or newer.** `rust-version` in
+  `Cargo.toml` is now 1.100. For SDK builds, check that your channel provides
+  `nativesdk-rust` 1.100 or newer. Cargo rejects older compilers before the
+  build starts. Released binaries are unaffected.
 
 ### Fixed
+- **`avocado connect ext publish` shows the server's reason for a 403.** A 403
+  whose body carries a `message` now prints it, with the `error` code beside it,
+  for example a tenant org publishing into a public channel. It used to say the
+  publish is "super-admin only for now" for every 403, which is wrong when the
+  user is a super-admin. A 403 with no usable body keeps the old text.
+- **`avocado upgrade` fails with a non-zero exit and says why.** A lookup,
+  download, checksum or apply failure now exits 1 with the cause. A release
+  with no pre-built binary for the target or no `.sha256` asset, or a tag that
+  does not exist, is an error too; it used to print a message and exit 0. The
+  archive's sha256 is checked against the published `.sha256` before the
+  executable is replaced, a rollback copy is kept and restored if the new
+  binary fails `--version`, and a stalled download times out.
+- **`ext ... --runtime` rejects an undefined runtime.** `avocado ext install`,
+  `build`, `checkout`, `dnf`, `clean`, `image` and `package` with `--runtime X`
+  exit non-zero naming `X` and the available runtimes, instead of silently
+  using the legacy layout.
+- **`avocado connect upload` refuses a deploy option without a cohort.**
+  `--deploy-name`, `--deploy-tag` or `--deploy-activate` without
+  `--deploy-cohort` is refused before any request: it exits non-zero and names
+  `--deploy-cohort`.
+- **`avocado sign` honors `--no-stamps` and `--sdk-arch`.** The shortcut now
+  forwards both flags like `avocado runtime sign`.
+- **`avocado load` refuses archive entries that escape the extraction root.**
+  Symlinked ancestors, `../` components and hardlinks that climb out fail with
+  the entry named, and symlinks are recreated instead of followed.
+- **SDK containers mount only the signing key a step uses.** The whole
+  signing-keys directory is no longer mounted; a signing step gets its own
+  key's files, read-only.
+- **A panicking scheduler task fails `build` and `install`.** The run exits
+  with an error instead of hanging.
 - **Signing out of the default Connect profile no longer leaves you signed
   out after signing in again.** `connect auth logout` of the default profile
   makes the first remaining profile by name the default, and says which
@@ -686,17 +944,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the check off until the lock is refreshed. A hook can still refuse one
   declaration after the early check, since the file lists kinds and not every
   restriction.
-- **SBOM extension scopes carry a stable image id.** (ENG-2199)
+- **SBOM extension scopes carry a stable image id.**
   `ext:<runtime>/<name>` scope elements carry the image id and sha256 from the
   runtime's build manifest, and `rootfs`/`initramfs` carry
   `os_build_id`/`initramfs_build_id` once `runtime var-image` has run.
 - `avocado config schema` prints the avocado.yaml JSON Schema this CLI uses.
-  (ENG-2775)
 - `avocado config validate` checks an avocado.yaml without building: YAML
   parse errors, every schema violation, and the loader's own checks are
   errors, and keys the CLI ignores are warnings. `-c -` reads stdin, and
   `--output json` prints `{ok, errors, warnings}`. It exits 1 when there are
-  errors. (ENG-2775)
+  errors.
 - `avocado connect upload --no-sbom` skips SBOM generation.
 - `avocado connect runtimes list` gains an `SBOM` column: `indexed`,
   `pending`, `failed` or `none`, and `?` against a server that does not report
@@ -729,7 +986,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **`avocado build` and `avocado deploy` now flag when a plain, locally-signed
-  deploy will be rejected.** (ENG-2802) In a Connect project with a signing key
+  deploy will be rejected.** In a Connect project with a signing key
   whose `server_key` differs from that key, `build` bakes a Level-2 anchor that
   trusts the Connect server key for update metadata, so a key-local `deploy` is
   rejected on the device; `build` now warns and points to `--connect-sign` or a
@@ -791,7 +1048,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hardlinks and special files as saved; before, every file came back owned by
   the user who ran `load`.
 - **A kernel `compile:` section reached through a top-level `kernel:`
-  reference is now marked active.** (ENG-2801) A runtime may set `kernel:` to a
+  reference is now marked active.** A runtime may set `kernel:` to a
   bare string that names an entry in the top-level `kernel:` map, a form the
   config schema blesses. `find_active_compile_sections` read only the inline
   `kernel.compile` mapping, so when `kernel:` was a string the section was never
@@ -802,7 +1059,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lookup `resolve_runtime_kernel` already uses. The inline mapping form and the
   `packages.<pkg>.compile` form are unchanged.
 - **Cold `avocado install` no longer fails under session-container reuse.**
-  (ENG-2806) #343 let main and ext steps share one per-shape session container.
+  #343 let main and ext steps share one per-shape session container.
   The cold SDK host-package install runs nativesdk post-install scriptlets whose
   `update-alternatives` calls leave the container's own `/usr/bin` coreutils
   symlinks dangling, so a later step that reuses the container fails its
@@ -812,7 +1069,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shared one; ext, runtime and build steps keep reuse. Setting
   `AVOCADO_NO_SESSION_CONTAINER=1` is no longer needed for a clean cold install.
 - **`avocado update` and `avocado fetch` now route through the avocado-vm.**
-  (ENG-2799) Both start a short-lived SDK container (`update` drops the install
+  Both start a short-lived SDK container (`update` drops the install
   stamps, `fetch` re-fetches repo metadata), but neither command was in the
   VM-routing set, so on macOS the container start went to the local Docker
   socket and failed. For `update` the snapshot pin still advanced and the
@@ -837,7 +1094,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ids. The query now uses `--dbpath /var/lib/rpm`, the same as the rootfs. Every
   initramfs build id changes once.
 - **`avocado build -r <rt>` works right after a plain `avocado install` on a
-  project with more than one runtime.** (ENG-2791) A plain `install`
+  project with more than one runtime.** A plain `install`
   populated only the per-target extension sysroot. In rc.5 a `build -r <rt>`
   for a project with two or more runtimes then built empty extension images;
   with the package database check above, it stopped on each package extension
@@ -1157,7 +1414,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `install` with nothing changed is a no-op instead of ~26 s of redundant
   transactions. (#260)
 - **`avocado sbom` now emits a `software_Sbom` per runtime and per extension,
-  not only one for the whole device.** (ENG-2219) Connect needs something
+  not only one for the whole device.** Connect needs something
   narrower than "everything on the device" to ingest, and each SBOM now says
   whether it describes what is running or what was built.
 
@@ -1800,7 +2057,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Whether a given document can be published is the operator's call, on a
   document they can read first.
 - **`avocado connect upload` attaches the uploaded runtime's own SBOM to the
-  create-runtime request.** (ENG-2219) The runtime-scoped slice of the same
+  create-runtime request.** The runtime-scoped slice of the same
   document is sent as `runtime.sbom` on `POST .../runtimes`; `RuntimeParams`
   carries no runtime name for a server to scope an unfiltered one by. Its root
   element is named for the runtime rather than the device, and a runtime that
@@ -1810,7 +2067,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Never allowed to fail the upload. Building it is best-effort: any error
   warns and the field is left off, so a server that does not read it yet
-  (ENG-2284) sees today's request unchanged. If the server refuses the call
+  sees today's request unchanged. If the server refuses the call
   in a way that means this body was refused, the upload retries once without
   it — gated on the status, via a new HTTP status error type, rather than on
   message text. That is `400` and `413`, not any 4xx: the likeliest refusal is
@@ -2098,6 +2355,8 @@ are made now, in the RC, precisely so 1.0.0 can commit to the contract above.
 - **`ext-paths.json`.** Extension path mounts are now derived from config; the
   sidecar file is no longer written or read.
 
+[1.3.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.3.0
+[1.3.0-rc.1]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.3.0-rc.1
 [1.2.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.2.0
 [1.1.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.1.0
 [1.0.0]: https://github.com/avocado-linux/avocado-cli/releases/tag/1.0.0

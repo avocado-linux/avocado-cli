@@ -999,7 +999,7 @@ impl SdkInstallCommand {
             // `sdk dnf` / `ext dnf` / `runtime dnf` are the interactive path.
             let yes = "-y";
             let dnf_args_str = if let Some(args) = &self.dnf_args {
-                format!(" {} ", args.join(" "))
+                format!(" {} ", crate::utils::shell::join_argv(args))
             } else {
                 String::new()
             };
@@ -2362,7 +2362,7 @@ fi
             // `sdk dnf` / `ext dnf` / `runtime dnf` are the interactive path.
             let yes = "-y";
             let dnf_args_str = if let Some(args) = &self.dnf_args {
-                format!(" {} ", args.join(" "))
+                format!(" {} ", crate::utils::shell::join_argv(args))
             } else {
                 String::new()
             };
@@ -2624,7 +2624,13 @@ fn target_sysroot_removals(
         .flat_map(|deps| deps.keys().cloned())
         .chain(std::iter::once(base_pkg.to_string()))
         .collect();
-    detect_sysroot_package_removals(&effective, &SysrootType::TargetSysroot, target, lock_file)
+    detect_sysroot_package_removals(
+        &effective,
+        &SysrootType::TargetSysroot,
+        target,
+        lock_file,
+        None,
+    )
 }
 
 #[cfg(test)]

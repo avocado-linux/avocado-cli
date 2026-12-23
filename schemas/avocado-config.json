@@ -589,7 +589,7 @@
         },
         "org": {
           "type": "string",
-          "description": "Peridio Connect organization whose private feed this is. The URL and credential come from the logged-in Connect profile, so 'username' and 'password' are not allowed with it."
+          "description": "Peridio Connect organization whose private feed this is. The URL and credential come from the logged-in Connect profile, so 'username' and 'password' are not allowed with it. An org feed also reads the extension repository of its channel as a second repository named '<name>-ext', so 'repos' cannot define that name. The feed is pinned in avocado.lock to the latest snapshot of its channel the first time it is used, and a channel that serves no snapshot pointer is refused. A channel has 'target/<machine>-ext' and a snapshot pointer only for the machines it was rendered for, and the extension repository is required, so a project that builds more than one target must scope each org feed to the targets its channel serves with 'targets'."
         },
         "path": {
           "type": "string",
@@ -624,7 +624,7 @@
         },
         "targets": {
           "$ref": "#/definitions/stringList",
-          "description": "Targets this feed applies to. Applies to every target when omitted."
+          "description": "Targets this feed applies to. Applies to every target when omitted. An 'org' feed that is not scoped here is read for every target, and its channel only serves the machines it was rendered for."
         },
         "stages": {
           "type": "array",
