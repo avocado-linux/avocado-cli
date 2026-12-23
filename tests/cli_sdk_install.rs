@@ -1466,3 +1466,155 @@ fn a_scoped_install_that_wipes_the_sysroot_reinstalls_every_runtimes_packages() 
     );
     assert!(run.script(TARGET_DEV).contains(WIPE));
 }
+
+// ---------------------------------------------------------------------------
+// --host-packages-only
+// ---------------------------------------------------------------------------
+
+/// `sdk install --host-packages-only`, with the setup and replies of `run_cli`.
+fn host_packages_only(yaml: &str, setup: impl FnOnce(&Path), replies: &[Reply]) -> Run {
+    run_cli(
+        &["sdk", "install", "--host-packages-only"],
+        yaml,
+        setup,
+        replies,
+    )
+}
+
+/// A lock whose only extension is a dependency that `avocado.yaml` never names.
+fn seed_implied_extension(project: &Path) {
+    seed_lock(
+        project,
+        json!({ "extensions": { "dep-ext": { "source": {
+            "type": "package",
+            "package": "dep-ext",
+            "version": "1.0.0-r0",
+            "implied": true
+        } } } }),
+    );
+}
+
+#[test]
+fn host_packages_only_installs_the_sdk_and_no_target_sysroot() {
+    let run = host_packages_only(&with_compile(), |_| {}, &[]);
+    assert_eq!(run.code(), Some(0), "{}", run.text());
+
+    let order = [
+        run.at(INIT),
+        run.at(SDK_TARGET),
+        run.at(BOOTSTRAP),
+        run.sdk_packages_call().0,
+    ];
+    assert!(
+        order.windows(2).all(|w| w[0] < w[1]),
+        "phase order, by container call index: {order:?}"
+    );
+    for needle in [KERNEL_QUERY, ROOTFS_INSTALL, INITRAMFS_INSTALL, TARGET_DEV] {
+        assert!(!run.ran(needle), "`{needle}` ran:\n{}", run.text());
+    }
+    assert_eq!(
+        run.installs(),
+        [
+            vec![format!("avocado-sdk-{TARGET}")],
+            vec!["avocado-sdk-bootstrap".to_string()],
+            vec![
+                "avocado-sdk-toolchain".to_string(),
+                "seam-probe-pkg".to_string()
+            ],
+        ]
+    );
+}
+
+#[test]
+fn host_packages_only_left_out_installs_every_sysroot() {
+    let run = sdk_install(&with_compile());
+    assert_eq!(run.code(), Some(0), "{}", run.text());
+    run.sdk_packages_call();
+    for needle in [
+        INIT,
+        SDK_TARGET,
+        BOOTSTRAP,
+        KERNEL_QUERY,
+        ROOTFS_INSTALL,
+        INITRAMFS_INSTALL,
+        TARGET_DEV,
+    ] {
+        assert!(run.ran(needle), "`{needle}` did not run:\n{}", run.text());
+    }
+}
+
+#[test]
+fn host_packages_only_writes_no_stamp_and_no_lock() {
+    let run = host_packages_only(&with_compile(), |_| {}, &[]);
+    assert_eq!(run.code(), Some(0), "{}", run.text());
+    assert!(!run.ran("<< 'STAMP_EOF'"), "a stamp was written");
+    assert!(!run.has_lock(), "avocado.lock was written");
+}
+
+#[test]
+fn host_packages_only_downloads_no_extension_that_only_the_lock_names() {
+    let setup = |p: &Path| {
+        write_app_source(p);
+        seed_implied_extension(p);
+    };
+    let yaml = path_sourced_extension_project();
+
+    // Without the option the lock's dependency starts a download, so the
+    // fixture really offers one.
+    let full = run_cli(&["sdk", "install"], &yaml, setup, &[]);
+    assert!(
+        full.stdout().contains("Fetching 1 package extension(s)"),
+        "{}",
+        full.text()
+    );
+
+    let run = host_packages_only(&yaml, setup, &[]);
+    assert_eq!(run.code(), Some(0), "{}", run.text());
+    assert!(
+        !run.text().contains("package extension(s)"),
+        "{}",
+        run.text()
+    );
+    assert!(
+        !run.scripts().iter().any(|s| s.contains("dep-ext")),
+        "a container call names the lock's dependency"
+    );
+    assert!(
+        run.installs()
+            .iter()
+            .any(|p| p.contains(&"app-tool".to_string())),
+        "the path extension's sdk.packages still join the install: {:?}",
+        run.installs()
+    );
+}
+
+#[test]
+fn host_packages_only_fails_when_the_sdk_packages_fail() {
+    let run = host_packages_only(
+        &with_compile(),
+        |_| {},
+        &[fail(
+            "--disablerepo=${AVOCADO_TARGET}-target-ext",
+            "pkg boom\n",
+        )],
+    );
+    assert_eq!(run.code(), Some(1), "{}", run.text());
+    assert!(
+        run.stderr().contains("Failed to install SDK package(s)."),
+        "{}",
+        run.stderr()
+    );
+    assert!(!run.stdout().contains("Installed SDK dependencies."));
+}
+
+#[test]
+fn host_packages_only_is_not_in_the_help() {
+    let run = run_cli(&["sdk", "install", "--help"], &plain(), |_| {}, &[]);
+    assert_eq!(run.code(), Some(0), "{}", run.text());
+    assert!(run.stdout().contains("--dnf-arg"), "{}", run.stdout());
+    assert!(
+        !run.stdout().contains("host-packages-only"),
+        "{}",
+        run.stdout()
+    );
+}

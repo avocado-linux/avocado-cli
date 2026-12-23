@@ -62,6 +62,8 @@ pub struct SdkInstallCommand {
     pub dnf_args: Option<Vec<String>>,
     /// Disable stamp validation and writing
     pub no_stamps: bool,
+    /// Install only the SDK itself, for the replay of a carried bundle
+    pub host_packages_only: bool,
     /// Remote host to run on (format: user@host)
     pub runs_on: Option<String>,
     /// NFS port for remote execution
@@ -490,6 +492,7 @@ impl SdkInstallCommand {
             container_args,
             dnf_args,
             no_stamps: false,
+            host_packages_only: false,
             runs_on: None,
             nfs_port: None,
             sdk_arch: None,
@@ -508,6 +511,12 @@ impl SdkInstallCommand {
     /// Set the no_stamps flag
     pub fn with_no_stamps(mut self, no_stamps: bool) -> Self {
         self.no_stamps = no_stamps;
+        self
+    }
+
+    /// Install only the SDK: no kernel, no target sysroot, no stamp, no lock
+    pub fn with_host_packages_only(mut self, host_packages_only: bool) -> Self {
+        self.host_packages_only = host_packages_only;
         self
     }
 
@@ -752,6 +761,42 @@ impl SdkInstallCommand {
                 return Err(e);
             }
         };
+
+        if self.host_packages_only {
+            let result = self
+                .install_sdk_packages(
+                    &bootstrap.composed.config,
+                    &bootstrap.sdk_dependencies,
+                    &bootstrap.extension_sdk_dependencies,
+                    false, // only a build needs the overlay compile wrapper
+                    &mut bootstrap.lock_file.clone(),
+                    &bootstrap.all_sdk_package_names,
+                    &bootstrap.sdk_sysroot,
+                    container_image,
+                    &target,
+                    repo_url.as_deref(),
+                    repo_release.as_deref(),
+                    feeds.as_ref(),
+                    &container_helper,
+                    merged_container_args.as_ref(),
+                    runs_on_context.as_ref(),
+                )
+                .await;
+            if let Some(ref mut context) = runs_on_context {
+                if let Err(e) = context.teardown().await {
+                    print_error(
+                        &format!("Warning: Failed to cleanup remote resources: {e}"),
+                        OutputLevel::Normal,
+                    );
+                }
+            }
+            if result.is_ok() {
+                if let Some(ref guard) = tui_guard {
+                    guard.mark_success();
+                }
+            }
+            return result;
+        }
 
         // Resolve the kernel for the target-sysroot install and compute
         // off-kernel `--exclude` flags before the parallel phase. The
@@ -2173,12 +2218,18 @@ $DNF_SDK_HOST $DNF_NO_SCRIPTS \
 
         // Fetch remote extensions now that SDK repos are available
         // Only fetch extensions that are referenced by active runtimes
-        self.fetch_remote_extensions_in_sdk(
-            target,
-            merged_container_args,
-            initial_active_extensions,
-        )
-        .await?;
+        //
+        // Not for host packages only: that caller's configuration takes every
+        // extension from a path, and the fetch would also download each
+        // dependency that the lock recorded.
+        if !self.host_packages_only {
+            self.fetch_remote_extensions_in_sdk(
+                target,
+                merged_container_args,
+                initial_active_extensions,
+            )
+            .await?;
+        }
 
         // Reload composed config to include extension configs
         let composed = Config::load_composed_with_board(

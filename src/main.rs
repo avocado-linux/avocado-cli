@@ -1818,6 +1818,9 @@ enum SdkCommands {
         /// Additional arguments to pass to DNF commands
         #[arg(long = "dnf-arg", num_args = 1, allow_hyphen_values = true, action = clap::ArgAction::Append)]
         dnf_args: Option<Vec<String>>,
+        /// Install only the SDK, for the replay of a bundle that carries it
+        #[arg(long = "host-packages-only", hide = true)]
+        host_packages_only: bool,
     },
     /// Remove the SDK directory
     /// Clean the SDK or run clean scripts for specific compile sections
@@ -4033,6 +4036,7 @@ async fn main() -> Result<()> {
                 target_board,
                 container_args,
                 dnf_args,
+                host_packages_only,
             } => {
                 let mut install_cmd = SdkInstallCommand::new(
                     config,
@@ -4042,6 +4046,7 @@ async fn main() -> Result<()> {
                     dnf_args,
                 )
                 .with_no_stamps(cli.no_stamps)
+                .with_host_packages_only(host_packages_only)
                 .with_runs_on(cli.runs_on.clone(), cli.nfs_port)
                 .with_sdk_arch(cli.sdk_arch.clone())
                 .with_target_board(park_target_board(target_board));
