@@ -131,5 +131,5 @@ rpm = { version = "0.30.2", default-features = false, features = ["payload"] }
 # injected deterministically - a truncated real HTTP body just makes the server
 # wait for bytes that never arrive.
 tower = { version = "0.5", features = ["util"] }
-serial_test = "3.0"
+serial_test = "4.0"
 tough = { version = "0.22", default-features = false }
