@@ -178,9 +178,7 @@ impl ConnectUploadCommand {
     }
 
     async fn execute_inner(&self) -> Result<()> {
-        if self.deploy_max_failures == Some(0) {
-            anyhow::bail!("--deploy-max-failures must be at least 1");
-        }
+        super::deploy::check_max_failures("--deploy-max-failures", self.deploy_max_failures)?;
 
         // 0. Validate deploy-after-upload flags
         super::deploy::validate_deploy_flags(
@@ -1886,6 +1884,17 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("--deploy-max-failures"), "{msg}");
         assert!(!msg.contains("Not logged in"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn upload_max_failures_above_limit_fails_locally_naming_the_flag() {
+        let mut cmd = upload_command();
+        cmd.deploy_cohort = Some("c".into());
+        cmd.deploy_max_failures = Some(1_000_001);
+        let err = cmd.execute().await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--deploy-max-failures"), "{msg}");
+        assert!(msg.contains("between 1 and 1000000"), "{msg}");
     }
 
     #[tokio::test]

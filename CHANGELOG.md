@@ -23,11 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`--max-failures` halts a deployment after N device failures.**
   `avocado connect deploy --max-failures <N>` sends the threshold with the new
   deployment, and `avocado connect upload --deploy-max-failures <N>` does the
-  same for the deployment created after an upload. Both require a value of at
-  least 1 and refuse anything lower before any login or request. A halt stops
-  re-sends and offline devices from picking up the runtime, but it cannot recall
-  devices that were already nudged: activation reaches every device in the
-  cohort at once.
+  same for the deployment created after an upload. Both require a value from 1
+  to 1000000 and refuse anything else before any login, upload or request. A
+  halt stops re-sends and offline devices from picking up the runtime, but it
+  cannot recall devices that were already nudged: activation reaches every
+  device in the cohort at once.
 
 ## [1.3.0] - 2026-12-18
 

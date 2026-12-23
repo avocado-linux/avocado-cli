@@ -17,6 +17,17 @@ const PHASE_RESOLVE: &str = "resolve";
 const PHASE_CREATE: &str = "create-deployment";
 const PHASE_ACTIVATE: &str = "activate";
 
+/// Largest failure threshold Connect accepts on a deployment.
+pub const MAX_FAILURES_LIMIT: u32 = 1_000_000;
+
+/// Refuse a threshold Connect would reject, before any login, upload or request.
+pub(crate) fn check_max_failures(flag: &str, value: Option<u32>) -> Result<()> {
+    if value.is_some_and(|n| !(1..=MAX_FAILURES_LIMIT).contains(&n)) {
+        anyhow::bail!("{flag} must be between 1 and {MAX_FAILURES_LIMIT}");
+    }
+    Ok(())
+}
+
 /// Run a phase, emitting `running` → `success`/`failed` (+ `step_error`) so the
 /// desktop strip tracks fleet-deploy progress like build/install.
 async fn run_phase<T>(name: &str, fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -50,9 +61,7 @@ pub struct ConnectDeployCommand {
 
 impl ConnectDeployCommand {
     pub async fn execute(&self) -> Result<()> {
-        if self.max_failures == Some(0) {
-            anyhow::bail!("--max-failures must be at least 1");
-        }
+        check_max_failures("--max-failures", self.max_failures)?;
         if self.output.is_json() {
             if self.runtime.is_none() {
                 anyhow::bail!("--runtime is required when using --output json");
@@ -501,6 +510,14 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("--max-failures"), "{msg}");
         assert!(!msg.contains("Not logged in"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn deploy_max_failures_above_limit_fails_locally_naming_the_flag() {
+        let err = deploy_cmd(Some(1_000_001)).execute().await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--max-failures"), "{msg}");
+        assert!(msg.contains("between 1 and 1000000"), "{msg}");
     }
 
     fn after_upload_body(max_failures: Option<u32>) -> serde_json::Value {
