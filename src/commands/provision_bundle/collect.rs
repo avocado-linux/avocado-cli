@@ -5,7 +5,8 @@ use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::{is_sha256, plain_name};
+use super::packages::{PackageFile, SdkPackages};
+use super::{hex_sha256, is_sha256, plain_name, sha256_file, tar_dir, BlobRef, LARGE_FILE};
 use crate::commands::rubicon::sh_quote;
 use crate::utils::config::ComposedConfig;
 use crate::utils::container::{RunConfig, SdkContainer};
@@ -161,6 +162,120 @@ pub async fn collect(run: CollectRun<'_>) -> Result<Collected> {
         release,
         trees: run.trees,
     })
+}
+
+/// Write the repository index of the collected packages.
+pub fn index(stage: &Path) -> Result<()> {
+    let rpms = stage.join("rpms");
+    for (_, path) in package_files(&rpms)? {
+        // The newest time becomes the revision of the index.
+        normalize(&path)?;
+    }
+    remove_dir(&rpms.join("repodata"))?;
+    crate::commands::feed::index::run(&rpms)
+}
+
+/// Write the indexed packages of `stage` as blobs: each large package alone,
+/// all others with the index in one archive. A signed address for every single
+/// package would make the hub command too large for Connect.
+pub fn split(stage: &Path, release: Option<String>, blobs: &Path) -> Result<SdkPackages> {
+    let arch = std::fs::read_to_string(stage.join("arch"))
+        .with_context(|| format!("read {}", stage.join("arch").display()))?;
+    let rpms = stage.join("rpms");
+    let archive = stage.join("archive");
+    remove_dir(&archive)?;
+    std::fs::create_dir_all(archive.join("repodata"))?;
+    // The archive records the mode, and the umask must not decide it.
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        archive.join("repodata"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )?;
+    std::fs::create_dir_all(blobs)?;
+
+    let mut list = String::new();
+    let mut files = Vec::new();
+    for (name, path) in package_files(&rpms)? {
+        let sha256 = sha256_file(&path)?;
+        list.push_str(&format!("{name} {sha256}\n"));
+        let size = path.metadata()?.len();
+        if size >= LARGE_FILE {
+            link_or_copy(&path, &blobs.join(&sha256))?;
+            files.push(PackageFile { name, sha256, size });
+        } else {
+            let dest = archive.join(&name);
+            link_or_copy(&path, &dest)?;
+            normalize(&dest)?;
+        }
+    }
+    let repodata = rpms.join("repodata");
+    for entry in
+        std::fs::read_dir(&repodata).with_context(|| format!("read {}", repodata.display()))?
+    {
+        let entry = entry?;
+        let dest = archive.join("repodata").join(entry.file_name());
+        link_or_copy(&entry.path(), &dest)?;
+        normalize(&dest)?;
+    }
+    let bytes = tar_dir(&archive)?;
+    let sha256 = hex_sha256(&bytes);
+    std::fs::write(blobs.join(&sha256), &bytes)?;
+    Ok(SdkPackages {
+        id: hex_sha256(list.as_bytes()),
+        arch: arch.trim().to_string(),
+        release,
+        files,
+        archive: BlobRef {
+            sha256,
+            size: bytes.len() as u64,
+        },
+    })
+}
+
+/// The packages in `dir` with their names, sorted by name.
+fn package_files(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "rpm") {
+            let name = path.file_name().and_then(|n| n.to_str());
+            let name = name.with_context(|| format!("{} is not UTF-8", path.display()))?;
+            found.insert(name.to_string(), path);
+        }
+    }
+    Ok(found)
+}
+
+/// Give a file the time 0 and the mode 0644, so that equal content packs to
+/// equal bytes.
+fn normalize(path: &Path) -> Result<()> {
+    let set = || {
+        #[cfg(unix)]
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+        // Windows sets a time only through a writable handle.
+        std::fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::UNIX_EPOCH)
+    };
+    set().with_context(|| format!("set the time and mode of {}", path.display()))
+}
+
+fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    // `to` can be a link to `from` already, and a copy onto itself empties it.
+    if !to.exists() && std::fs::hard_link(from, to).is_err() {
+        std::fs::copy(from, to).with_context(|| format!("copy {}", from.display()))?;
+    }
+    Ok(())
+}
+
+fn remove_dir(dir: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Compare the installed packages with the collected files. Each list has a

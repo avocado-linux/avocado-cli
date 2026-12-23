@@ -148,6 +148,22 @@ fn which_on_path(bin: &str, path: Option<&OsStr>) -> Option<PathBuf> {
     None
 }
 
+/// The index tool on `path`, or an error that says how to install it.
+pub(crate) fn find_tool(path: Option<&OsStr>) -> Result<PathBuf> {
+    let Some(tool) = which_on_path(TOOL, path) else {
+        bail!(
+            "{TOOL} not found in $PATH; install it (e.g. `pacman -S createrepo_c`, `apt install createrepo-c` or `dnf install createrepo_c`)"
+        );
+    };
+    Ok(tool)
+}
+
+/// Fail when [`run`] would not find its tool, for a caller that has long work
+/// to do before it indexes.
+pub fn require_tool() -> Result<()> {
+    find_tool(std::env::var_os("PATH").as_deref()).map(|_| ())
+}
+
 /// Core of `run` with PATH and the spawner injected. The directory and cycle
 /// checks come first so a bad path fails before the tool is resolved or
 /// anything is spawned. `spawn` returns whether the tool exited successfully.
@@ -173,11 +189,7 @@ where
             link.display()
         );
     }
-    let Some(tool) = which_on_path(TOOL, path) else {
-        bail!(
-            "{TOOL} not found in $PATH; install it (e.g. `pacman -S createrepo_c`, `apt install createrepo-c` or `dnf install createrepo_c`)"
-        );
-    };
+    let tool = find_tool(path)?;
     let argv = index_argv(dir, newest_rpm_mtime(dir));
     match spawn(&tool, &argv) {
         Ok(true) => Ok(()),

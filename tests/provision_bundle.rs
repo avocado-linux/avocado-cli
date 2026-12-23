@@ -5172,3 +5172,249 @@ fn collect_does_not_use_an_earlier_stage_when_the_script_fails() {
     .expect("a failed script is an error");
     assert_eq!(err, "Failed to collect the SDK packages for the bundle");
 }
+
+const LARGE: usize = pb::LARGE_FILE as usize;
+
+/// A stage as `collect` and `index` leave it: `large` packages of 1 MiB,
+/// `small` packages below that, and a repository index.
+fn split_stage(large: usize, small: usize) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = dir.path();
+    write(stage, "arch", "aarch64\n");
+    for n in 0..large {
+        let mut body = format!("large {n}").into_bytes();
+        body.resize(LARGE, 0);
+        write(stage, &format!("rpms/large{n}-1-r0.aarch64.rpm"), body);
+    }
+    for n in 0..small {
+        let name = format!("rpms/small{n}-1-r0.noarch.rpm");
+        write(stage, &name, format!("small {n}"));
+    }
+    write(stage, "rpms/repodata/repomd.xml", "<repomd/>");
+    write(stage, "rpms/repodata/primary.xml.gz", "primary");
+    dir
+}
+
+/// The set of `stage` and the names of the blobs that a pack of it writes.
+fn split(stage: &Path) -> (pb::packages::SdkPackages, Vec<String>) {
+    let blobs = tempfile::tempdir().unwrap();
+    let set = pb::collect::split(stage, None, blobs.path()).unwrap();
+    let names = files_under(blobs.path());
+    for name in &names {
+        let hash = pb::sha256_file(&blobs.path().join(name)).unwrap();
+        assert_eq!(&hash, name, "a blob is named after its content");
+    }
+    (set, names)
+}
+
+fn set_mode_and_time(path: &Path, mode: u32, secs: u64) {
+    use std::os::unix::fs::PermissionsExt;
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    fs::File::open(path).unwrap().set_modified(time).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn carried_split_of_480_packages_with_40_large_ones_gives_41_blobs() {
+    let stage = split_stage(40, 440);
+    let (set, blobs) = split(stage.path());
+    assert_eq!(blobs.len(), 41);
+    assert_eq!(set.files.len(), 40);
+    let mut listed: Vec<String> = set.files.iter().map(|f| f.sha256.clone()).collect();
+    listed.push(set.archive.sha256.clone());
+    listed.sort();
+    assert_eq!(listed, blobs, "the manifest names every blob");
+}
+
+#[test]
+fn carried_split_describes_the_set_for_the_manifest() {
+    let stage = split_stage(2, 1);
+    let blobs = tempfile::tempdir().unwrap();
+    let set = pb::collect::split(
+        stage.path(),
+        Some("2026/edge/snapshots/913".to_string()),
+        blobs.path(),
+    )
+    .unwrap();
+    assert_eq!(set.arch, "aarch64");
+    assert_eq!(set.release.as_deref(), Some("2026/edge/snapshots/913"));
+    let rpms = stage.path().join("rpms");
+    let sha = |name: &str| pb::sha256_file(&rpms.join(name)).unwrap();
+    let file = |name: &str| pb::packages::PackageFile {
+        name: name.to_string(),
+        sha256: sha(name),
+        size: pb::LARGE_FILE,
+    };
+    assert_eq!(
+        set.files,
+        [
+            file("large0-1-r0.aarch64.rpm"),
+            file("large1-1-r0.aarch64.rpm")
+        ]
+    );
+    assert_eq!(
+        set.archive.size,
+        fs::metadata(blobs.path().join(&set.archive.sha256))
+            .unwrap()
+            .len()
+    );
+    let lines: String = [
+        "large0-1-r0.aarch64.rpm",
+        "large1-1-r0.aarch64.rpm",
+        "small0-1-r0.noarch.rpm",
+    ]
+    .map(|name| format!("{name} {}\n", sha(name)))
+    .concat();
+    let list = tempfile::tempdir().unwrap();
+    write(list.path(), "list", lines);
+    assert_eq!(
+        set.id,
+        pb::sha256_file(&list.path().join("list")).unwrap(),
+        "the id covers the large and the small packages"
+    );
+    set.check("aarch64").unwrap();
+}
+
+#[test]
+fn carried_split_after_a_large_package_changes_adds_only_it_and_the_archive() {
+    let stage = split_stage(3, 5);
+    let (_, before) = split(stage.path());
+    let name = "large1-1-r0.aarch64.rpm";
+    write(stage.path(), &format!("rpms/{name}"), vec![7u8; LARGE + 1]);
+    // The index lists the digest of the package, so it changes with it.
+    write(
+        stage.path(),
+        "rpms/repodata/repomd.xml",
+        "<repomd>2</repomd>",
+    );
+    let (set, after) = split(stage.path());
+    let new: Vec<&String> = after.iter().filter(|b| !before.contains(b)).collect();
+    let package = &set.files.iter().find(|f| f.name == name).unwrap().sha256;
+    let mut expected = vec![package, &set.archive.sha256];
+    expected.sort();
+    assert_eq!(new, expected);
+}
+
+#[test]
+fn carried_split_of_the_same_files_with_other_times_and_modes_gives_the_same_blobs_and_id() {
+    use std::os::unix::fs::PermissionsExt;
+    let one = split_stage(2, 3);
+    let two = split_stage(2, 3);
+    let repodata = two.path().join("rpms/repodata");
+    for (dir, mode) in [(two.path().join("rpms"), 0o600), (repodata.clone(), 0o444)] {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                set_mode_and_time(&path, mode, 1_700_000_000);
+            }
+        }
+    }
+    fs::set_permissions(&repodata, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(split(one.path()), split(two.path()));
+    // A second pack of one stage finds what the first one left there.
+    assert_eq!(split(one.path()), split(two.path()));
+}
+
+#[test]
+fn carried_split_gives_another_id_when_a_small_package_changes() {
+    let stage = split_stage(1, 3);
+    let (before, _) = split(stage.path());
+    write(stage.path(), "rpms/small1-1-r0.noarch.rpm", "rebuilt");
+    let (after, _) = split(stage.path());
+    assert_ne!(before.id, after.id);
+    assert_eq!(before.files, after.files);
+}
+
+#[test]
+fn carried_split_archive_holds_the_index_and_every_small_package_and_no_large_one() {
+    let stage = split_stage(2, 2);
+    // One byte below the limit, and a file that an earlier pack left behind.
+    write(
+        stage.path(),
+        "rpms/under-1-r0.noarch.rpm",
+        vec![1u8; LARGE - 1],
+    );
+    write(stage.path(), "archive/old-1-r0.noarch.rpm", "old");
+    let blobs = tempfile::tempdir().unwrap();
+    let set = pb::collect::split(stage.path(), None, blobs.path()).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let blob = fs::File::open(blobs.path().join(&set.archive.sha256)).unwrap();
+    tar::Archive::new(flate2::read::GzDecoder::new(blob))
+        .unpack(out.path())
+        .unwrap();
+    assert_eq!(
+        files_under(out.path()),
+        [
+            "repodata/primary.xml.gz",
+            "repodata/repomd.xml",
+            "small0-1-r0.noarch.rpm",
+            "small1-1-r0.noarch.rpm",
+            "under-1-r0.noarch.rpm",
+        ]
+    );
+    assert_eq!(read(out.path(), "small1-1-r0.noarch.rpm"), "small 1");
+    assert_eq!(read(out.path(), "repodata/repomd.xml"), "<repomd/>");
+}
+
+#[test]
+fn carried_split_into_a_directory_that_has_the_blobs_keeps_them_and_the_packages_whole() {
+    let stage = split_stage(1, 1);
+    let blobs = tempfile::tempdir().unwrap();
+    let first = pb::collect::split(stage.path(), None, blobs.path()).unwrap();
+    let second = pb::collect::split(stage.path(), None, blobs.path()).unwrap();
+    assert_eq!(first, second);
+    let blob = blobs.path().join(&first.files[0].sha256);
+    assert_eq!(pb::sha256_file(&blob).unwrap(), first.files[0].sha256);
+}
+
+#[test]
+fn carried_split_index_sets_times_and_modes_and_replaces_the_old_index() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut scope = collect_scope(&[]);
+    // Like the real tool it takes the directory last. It fails when the old
+    // index is still there.
+    let bin = scope.path().join("index-bin");
+    write(
+        &bin,
+        "createrepo_c",
+        "#!/bin/sh\nset -e\nfor dir; do :; done\nmkdir \"$dir/repodata\"\n\
+         echo \"$*\" >\"$dir/repodata/argv\"\n",
+    );
+    set_mode_and_time(&bin.join("createrepo_c"), 0o755, 1);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    scope.set_env("PATH", &path);
+
+    let stage = split_stage(1, 1);
+    let rpms = stage.path().join("rpms");
+    let packages = ["large0-1-r0.aarch64.rpm", "small0-1-r0.noarch.rpm"];
+    for name in packages {
+        set_mode_and_time(&rpms.join(name), 0o600, 1_700_000_000);
+    }
+    pb::collect::index(stage.path()).unwrap();
+    for name in packages {
+        let meta = fs::metadata(rpms.join(name)).unwrap();
+        assert_eq!(meta.modified().unwrap(), std::time::UNIX_EPOCH, "{name}");
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o644, "{name}");
+    }
+    assert_eq!(files_under(&rpms.join("repodata")), ["argv"]);
+    assert_eq!(
+        read(&rpms, "repodata/argv").trim(),
+        format!(
+            "--error-exit-val --revision=0 --set-timestamp-to-revision {}",
+            rpms.display()
+        )
+    );
+}
+
+#[test]
+fn carried_split_without_the_index_tool_says_how_to_install_it() {
+    use avocado_cli::commands::feed::index::require_tool;
+    let mut scope = collect_scope(&[]);
+    let empty = tempfile::tempdir().unwrap();
+    scope.set_env("PATH", empty.path().to_str().unwrap());
+    assert_eq!(
+        require_tool().unwrap_err().to_string(),
+        "createrepo_c not found in $PATH; install it (e.g. `pacman -S createrepo_c`, \
+         `apt install createrepo-c` or `dnf install createrepo_c`)"
+    );
+}
