@@ -15,6 +15,8 @@ const REPO: &str = "avocado-bundle";
 const DIR: &str = "packages";
 /// The id of the set that the SDK was installed from, under `WORK_DIR`.
 const INSTALLED_ID: &str = "sdk-packages.id";
+/// Present while the SDK may hold packages of a set that is not recorded.
+const UNFINISHED: &str = "sdk-packages.unfinished";
 
 /// The format of a bundle with SDK packages. A CLI that does not know them
 /// would ignore the field and ask the feed, so it has to refuse the bundle.
@@ -99,21 +101,40 @@ impl SdkPackages {
     }
 }
 
-/// Take the id of the set that the SDK in this directory was installed from.
-/// The record is gone afterwards, so an install that fails leaves none, and
-/// the next carried replay starts from an empty SDK.
-pub fn take_installed_id(work: &Path) -> Result<Option<String>> {
-    let file = work.join(INSTALLED_ID);
-    // One that cannot be read says nothing about the SDK, like a missing one.
-    let id = std::fs::read_to_string(&file).ok();
-    removed(std::fs::remove_file(&file), &file)?;
-    Ok(id)
+/// What a replay finds in its directory before it installs the SDK.
+pub struct InstalledSet {
+    /// The set that the SDK holds, when the last replay installed one.
+    pub id: Option<String>,
+    /// The SDK may hold packages of a set, whole or in part.
+    pub any: bool,
 }
 
-/// Record that the SDK in this directory holds exactly the set `id`.
-pub fn record_installed_id(work: &Path, id: &str) -> Result<()> {
-    let file = work.join(INSTALLED_ID);
-    std::fs::write(&file, id).with_context(|| format!("write {}", file.display()))
+/// Take the record of the set that the SDK in this directory was installed
+/// from. Until [`finish_install`], the directory only says that packages of a
+/// set may be here, so a replay that fails leaves no id to trust, and the next
+/// one of either kind starts from an empty SDK.
+pub fn begin_install(work: &Path, carried: bool) -> Result<InstalledSet> {
+    let (file, unfinished) = (work.join(INSTALLED_ID), work.join(UNFINISHED));
+    // One that cannot be read says nothing about the set, only that one is here.
+    let id = std::fs::read_to_string(&file).ok();
+    let any = file.exists() || unfinished.exists();
+    if any || carried {
+        std::fs::write(&unfinished, "")
+            .with_context(|| format!("write {}", unfinished.display()))?;
+    }
+    removed(std::fs::remove_file(&file), &file)?;
+    Ok(InstalledSet { id, any })
+}
+
+/// Record what the SDK in this directory holds now: exactly the set `id`, or
+/// no carried package at all.
+pub fn finish_install(work: &Path, id: Option<&str>) -> Result<()> {
+    if let Some(id) = id {
+        let file = work.join(INSTALLED_ID);
+        std::fs::write(&file, id).with_context(|| format!("write {}", file.display()))?;
+    }
+    let unfinished = work.join(UNFINISHED);
+    removed(std::fs::remove_file(&unfinished), &unfinished)
 }
 
 /// Remove the package repository that an earlier carried replay left.

@@ -137,7 +137,9 @@ install, the pack can stop, and it names the packages:
 ### Replaying in a directory you also use by hand
 
 A replay records which package set it installed. When the next carried bundle
-has another set, the replay cleans the SDK first. Only replays keep this record.
+has another set, the replay cleans the SDK first. A bundle without packages also
+cleans an SDK that a carried set left, and then installs from the feed. Where no
+carried set was installed, it keeps the SDK. Only replays keep this record.
 If you run `avocado install` or another command that changes the SDK in a replay
 directory, run `avocado sdk clean` there before the next replay.
 

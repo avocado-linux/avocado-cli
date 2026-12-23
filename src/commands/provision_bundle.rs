@@ -1546,21 +1546,23 @@ impl BundleProvision {
                 .envs(sdk_install_env(&meta));
             cmd
         };
-        let installed = packages::take_installed_id(&work)?;
-        if let Some(set) = &meta.sdk_packages {
-            // dnf keeps an installed package of the same version even when the
-            // file differs, so only an empty SDK ends up with exactly this set.
-            if installed.as_deref() != Some(set.id.as_str())
-                && VolumeState::load_from_current_dir()?.is_some()
-            {
-                print_info(
-                    "The SDK in this directory is not from this bundle; removing it first",
-                    OutputLevel::Normal,
-                );
-                let st = sdk("clean").status().context("run avocado sdk clean")?;
-                if !st.success() {
-                    bail!("avocado sdk clean failed ({st})");
-                }
+        let set_id = meta.sdk_packages.as_ref().map(|set| set.id.as_str());
+        let installed = packages::begin_install(&work, set_id.is_some())?;
+        // dnf keeps an installed package of the same version even when the
+        // file differs, so only an empty SDK ends up with exactly this set, or
+        // with the feed's packages after a carried set.
+        let foreign = match set_id {
+            Some(_) => installed.id.as_deref() != set_id,
+            None => installed.any,
+        };
+        if foreign && VolumeState::load_from_current_dir()?.is_some() {
+            print_info(
+                "The SDK in this directory may hold packages that are not from this bundle; removing it first",
+                OutputLevel::Normal,
+            );
+            let st = sdk("clean").status().context("run avocado sdk clean")?;
+            if !st.success() {
+                bail!("avocado sdk clean failed ({st})");
             }
         }
         let st = sdk("install")
@@ -1570,9 +1572,7 @@ impl BundleProvision {
         if !st.success() {
             return Err(sdk_install_failure(st, &stubbed_feeds));
         }
-        if let Some(set) = &meta.sdk_packages {
-            packages::record_installed_id(&work, &set.id)?;
-        }
+        packages::finish_install(&work, set_id)?;
 
         // Re-load composed config: `sdk install` just fetched and merged in
         // any remote (non-`path:`) extensions under `includes/`, which the

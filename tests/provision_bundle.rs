@@ -4711,6 +4711,20 @@ fn carried_replay_leaves_an_ordinary_replay_with_its_feed_and_kernel_query() {
 
 const SDK_REMOVAL: &str = "rm -rf $AVOCADO_SDK_PREFIX ";
 const SET_ID_FILE: &str = ".avocado-bundle/sdk-packages.id";
+const REMOVAL_NOTE: &str =
+    "The SDK in this directory may hold packages that are not from this bundle; removing it first";
+const BROKEN_INSTALL: Rule = Rule {
+    needle: "avocado-sdk-toolchain",
+    exit: 1,
+    stdout: "",
+    stderr: "dnf broke\n",
+};
+const BROKEN_REMOVAL: Rule = Rule {
+    needle: SDK_REMOVAL,
+    exit: 1,
+    stdout: "",
+    stderr: "device busy\n",
+};
 
 /// Replay `bundle` in `cwd` and say what that did to the SDK, in the order of
 /// the container calls. Repeated steps count once, so `["clean", "install"]`
@@ -4760,10 +4774,7 @@ fn carried_set_that_differs_removes_the_sdk_before_it_installs() {
     let (out, steps) = sdk_steps(&p, cwd.path(), &carried_bundle(&second, &ARCHIVED));
     let said = succeeded(&out);
     assert_eq!(steps, ["clean", "install"], "{said}");
-    assert!(
-        said.contains("The SDK in this directory is not from this bundle; removing it first"),
-        "{said}"
-    );
+    assert!(said.contains(REMOVAL_NOTE), "{said}");
     assert_eq!(set_id_in(cwd.path()), Some(second));
 
     // The removal ran for the bundle's target, with the install's environment.
@@ -4818,15 +4829,7 @@ fn carried_set_after_a_failed_install_removes_the_sdk() {
     let cwd = replay_dir();
     succeeded(&sdk_steps(&p, cwd.path(), &bundle).0);
 
-    write_rules(
-        &p.engine,
-        &[Rule {
-            needle: "avocado-sdk-toolchain",
-            exit: 1,
-            stdout: "",
-            stderr: "dnf broke\n",
-        }],
-    );
+    write_rules(&p.engine, &[BROKEN_INSTALL]);
     let said = failed(&sdk_steps(&p, cwd.path(), &bundle).0);
     assert!(said.contains("avocado sdk install failed"), "{said}");
     assert_eq!(set_id_in(cwd.path()), None);
@@ -4845,15 +4848,7 @@ fn carried_set_stops_before_the_install_when_the_removal_fails() {
     let first = carried_bundle(&"1".repeat(64), &ARCHIVED);
     succeeded(&sdk_steps(&p, cwd.path(), &first).0);
 
-    write_rules(
-        &p.engine,
-        &[Rule {
-            needle: SDK_REMOVAL,
-            exit: 1,
-            stdout: "",
-            stderr: "device busy\n",
-        }],
-    );
+    write_rules(&p.engine, &[BROKEN_REMOVAL]);
     let second = carried_bundle(&"2".repeat(64), &ARCHIVED);
     let (out, steps) = sdk_steps(&p, cwd.path(), &second);
     let said = failed(&out);
@@ -4866,17 +4861,106 @@ fn carried_set_stops_before_the_install_when_the_removal_fails() {
 }
 
 #[test]
-fn carried_set_followed_by_an_ordinary_bundle_keeps_the_sdk_and_drops_the_packages() {
+fn carried_set_followed_by_an_ordinary_bundle_removes_the_sdk_and_the_packages() {
     let p = project("x: 1\n", &[]);
     let cwd = replay_dir();
     let carried = carried_bundle(&"1".repeat(64), &ARCHIVED);
+    let ordinary = new_bundle(&plain_project(), "");
     succeeded(&sdk_steps(&p, cwd.path(), &carried).0);
+    let (out, steps) = sdk_steps(&p, cwd.path(), &ordinary);
+    let said = succeeded(&out);
+    assert_eq!(steps, ["clean", "install"], "{said}");
+    assert!(said.contains(REMOVAL_NOTE), "{said}");
+    assert_eq!(set_id_in(cwd.path()), None);
+    assert!(!cwd.path().join(".avocado-bundle/packages").exists());
+
+    // The SDK is the feed's now, so the next ordinary replay keeps it.
+    let (out, steps) = sdk_steps(&p, cwd.path(), &ordinary);
+    let said = succeeded(&out);
+    assert_eq!(steps, ["install"], "{said}");
+}
+
+#[test]
+fn carried_set_then_a_failed_ordinary_install_leaves_the_next_replay_starting_clean() {
+    let id = "1".repeat(64);
+    let carried = carried_bundle(&id, &ARCHIVED);
+    let ordinary = new_bundle(&plain_project(), "");
+    for (next, recorded) in [(&ordinary, None), (&carried, Some(id.clone()))] {
+        let p = project("x: 1\n", &[]);
+        let cwd = replay_dir();
+        succeeded(&sdk_steps(&p, cwd.path(), &carried).0);
+
+        write_rules(&p.engine, &[BROKEN_INSTALL]);
+        let (out, steps) = sdk_steps(&p, cwd.path(), &ordinary);
+        let said = failed(&out);
+        assert!(said.contains("avocado sdk install failed"), "{said}");
+        assert_eq!(steps, ["clean", "install"], "{said}");
+        assert_eq!(set_id_in(cwd.path()), None);
+
+        write_rules(&p.engine, &[]);
+        let (out, steps) = sdk_steps(&p, cwd.path(), next);
+        let said = succeeded(&out);
+        assert_eq!(steps, ["clean", "install"], "{said}");
+        assert_eq!(set_id_in(cwd.path()), recorded);
+    }
+}
+
+#[test]
+fn carried_set_that_failed_to_install_is_removed_by_an_ordinary_bundle() {
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    write_rules(&p.engine, &[BROKEN_INSTALL]);
+    let carried = carried_bundle(&"1".repeat(64), &ARCHIVED);
+    failed(&sdk_steps(&p, cwd.path(), &carried).0);
+    assert_eq!(set_id_in(cwd.path()), None);
+
+    write_rules(&p.engine, &[]);
     let (out, steps) = sdk_steps(&p, cwd.path(), &new_bundle(&plain_project(), ""));
+    let said = succeeded(&out);
+    assert_eq!(steps, ["clean", "install"], "{said}");
+}
+
+#[test]
+fn carried_set_that_an_ordinary_bundle_failed_to_remove_is_removed_by_the_next() {
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    let ordinary = new_bundle(&plain_project(), "");
+    let carried = carried_bundle(&"1".repeat(64), &ARCHIVED);
+    succeeded(&sdk_steps(&p, cwd.path(), &carried).0);
+
+    write_rules(&p.engine, &[BROKEN_REMOVAL]);
+    let (out, steps) = sdk_steps(&p, cwd.path(), &ordinary);
+    let said = failed(&out);
+    assert!(
+        said.contains("avocado sdk clean failed (exit status: 1)"),
+        "{said}"
+    );
+    assert_eq!(steps, ["clean"], "{said}");
+
+    write_rules(&p.engine, &[]);
+    let (out, steps) = sdk_steps(&p, cwd.path(), &ordinary);
+    let said = succeeded(&out);
+    assert_eq!(steps, ["clean", "install"], "{said}");
+}
+
+#[test]
+fn carried_set_never_recorded_leaves_ordinary_replays_with_their_sdk() {
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    let ordinary = new_bundle(&plain_project(), "");
+    succeeded(&sdk_steps(&p, cwd.path(), &ordinary).0);
+
+    write_rules(&p.engine, &[BROKEN_INSTALL]);
+    let (out, steps) = sdk_steps(&p, cwd.path(), &ordinary);
+    let said = failed(&out);
+    assert_eq!(steps, ["install"], "{said}");
+
+    // Not even a failed install is a reason: dnf completes it from the feed.
+    write_rules(&p.engine, &[]);
+    let (out, steps) = sdk_steps(&p, cwd.path(), &ordinary);
     let said = succeeded(&out);
     assert_eq!(steps, ["install"], "{said}");
     assert!(!said.contains("removing it first"), "{said}");
-    assert_eq!(set_id_in(cwd.path()), None);
-    assert!(!cwd.path().join(".avocado-bundle/packages").exists());
 }
 
 // ---------------------------------------------------------------------------
