@@ -4708,6 +4708,176 @@ fn carried_replay_leaves_an_ordinary_replay_with_its_feed_and_kernel_query() {
     assert!(!cwd.path().join(".avocado-bundle/packages").exists());
 }
 
+const SDK_REMOVAL: &str = "rm -rf $AVOCADO_SDK_PREFIX ";
+const SET_ID_FILE: &str = ".avocado-bundle/sdk-packages.id";
+
+/// Replay `bundle` in `cwd` and say what that did to the SDK, in the order of
+/// the container calls. Repeated steps count once, so `["clean", "install"]`
+/// means that no install came before the removal.
+fn sdk_steps(p: &Project, cwd: &Path, bundle: &Bundle) -> (Output, Vec<&'static str>) {
+    let before = p.calls().len();
+    let out = replay(p, cwd, &bundle.arg(), &[]);
+    let mut steps: Vec<_> = p.calls()[before..]
+        .iter()
+        .filter_map(|c| {
+            let said = call_text(c);
+            if said.contains(SDK_REMOVAL) {
+                Some("clean")
+            } else if said.contains("$DNF_SDK_HOST ") {
+                Some("install")
+            } else {
+                None
+            }
+        })
+        .collect();
+    steps.dedup();
+    (out, steps)
+}
+
+fn set_id_in(cwd: &Path) -> Option<String> {
+    fs::read_to_string(cwd.join(SET_ID_FILE)).ok()
+}
+
+#[test]
+fn carried_set_in_an_empty_directory_removes_nothing_and_records_its_id() {
+    let id = "1".repeat(64);
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    let (out, steps) = sdk_steps(&p, cwd.path(), &carried_bundle(&id, &ARCHIVED));
+    let said = succeeded(&out);
+    assert_eq!(steps, ["install"], "{said}");
+    assert!(!said.contains("removing it first"), "{said}");
+    assert_eq!(set_id_in(cwd.path()), Some(id));
+}
+
+#[test]
+fn carried_set_that_differs_removes_the_sdk_before_it_installs() {
+    let (first, second) = ("1".repeat(64), "2".repeat(64));
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    succeeded(&sdk_steps(&p, cwd.path(), &carried_bundle(&first, &ARCHIVED)).0);
+    let (out, steps) = sdk_steps(&p, cwd.path(), &carried_bundle(&second, &ARCHIVED));
+    let said = succeeded(&out);
+    assert_eq!(steps, ["clean", "install"], "{said}");
+    assert!(
+        said.contains("The SDK in this directory is not from this bundle; removing it first"),
+        "{said}"
+    );
+    assert_eq!(set_id_in(cwd.path()), Some(second));
+
+    // The removal ran for the bundle's target, with the install's environment.
+    let calls = p.calls();
+    let removal = calls
+        .iter()
+        .find(|c| call_text(c).contains(SDK_REMOVAL))
+        .unwrap();
+    assert_eq!(
+        effective(removal, "AVOCADO_TARGET").as_deref(),
+        Some(PACKED_TARGET)
+    );
+    assert_eq!(
+        effective(removal, "AVOCADO_SDK_REPO_RELEASE").as_deref(),
+        Some(CARRIED_RELEASE)
+    );
+}
+
+#[test]
+fn carried_set_replayed_again_removes_nothing() {
+    let id = "1".repeat(64);
+    let bundle = carried_bundle(&id, &ARCHIVED);
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    succeeded(&sdk_steps(&p, cwd.path(), &bundle).0);
+    let (out, steps) = sdk_steps(&p, cwd.path(), &bundle);
+    let said = succeeded(&out);
+    assert_eq!(steps, ["install"], "{said}");
+    assert_eq!(set_id_in(cwd.path()), Some(id));
+}
+
+#[test]
+fn carried_set_after_an_ordinary_bundle_removes_the_sdk() {
+    let id = "1".repeat(64);
+    let carried = carried_bundle(&id, &ARCHIVED);
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    // The set was here before, so only the replay in between can cause this.
+    succeeded(&sdk_steps(&p, cwd.path(), &carried).0);
+    succeeded(&sdk_steps(&p, cwd.path(), &new_bundle(&plain_project(), "")).0);
+    let (out, steps) = sdk_steps(&p, cwd.path(), &carried);
+    let said = succeeded(&out);
+    assert_eq!(steps, ["clean", "install"], "{said}");
+    assert_eq!(set_id_in(cwd.path()), Some(id));
+}
+
+#[test]
+fn carried_set_after_a_failed_install_removes_the_sdk() {
+    let id = "1".repeat(64);
+    let bundle = carried_bundle(&id, &ARCHIVED);
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    succeeded(&sdk_steps(&p, cwd.path(), &bundle).0);
+
+    write_rules(
+        &p.engine,
+        &[Rule {
+            needle: "avocado-sdk-toolchain",
+            exit: 1,
+            stdout: "",
+            stderr: "dnf broke\n",
+        }],
+    );
+    let said = failed(&sdk_steps(&p, cwd.path(), &bundle).0);
+    assert!(said.contains("avocado sdk install failed"), "{said}");
+    assert_eq!(set_id_in(cwd.path()), None);
+
+    write_rules(&p.engine, &[]);
+    let (out, steps) = sdk_steps(&p, cwd.path(), &bundle);
+    let said = succeeded(&out);
+    assert_eq!(steps, ["clean", "install"], "{said}");
+    assert_eq!(set_id_in(cwd.path()), Some(id));
+}
+
+#[test]
+fn carried_set_stops_before_the_install_when_the_removal_fails() {
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    let first = carried_bundle(&"1".repeat(64), &ARCHIVED);
+    succeeded(&sdk_steps(&p, cwd.path(), &first).0);
+
+    write_rules(
+        &p.engine,
+        &[Rule {
+            needle: SDK_REMOVAL,
+            exit: 1,
+            stdout: "",
+            stderr: "device busy\n",
+        }],
+    );
+    let second = carried_bundle(&"2".repeat(64), &ARCHIVED);
+    let (out, steps) = sdk_steps(&p, cwd.path(), &second);
+    let said = failed(&out);
+    assert!(
+        said.contains("avocado sdk clean failed (exit status: 1)"),
+        "{said}"
+    );
+    assert_eq!(steps, ["clean"], "{said}");
+    assert_eq!(set_id_in(cwd.path()), None);
+}
+
+#[test]
+fn carried_set_followed_by_an_ordinary_bundle_keeps_the_sdk_and_drops_the_packages() {
+    let p = project("x: 1\n", &[]);
+    let cwd = replay_dir();
+    let carried = carried_bundle(&"1".repeat(64), &ARCHIVED);
+    succeeded(&sdk_steps(&p, cwd.path(), &carried).0);
+    let (out, steps) = sdk_steps(&p, cwd.path(), &new_bundle(&plain_project(), ""));
+    let said = succeeded(&out);
+    assert_eq!(steps, ["install"], "{said}");
+    assert!(!said.contains("removing it first"), "{said}");
+    assert_eq!(set_id_in(cwd.path()), None);
+    assert!(!cwd.path().join(".avocado-bundle/packages").exists());
+}
+
 // ---------------------------------------------------------------------------
 // carried SDK packages: collecting them on the packing machine
 // ---------------------------------------------------------------------------

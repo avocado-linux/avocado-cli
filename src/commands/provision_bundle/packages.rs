@@ -13,6 +13,8 @@ use crate::utils::output::{print_info, OutputLevel};
 const REPO: &str = "avocado-bundle";
 /// Where it is, under `WORK_DIR`.
 const DIR: &str = "packages";
+/// The id of the set that the SDK was installed from, under `WORK_DIR`.
+const INSTALLED_ID: &str = "sdk-packages.id";
 
 /// The format of a bundle with SDK packages. A CLI that does not know them
 /// would ignore the field and ask the feed, so it has to refuse the bundle.
@@ -97,18 +99,44 @@ impl SdkPackages {
     }
 }
 
+/// Take the id of the set that the SDK in this directory was installed from.
+/// The record is gone afterwards, so an install that fails leaves none, and
+/// the next carried replay starts from an empty SDK.
+pub fn take_installed_id(work: &Path) -> Result<Option<String>> {
+    let file = work.join(INSTALLED_ID);
+    // One that cannot be read says nothing about the SDK, like a missing one.
+    let id = std::fs::read_to_string(&file).ok();
+    removed(std::fs::remove_file(&file), &file)?;
+    Ok(id)
+}
+
+/// Record that the SDK in this directory holds exactly the set `id`.
+pub fn record_installed_id(work: &Path, id: &str) -> Result<()> {
+    let file = work.join(INSTALLED_ID);
+    std::fs::write(&file, id).with_context(|| format!("write {}", file.display()))
+}
+
+/// Remove the package repository that an earlier carried replay left.
+pub fn remove_unpacked(work: &Path) -> Result<()> {
+    let packages = work.join(DIR);
+    removed(std::fs::remove_dir_all(&packages), &packages)
+}
+
+fn removed(result: std::io::Result<()>, path: &Path) -> Result<()> {
+    match result {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Lay the set out as a package repository at `<work>/packages/<id>`, from the
 /// blobs in `cache`. Only for a set that passed [`SdkPackages::check`].
 pub fn unpack(set: &SdkPackages, work: &Path, cache: &Path) -> Result<()> {
-    let packages = work.join(DIR);
     // A leftover file could mix with this set, so a failed removal stops here.
-    match std::fs::remove_dir_all(&packages) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(e).with_context(|| format!("remove {}", packages.display()));
-        }
-        _ => {}
-    }
-    let dir = packages.join(&set.id);
+    remove_unpacked(work)?;
+    let dir = work.join(DIR).join(&set.id);
     std::fs::create_dir_all(&dir)?;
     let f = std::fs::File::open(cache.join(&set.archive.sha256))?;
     tar::Archive::new(flate2::read::GzDecoder::new(f))

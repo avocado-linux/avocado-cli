@@ -50,6 +50,7 @@ use crate::commands::runtime::provision::{
 use crate::utils::config::{ComposedConfig, Config, ProvisionRubicon, RubiconStep};
 use crate::utils::container::{is_docker_desktop, is_vm_routing_active, RunConfig, SdkContainer};
 use crate::utils::output::{print_info, print_success, OutputLevel};
+use crate::utils::volume::VolumeState;
 
 pub mod collect;
 pub mod packages;
@@ -1449,8 +1450,9 @@ impl BundleProvision {
         }
 
         unpack_ext_sources(&meta, &cwd, &cache)?;
-        if let Some(set) = &meta.sdk_packages {
-            packages::unpack(set, &work, &cache)?;
+        match &meta.sdk_packages {
+            Some(set) => packages::unpack(set, &work, &cache)?,
+            None => packages::remove_unpacked(&work)?,
         }
         // files.tsv first: it marks the directory as a replay's (see
         // `check_replay_dir`) before the project files are written.
@@ -1488,14 +1490,38 @@ impl BundleProvision {
         // The SDK matching the bundled lock. Reuses this directory's volume,
         // so later bundles for the same target skip the download.
         let exe = std::env::current_exe()?;
-        let st = std::process::Command::new(exe)
-            .args(["sdk", "install", "--no-tui", "--target", &meta.target])
+        let sdk = |action: &str| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["sdk", action, "--no-tui", "--target", &meta.target])
+                .envs(sdk_install_env(&meta));
+            cmd
+        };
+        let installed = packages::take_installed_id(&work)?;
+        if let Some(set) = &meta.sdk_packages {
+            // dnf keeps an installed package of the same version even when the
+            // file differs, so only an empty SDK ends up with exactly this set.
+            if installed.as_deref() != Some(set.id.as_str())
+                && VolumeState::load_from_current_dir()?.is_some()
+            {
+                print_info(
+                    "The SDK in this directory is not from this bundle; removing it first",
+                    OutputLevel::Normal,
+                );
+                let st = sdk("clean").status().context("run avocado sdk clean")?;
+                if !st.success() {
+                    bail!("avocado sdk clean failed ({st})");
+                }
+            }
+        }
+        let st = sdk("install")
             .args(meta.sdk_packages.iter().flat_map(|p| p.install_args()))
-            .envs(sdk_install_env(&meta))
             .status()
             .context("run avocado sdk install")?;
         if !st.success() {
             return Err(sdk_install_failure(st, &stubbed_feeds));
+        }
+        if let Some(set) = &meta.sdk_packages {
+            packages::record_installed_id(&work, &set.id)?;
         }
 
         // Re-load composed config: `sdk install` just fetched and merged in
