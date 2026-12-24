@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`connect orgs list` and `connect auth status` show the extensions of
+  each org.** Connect lists the paid extensions an org has (`observability`,
+  `logging`) in `GET /api/me`. `--output json` gives each org an `extensions`
+  array, or `null` when the server does not send the list (an older Connect).
+  The human output of `orgs list` has an EXTENSIONS column, and `auth status`
+  adds `extensions:` to each org line. Avocado Desktop reads this list from
+  the CLI, so it does not read the Connect token itself.
+- **`connect auth status --output json` gives `token_error_status`.** When
+  Connect refuses the token, it is the HTTP status (for example `401`). When
+  Connect cannot be reached, it is `null`. A caller can tell the two cases
+  apart without reading the error text.
+
 ## [1.3.0] - 2026-12-18
 
 ### Added

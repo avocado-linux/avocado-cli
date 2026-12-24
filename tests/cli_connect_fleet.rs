@@ -322,8 +322,8 @@ fn orgs_list_prints_a_table_sized_to_the_longest_name() {
         "GET",
         "/api/me",
         me(json!([
-            {"id": "o1", "name": "Acme", "role": "admin"},
-            {"id": "o2", "name": "Globex Corp", "role": "member"},
+            {"id": "o1", "name": "Acme", "role": "admin", "extensions": ["observability", "logging"]},
+            {"id": "o2", "name": "Globex Corp", "role": "member", "extensions": []},
         ])),
     );
     let out = rig.run(&["connect", "orgs", "list"]);
@@ -332,9 +332,12 @@ fn orgs_list_prints_a_table_sized_to_the_longest_name() {
     assert_eq!(
         lines(&out),
         vec![
-            format!("NAME         {}  ROLE", id_pad("ID")),
-            format!("Acme         {}  admin", id_pad("o1")),
-            format!("Globex Corp  {}  member", id_pad("o2")),
+            format!("NAME         {}  ROLE    EXTENSIONS", id_pad("ID")),
+            format!(
+                "Acme         {}  admin   observability, logging",
+                id_pad("o1")
+            ),
+            format!("Globex Corp  {}  member  -", id_pad("o2")),
         ]
     );
     let r = rig.api.only_request("GET", "/api/me");
@@ -342,21 +345,28 @@ fn orgs_list_prints_a_table_sized_to_the_longest_name() {
 }
 
 #[test]
-fn orgs_list_json_emits_one_object_with_id_name_and_role() {
+fn orgs_list_json_emits_one_object_with_id_name_role_and_extensions() {
     let rig = Rig::new();
     rig.api.on(
         "GET",
         "/api/me",
-        me(json!([{"id": "o1", "name": "Acme", "role": "admin"}])),
+        me(json!([
+            {"id": "o1", "name": "Acme", "role": "admin", "extensions": ["logging"]},
+            {"id": "o2", "name": "Old", "role": "member"},
+        ])),
     );
     let out = rig.run(&["connect", "orgs", "list", "--output", "json"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let l = lines(&out);
     assert_eq!(l.len(), 1);
     let v: serde_json::Value = serde_json::from_str(&l[0]).unwrap();
+    // An org from a Connect without the field has `extensions: null`.
     assert_eq!(
         v,
-        json!({"organizations": [{"id": "o1", "name": "Acme", "role": "admin"}]})
+        json!({"organizations": [
+            {"id": "o1", "name": "Acme", "role": "admin", "extensions": ["logging"]},
+            {"id": "o2", "name": "Old", "role": "member", "extensions": null},
+        ]})
     );
 }
 

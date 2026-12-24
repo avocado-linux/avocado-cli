@@ -208,6 +208,20 @@ pub struct OrgInfo {
     pub id: String,
     pub name: String,
     pub role: String,
+    /// The paid extensions that the org has (for example `observability`,
+    /// `logging`), from `GET /api/me`. `None` when the server does not send
+    /// the list (a Connect from before the field). `Some([])` means none.
+    #[serde(default)]
+    pub extensions: Option<Vec<String>>,
+}
+
+/// `GET /api/me` answered with an HTTP error. Callers that must tell "the
+/// server refused the token" from "the server could not be reached" downcast
+/// to this type.
+#[derive(Debug, Error)]
+#[error("Auth check failed (HTTP {status})")]
+pub struct AuthCheckFailed {
+    pub status: reqwest::StatusCode,
 }
 
 #[derive(Debug, Deserialize)]
@@ -780,7 +794,10 @@ impl ConnectClient {
             .context("Failed to connect to API")?;
 
         if !res.status().is_success() {
-            anyhow::bail!("Auth check failed (HTTP {})", res.status());
+            return Err(AuthCheckFailed {
+                status: res.status(),
+            }
+            .into());
         }
 
         let body: serde_json::Value = res.json().await?;
@@ -2152,6 +2169,68 @@ mod tests {
         assert_eq!(name, ENV_PROFILE);
         assert_eq!(profile.token, "ci-token");
         assert_eq!(profile.api_url, "https://connect.example");
+    }
+
+    /// Answer one request on localhost with `status` and `body`; returns the
+    /// base URL.
+    fn one_shot_api(status: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn get_me_full_reads_the_extensions_of_each_org() {
+        let url = one_shot_api(
+            "200 OK",
+            r#"{"data":{"user":{"email":"a@x","name":"A"},"token":null,"organizations":[
+                {"id":"o1","name":"One","role":"owner","extensions":["observability","logging"]},
+                {"id":"o2","name":"Two","role":"member","extensions":[]},
+                {"id":"o3","name":"Old","role":"member"}]}}"#,
+        );
+        let me = ConnectClient::from_profile(&profile_at(&url, "t"))
+            .unwrap()
+            .get_me_full()
+            .await
+            .unwrap();
+        let ext: Vec<_> = me
+            .organizations
+            .iter()
+            .map(|o| o.extensions.clone())
+            .collect();
+        assert_eq!(
+            ext,
+            vec![
+                Some(vec!["observability".to_string(), "logging".to_string()]),
+                Some(vec![]),
+                None
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_me_full_refused_token_is_a_typed_error() {
+        let url = one_shot_api("401 Unauthorized", r#"{"error":"unauthorized"}"#);
+        let err = ConnectClient::from_profile(&profile_at(&url, "t"))
+            .unwrap()
+            .get_me_full()
+            .await
+            .unwrap_err();
+        let failed = err.downcast_ref::<AuthCheckFailed>().expect("typed error");
+        assert_eq!(failed.status, reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(err.to_string(), "Auth check failed (HTTP 401 Unauthorized)");
     }
 
     fn profile_at(url: &str, token: &str) -> Profile {
