@@ -130,11 +130,11 @@ impl ConnectAuthLoginCommand {
         )
         .await?;
 
-        // Validate state to prevent CSRF — respond to browser BEFORE bailing
+        // Validate state to prevent CSRF: respond to browser BEFORE bailing
         if received_state != state {
             let error_url = format!("{}/cli/login?error=state_mismatch", self.url);
             respond_redirect(&mut stream, &error_url).await;
-            anyhow::bail!("state mismatch — possible CSRF attack. please try again.");
+            anyhow::bail!("state mismatch: possible CSRF attack. please try again.");
         }
 
         let profile_name = self.profile.as_deref().unwrap_or("default");
@@ -145,7 +145,7 @@ impl ConnectAuthLoginCommand {
 
         // Resolve the org BEFORE exchange so the minted token is scoped
         // correctly on the server side. Phoenix.Token codes are stateless, so
-        // verifying via list-orgs does not consume the code — the same code
+        // verifying via list-orgs does not consume the code: the same code
         // is reused for the exchange call below.
         let chosen_org =
             match resolve_org_for_login(&self.url, &code, self.org.as_deref(), self.output).await {
@@ -201,7 +201,7 @@ impl ConnectAuthLoginCommand {
         let user_email = body["data"]["user"]["email"].as_str().unwrap_or("unknown");
         let user_name = body["data"]["user"]["name"].as_str().unwrap_or("unknown");
 
-        // Exchange succeeded — NOW redirect browser to success page
+        // Exchange succeeded: NOW redirect browser to success page
         let success_url = format!("{}/cli/success", self.url);
         respond_redirect(&mut stream, &success_url).await;
 
@@ -239,7 +239,7 @@ impl ConnectAuthLoginCommand {
         let me = temp_client
             .get_me_full()
             .await
-            .context("token validation failed — is the token valid?")?;
+            .context("token validation failed: is the token valid?")?;
 
         let (final_token, organization_id) =
             provision_org_token(&temp_client, &me, token, &token_name, self.output).await?;
@@ -339,7 +339,7 @@ fn generate_state() -> String {
 }
 
 /// Wait for the browser to redirect to our local server with the auth code.
-/// Returns (code, state, stream) — caller is responsible for sending the HTTP response.
+/// Returns (code, state, stream): caller is responsible for sending the HTTP response.
 async fn wait_for_callback(
     listener: &TcpListener,
 ) -> Result<(String, String, tokio::net::TcpStream)> {
@@ -469,7 +469,7 @@ enum OrgPick {
     /// User has zero orgs. Caller should pass no `organization_id` to
     /// exchange (server falls back to nil scope).
     None,
-    /// An org was definitively chosen — either by explicit `--org` hint or
+    /// An org was definitively chosen: either by explicit `--org` hint or
     /// by single-org auto-select.
     Resolved(OrgInfo),
     /// Multi-org interactive case. Caller must run the terminal picker
@@ -516,7 +516,7 @@ async fn wait_within_login_expiry<T>(
 ///
 /// Resolution order:
 ///   1. `--org <id>` flag, if set, must match exactly one org by id (UUID).
-///      No match → error. Name matching is intentionally not supported —
+///      No match → error. Name matching is intentionally not supported:
 ///      `--org` is for non-interactive scripting where org names can change
 ///      but ids are stable, and other `avocado connect` commands accept ids
 ///      only.
@@ -531,7 +531,7 @@ async fn wait_within_login_expiry<T>(
 /// Pure logic. No HTTP, no stdin, no stdout. The wrapper `resolve_org_for_login`
 /// adds the IO around this.
 fn pick_org(orgs: Vec<OrgInfo>, org_hint: Option<&str>, output: OutputFormat) -> Result<OrgPick> {
-    // An explicit `--org` must be honored or fail loudly — never silently
+    // An explicit `--org` must be honored or fail loudly: never silently
     // dropped. Resolve it before the zero-orgs shortcut so a hint against an
     // empty org list errors instead of falling through to an unscoped token.
     if let Some(hint) = org_hint {
@@ -562,7 +562,7 @@ fn pick_org(orgs: Vec<OrgInfo>, org_hint: Option<&str>, output: OutputFormat) ->
         return Ok(OrgPick::Resolved(orgs.into_iter().next().unwrap()));
     }
 
-    // Multiple orgs. Non-interactive callers (JSON output — e.g. Avocado
+    // Multiple orgs. Non-interactive callers (JSON output, for example Avocado
     // Desktop) can't answer a prompt, so auto-select the default org. The
     // first org is the default by convention: the interactive picker lists
     // it first as the default, and the `--token` login path already
@@ -590,7 +590,7 @@ async fn resolve_org_for_login(
     match pick_org(orgs, org_hint, output)? {
         OrgPick::None => Ok(None),
         OrgPick::Resolved(org) => {
-            // Only announce auto-select when there was no explicit hint —
+            // Only announce auto-select when there was no explicit hint;
             // the user already knows what they chose if they passed --org.
             if org_hint.is_none() {
                 let msg = if org_count == 1 {
@@ -613,7 +613,7 @@ async fn resolve_org_for_login(
     }
 }
 
-/// POST /auth/cli/list-orgs {code} — returns the user's orgs without
+/// POST /auth/cli/list-orgs {code}: returns the user's orgs without
 /// consuming the code. The same `code` is reused for the subsequent exchange
 /// call.
 async fn list_orgs_by_code(base_url: &str, code: &str) -> Result<Vec<OrgInfo>> {
@@ -697,7 +697,7 @@ async fn provision_org_token(
         }
     }
 
-    // Unscoped — try to create an org-scoped token for the first org.
+    // Unscoped: try to create an org-scoped token for the first org.
     if let Some(org) = me.organizations.first() {
         let msg = format!("Creating org-scoped token for '{}'...", org.name);
         if output.is_json() {
@@ -874,7 +874,13 @@ impl ConnectAuthStatusCommand {
                         if !me_full.organizations.is_empty() {
                             println!("\nOrganizations:");
                             for org in &me_full.organizations {
-                                println!("  {}  (id: {})  role: {}", org.name, org.id, org.role);
+                                println!(
+                                    "  {}  (id: {})  role: {}  extensions: {}",
+                                    org.name,
+                                    org.id,
+                                    org.role,
+                                    super::orgs::extensions_text(org)
+                                );
                             }
                             println!(
                                 "\nTip: Use org ID with --org or set connect.org in avocado.yaml"
@@ -894,11 +900,14 @@ impl ConnectAuthStatusCommand {
         Ok(())
     }
 
-    /// JSON branch — emits a single JSON object on stdout. No prose, no
+    /// JSON branch: emits a single JSON object on stdout. No prose, no
     /// stderr noise, no ANSI. Network calls are best-effort: if `/api/me`
     /// fails we still emit a logged-in object with `token_valid: false`
     /// so callers can distinguish "creds on disk but server rejected
-    /// them" from "no creds at all".
+    /// them" from "no creds at all". `token_error_status` is the HTTP
+    /// status when the server answered with an error (401: the token is
+    /// not valid), and `null` when it could not be reached. Each org has
+    /// `extensions` (see [`super::orgs::org_json`]).
     async fn execute_json(&self) -> Result<()> {
         let Some(cfg) = client::load_stored_config()? else {
             emit_json_object(&serde_json::json!({ "logged_in": false }));
@@ -931,23 +940,11 @@ impl ConnectAuthStatusCommand {
             match client.get_me_full().await {
                 Ok(me) => {
                     payload["token_valid"] = serde_json::Value::Bool(true);
-                    let orgs: Vec<serde_json::Value> = me
-                        .organizations
-                        .iter()
-                        .map(|o| {
-                            serde_json::json!({
-                                "id": o.id,
-                                "name": o.name,
-                                "role": o.role,
-                            })
-                        })
-                        .collect();
+                    let orgs: Vec<serde_json::Value> =
+                        me.organizations.iter().map(super::orgs::org_json).collect();
                     payload["organizations"] = serde_json::Value::Array(orgs);
                 }
-                Err(e) => {
-                    payload["token_valid"] = serde_json::Value::Bool(false);
-                    payload["token_error"] = serde_json::Value::String(e.to_string());
-                }
+                Err(e) => set_token_error(&mut payload, &e),
             }
         }
 
@@ -956,9 +953,44 @@ impl ConnectAuthStatusCommand {
     }
 }
 
+/// Mark the status payload as "token not verified": the error text, and the
+/// HTTP status when Connect answered (so a caller can tell a refused token
+/// from a network error without parsing the text).
+fn set_token_error(payload: &mut serde_json::Value, e: &anyhow::Error) {
+    payload["token_valid"] = serde_json::Value::Bool(false);
+    payload["token_error"] = serde_json::Value::String(e.to_string());
+    payload["token_error_status"] = e
+        .downcast_ref::<client::AuthCheckFailed>()
+        .map_or(serde_json::Value::Null, |f| f.status.as_u16().into());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_error_status_is_the_http_status_or_null() {
+        let mut p = serde_json::json!({});
+        let refused = anyhow::Error::new(client::AuthCheckFailed {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+        });
+        set_token_error(&mut p, &refused);
+        assert_eq!(p["token_valid"], false);
+        assert_eq!(p["token_error_status"], 401);
+        assert!(p["token_error"].as_str().unwrap().contains("HTTP 401"));
+
+        // A context layer on top keeps the status.
+        let wrapped = anyhow::Error::new(client::AuthCheckFailed {
+            status: reqwest::StatusCode::FORBIDDEN,
+        })
+        .context("verify");
+        set_token_error(&mut p, &wrapped);
+        assert_eq!(p["token_error_status"], 403);
+
+        set_token_error(&mut p, &anyhow::anyhow!("Failed to connect to API"));
+        assert_eq!(p["token_error_status"], serde_json::Value::Null);
+        assert_eq!(p["token_error"], "Failed to connect to API");
+    }
 
     /// Logging out of the default names the profile that took over and its
     /// server; logging out of another profile says nothing about the default.
@@ -1020,6 +1052,7 @@ mod tests {
             id: id.to_string(),
             name: name.to_string(),
             role: "owner".to_string(),
+            extensions: None,
         }
     }
 
@@ -1034,7 +1067,7 @@ mod tests {
         // An explicit --org must never be silently dropped: an empty org
         // list combined with a hint has to fail loudly rather than fall
         // through to an unscoped token. Regression guard for the silent-drop
-        // login bug — the auth server returned zero orgs, so the hint was
+        // login bug: the auth server returned zero orgs, so the hint was
         // ignored and a bogus unscoped profile was minted while reporting
         // success.
         let result = pick_org(vec![], Some("uuid-x"), OutputFormat::Json);
@@ -1066,7 +1099,7 @@ mod tests {
 
     #[test]
     fn pick_org_hint_does_not_match_by_name() {
-        // Name matching is intentionally not supported — id-only.
+        // Name matching is intentionally not supported: id-only.
         let acme = org("uuid-1", "Acme");
         let result = pick_org(vec![acme], Some("Acme"), OutputFormat::Human);
         let err = result.unwrap_err().to_string();

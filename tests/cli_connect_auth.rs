@@ -135,7 +135,7 @@ fn data(v: Value) -> Reply {
 fn me_reply() -> Reply {
     data(json!({
         "user": {"email": "a@b.c", "name": "Ann"},
-        "organizations": [{"id": "o1", "name": "Acme", "role": "admin"}],
+        "organizations": [{"id": "o1", "name": "Acme", "role": "admin", "extensions": ["observability"]}],
         "token": null,
     }))
 }
@@ -185,7 +185,7 @@ fn status_prints_the_profile_and_the_live_token_scope_and_orgs() {
         "/api/me",
         data(json!({
             "user": {"email": "a@b.c", "name": "Ann"},
-            "organizations": [{"id": "o1", "name": "Acme", "role": "admin"}],
+            "organizations": [{"id": "o1", "name": "Acme", "role": "admin", "extensions": ["observability", "logging"]}],
             "token": {"name": "cli", "organization_id": "o1"},
         })),
     );
@@ -200,7 +200,10 @@ fn status_prints_the_profile_and_the_live_token_scope_and_orgs() {
     assert!(s.contains("Token scope: org org-1\n"), "{s}");
     assert!(s.contains("Token is valid."), "{s}");
     assert!(s.contains("API token scope: org o1 (token: cli)\n"), "{s}");
-    assert!(s.contains("  Acme  (id: o1)  role: admin\n"), "{s}");
+    assert!(
+        s.contains("  Acme  (id: o1)  role: admin  extensions: observability, logging\n"),
+        "{s}"
+    );
     assert!(s.contains("Tip: Use org ID with --org"), "{s}");
     let req = api.only_request("GET", "/api/me");
     assert_eq!(req.header("authorization"), Some("Bearer tok-1"));
@@ -286,7 +289,7 @@ fn status_json_lists_the_orgs_and_marks_the_token_valid() {
             "created_at": "2026-01-01T00:00:00Z",
             "organization_id": "org-1",
             "token_valid": true,
-            "organizations": [{"id": "o1", "name": "Acme", "role": "admin"}],
+            "organizations": [{"id": "o1", "name": "Acme", "role": "admin", "extensions": ["observability"]}],
         })
     );
 }
@@ -305,6 +308,7 @@ fn status_json_marks_a_rejected_token_invalid_with_the_error() {
         v["token_error"],
         "Auth check failed (HTTP 401 Unauthorized)"
     );
+    assert_eq!(v["token_error_status"], 401);
     assert_eq!(v["organizations"], json!([]));
 }
 
@@ -653,7 +657,7 @@ fn token_login_json_failure_emits_an_error_event() {
     assert_eq!(events[0]["event"], "error");
     assert_eq!(
         events[0]["message"],
-        "token validation failed \u{2014} is the token valid?"
+        "token validation failed: is the token valid?"
     );
 }
 
