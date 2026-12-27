@@ -2277,6 +2277,9 @@ pub fn compute_ext_build_input_hash(
 ///
 /// The exclude list the imager applies is folded too, so a change to
 /// `package_state_paths()` invalidates every image by itself.
+/// `format_revision` is what the image step does that no input shows, as
+/// `rootfs.format_revision` is for the rootfs: bumped so a cached image built
+/// by an older CLI is imaged again, once.
 // The interpolation trio (target, runtime, cli_target_board) is kept for
 // signature stability with the build hash; the image itself does not
 // interpolate. A context struct once a fourth CLI override lands.
@@ -2291,6 +2294,18 @@ pub fn compute_ext_image_input_hash(
     _cli_target_board: Option<&str>,
     build_content_hash: Option<&str>,
 ) -> Result<StampInputs> {
+    let hash_data = ext_image_hash_data(config, ext_name, filesystem, build_content_hash)?;
+    let config_hash = compute_config_hash(&serde_yaml::Value::Mapping(hash_data))?;
+    Ok(StampInputs::new(config_hash))
+}
+
+/// The inputs [`compute_ext_image_input_hash`] hashes.
+fn ext_image_hash_data(
+    config: &serde_yaml::Value,
+    ext_name: &str,
+    filesystem: Option<&str>,
+    build_content_hash: Option<&str>,
+) -> Result<serde_yaml::Mapping> {
     let mut hash_data = serde_yaml::Mapping::new();
     let key = |k: &str| serde_yaml::Value::String(format!("ext.{ext_name}.{k}"));
 
@@ -2352,8 +2367,11 @@ pub fn compute_ext_image_input_hash(
                 .collect(),
         ),
     );
-    let config_hash = compute_config_hash(&serde_yaml::Value::Mapping(hash_data))?;
-    Ok(StampInputs::new(config_hash))
+    hash_data.insert(
+        key("format_revision"),
+        serde_yaml::Value::Number(crate::commands::ext::image::EXT_IMAGE_FORMAT_REVISION.into()),
+    );
+    Ok(hash_data)
 }
 
 /// The CLI's built-in post-install hooks for an image section, which run when
@@ -9102,6 +9120,70 @@ rootfs:
 
         // Only the rootfs image changed format; the initramfs keeps its stamps.
         assert!(data("initramfs").get("initramfs.format_revision").is_none());
+    }
+
+    /// An ext image built before the format revision joined the inputs was
+    /// never checked for OS identity files. Its stamp was written over inputs
+    /// without the revision, so the next build images it again, once.
+    #[test]
+    fn ext_image_stamped_before_format_revision_is_rebuilt() {
+        let cfg: serde_yaml::Value =
+            serde_yaml::from_str("extensions:\n  my-ext:\n    version: '1.0.0'\n").unwrap();
+        let data =
+            || ext_image_hash_data(&cfg, "my-ext", Some("erofs"), Some("sha256:aa")).unwrap();
+        let inputs_of = |m: serde_yaml::Mapping| {
+            StampInputs::new(compute_config_hash(&serde_yaml::Value::Mapping(m)).unwrap())
+        };
+        let batch_for = |stamp: &Stamp, req: &StampRequirement| {
+            format!(
+                "{}:::{}\n",
+                req.relative_path(),
+                serde_json::to_string(stamp).unwrap()
+            )
+        };
+
+        let mut old = data();
+        assert!(
+            old.remove("ext.my-ext.format_revision").is_some(),
+            "the ext image inputs carry a format revision"
+        );
+        let req = StampRequirement::ext_image("my-ext");
+        let old_stamp = Stamp::ext_image(
+            "my-ext",
+            "qemux86-64",
+            inputs_of(old),
+            StampOutputs::default(),
+        );
+        let current = inputs_of(data());
+        assert_eq!(
+            current,
+            compute_ext_image_input_hash(
+                &cfg,
+                "my-ext",
+                Some("erofs"),
+                Path::new("."),
+                None,
+                None,
+                None,
+                Some("sha256:aa"),
+            )
+            .unwrap(),
+            "the stamp hashes exactly this data"
+        );
+        assert!(
+            !own_stamp_is_current(&batch_for(&old_stamp, &req), &req, &current),
+            "an image stamped before the revision must not be reused"
+        );
+        let new_stamp = Stamp::ext_image(
+            "my-ext",
+            "qemux86-64",
+            current.clone(),
+            StampOutputs::default(),
+        );
+        assert!(
+            own_stamp_is_current(&batch_for(&new_stamp, &req), &req, &current),
+            "an image stamped with the revision is still reused"
+        );
     }
 
     /// The standalone-command shape: empty config, no runtime.
