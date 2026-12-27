@@ -7,7 +7,9 @@ use super::find_ext_in_mapping;
 use crate::utils::config::{ComposedConfig, Config, ExtensionLocation};
 use crate::utils::container::{RunConfig, SdkContainer, TuiContext};
 use crate::utils::lockfile::LockFile;
-use crate::utils::output::{print_info, print_success, print_warning, OutputLevel};
+use crate::utils::output::{
+    print_info, print_success, print_warning, print_warning_above, OutputLevel,
+};
 use crate::utils::stamps::{
     compute_ext_build_input_hash, compute_ext_image_input_hash, generate_batch_read_stamps_script,
     generate_write_stamp_script_with_digest, render_file_digest_script, resolve_required_stamps,
@@ -15,6 +17,184 @@ use crate::utils::stamps::{
 };
 use crate::utils::target::resolve_target_required;
 use crate::utils::tui::{TaskId, TuiGuard};
+
+/// Revision of what `ext image` does that no stamp input shows, hashed into
+/// the ext image stamp (see `ROOTFS_IMAGE_FORMAT_REVISION`). Bump it so a
+/// cached image built by an older CLI is imaged again. 1: the image step checks
+/// for OS identity files (see [`check_identity_files`]).
+pub const EXT_IMAGE_FORMAT_REVISION: u32 = 1;
+
+/// Release files that identify the base OS or the initrd. An extension that
+/// ships one can change how systemd and avocadoctl see the device.
+const OS_IDENTITY_PATHS: [&str; 4] = [
+    "etc/initrd-release",
+    "etc/os-release",
+    "usr/lib/os-release",
+    "usr/lib/initrd-release",
+];
+
+/// Where an OS identity file in an extension sysroot came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IdentitySource {
+    Overlay,
+    Package(String),
+    Unknown,
+}
+
+/// One [`OS_IDENTITY_PATHS`] entry found in an extension sysroot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IdentityFile {
+    path: String,
+    source: IdentitySource,
+}
+
+/// What [`check_identity_files`] found: errors stop the image, warnings do not.
+#[derive(Debug, Default)]
+struct IdentityCheck {
+    errors: Vec<String>,
+    warnings: Vec<String>,
+}
+
+/// Shell that prints one `AVOCADO_OS_IDENTITY <path> <source>` line for each
+/// [`OS_IDENTITY_PATHS`] entry in the extension sysroot. `-L` also catches a
+/// dangling symlink, which mkfs copies as a link. The source is `overlay` when
+/// the last `ext build` recorded the file in its overlay list, else
+/// `package=<name>` from the sysroot rpmdb (as the ext build overlay cleanup
+/// does), else `unknown`. The overlay list comes first: `ext install` seeds the
+/// rpmdb from the rootfs, which lists `os-release` as the owner of
+/// /etc/os-release and /usr/lib/os-release even when the overlay placed them.
+fn identity_probe_script(ext_name: &str) -> String {
+    format!(
+        r#"sysroot="$AVOCADO_EXT_SYSROOTS/{ext_name}"
+overlay_list="$AVOCADO_PREFIX/.stamps/ext/{ext_name}/overlay${{AVOCADO_RUNTIME:+.$AVOCADO_RUNTIME}}.files"
+for rel in {paths}; do
+    [ -e "$sysroot/$rel" ] || [ -L "$sysroot/$rel" ] || continue
+    if [ -f "$overlay_list" ] && tr '\0' '\n' < "$overlay_list" | grep -qxF -e "./$rel" -e "$rel"; then
+        source=overlay
+    elif [ -d "$sysroot/var/lib/rpm" ] && owner="$(rpm --dbpath /var/lib/rpm --root "$sysroot" -qf --qf '%{{NAME}}\n' "/$rel" 2>/dev/null)" && [ -n "$owner" ]; then
+        source="package=$(echo "$owner" | head -n 1)"
+    else
+        source=unknown
+    fi
+    echo "AVOCADO_OS_IDENTITY $rel $source"
+done"#,
+        paths = OS_IDENTITY_PATHS.join(" ")
+    )
+}
+
+/// Reads the lines [`identity_probe_script`] prints and ignores the rest.
+fn parse_identity_probe(output: &str) -> Vec<IdentityFile> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().strip_prefix("AVOCADO_OS_IDENTITY ")?.split(' ');
+            let path = parts.next()?.to_string();
+            let source = match parts.next()? {
+                "overlay" => IdentitySource::Overlay,
+                "unknown" => IdentitySource::Unknown,
+                other => IdentitySource::Package(other.strip_prefix("package=")?.to_string()),
+            };
+            Some(IdentityFile { path, source })
+        })
+        .collect()
+}
+
+/// Sysext scopes as `ext build` writes them into SYSEXT_SCOPE.
+fn ext_sysext_scopes(ext_config: &serde_yaml::Value) -> Vec<String> {
+    let list = |key: &str| {
+        ext_config
+            .get(key)
+            .and_then(|v| v.as_sequence())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+    };
+    list("sysext_scopes")
+        .or_else(|| list("scopes"))
+        .unwrap_or_else(|| vec!["system".to_string()])
+}
+
+/// Decides what each OS identity file does to the build, from what systemd
+/// merges (systemd v258):
+///
+/// - `usr/lib/os-release`: systemd-sysext and systemd-confext refuse the whole
+///   extension (`extension_has_forbidden_content()`). Error for every type.
+/// - `etc/initrd-release` in a confext: merged over /etc, so systemd's
+///   `in_initrd()`, the unit conditions and avocadoctl all treat the running
+///   system as the initrd. Error.
+/// - `usr/lib/initrd-release` in a sysext with the `initrd` scope: merged over
+///   the initrd's own file, which /etc/initrd-release can link to. Error.
+/// - `etc/os-release` in a confext: replaces the OS identity while merged.
+///   A user can want this (for example `PRETTY_NAME`), so only a warning.
+///
+/// A sysext merges /usr and /opt only, so its etc/ files are not checked.
+fn check_identity_files(
+    ext_name: &str,
+    ext_types: &[&str],
+    sysext_scopes: &[String],
+    found: &[IdentityFile],
+) -> IdentityCheck {
+    let confext = ext_types.contains(&"confext");
+    let initrd_sysext =
+        ext_types.contains(&"sysext") && sysext_scopes.iter().any(|s| s == "initrd");
+    let mut check = IdentityCheck::default();
+    for file in found {
+        let (from, fix) = match &file.source {
+            IdentitySource::Overlay => (
+                "from the overlay".to_string(),
+                "remove the file from the extension overlay".to_string(),
+            ),
+            IdentitySource::Package(name) => (
+                format!("from package '{name}'"),
+                format!(
+                    "remove package '{name}' from the extension packages, \
+                     or the package that requires it"
+                ),
+            ),
+            IdentitySource::Unknown => (
+                "owner unknown".to_string(),
+                "remove the file from the extension packages or overlay".to_string(),
+            ),
+        };
+        let path = &file.path;
+        let reason = match path.as_str() {
+            "usr/lib/os-release" => "systemd refuses to merge an extension that contains this file",
+            "etc/initrd-release" if confext => {
+                "a merged confext puts this file in /etc, and systemd and avocadoctl then \
+                 treat the running system as the initrd"
+            }
+            "usr/lib/initrd-release" if initrd_sysext => {
+                "a sysext merged in the initrd replaces the initrd identity file"
+            }
+            "etc/os-release" if confext => {
+                check.warnings.push(format!(
+                    "Extension '{ext_name}' contains /{path} ({from}). While the confext is \
+                     merged, it replaces the OS /etc/os-release, which systemd uses to match \
+                     extensions to the OS. The image keeps the file. If this is not on \
+                     purpose, {fix}."
+                ));
+                continue;
+            }
+            _ => continue,
+        };
+        check
+            .errors
+            .push(format!("/{path} ({from}): {reason}. Fix: {fix}."));
+    }
+    check
+}
+
+/// The error for the [`IdentityCheck::errors`] of one extension.
+fn identity_error(ext_name: &str, errors: &[String]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Extension '{ext_name}' contains files that identify the base OS, and these break \
+         the extension on a device:\n  - {}",
+        errors.join("\n  - ")
+    )
+}
 
 pub struct ExtImageCommand {
     extension: String,
@@ -682,6 +862,53 @@ impl ExtImageCommand {
                 ),
                 OutputLevel::Normal,
             );
+        }
+
+        // OS identity files, checked against the sysroot this run would image.
+        // A skipped run was checked when its image was made: the format
+        // revision in the stamp makes images from before the check rebuild.
+        if !up_to_date {
+            let probe_config = RunConfig {
+                container_image: container_image.to_string(),
+                target: target.clone(),
+                command: identity_probe_script(&self.extension),
+                verbose: false,
+                source_environment: true,
+                interactive: false,
+                repo_url: repo_url.clone(),
+                repo_release: repo_release.clone(),
+                container_args: merged_container_args.clone(),
+                dnf_args: self.dnf_args.clone(),
+                runs_on: self.runs_on.clone(),
+                nfs_port: self.nfs_port,
+                sdk_arch: self.sdk_arch.clone(),
+                tui_context: effective_tui_context.clone(),
+                env_vars: self.merge_runtime_env(&None),
+                ..Default::default()
+            };
+            let probe = SdkContainer::from_config(&self.config_path, config)?
+                .verbose(self.verbose)
+                .with_cli_target_board(self.target_board.clone())
+                .run_in_container_with_output(probe_config)
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Failed to check extension '{}' for OS identity files",
+                        self.extension
+                    )
+                })?;
+            let check = check_identity_files(
+                &self.extension,
+                &ext_types,
+                &ext_sysext_scopes(&ext_config),
+                &parse_identity_probe(&probe),
+            );
+            for warning in &check.warnings {
+                print_warning_above(warning);
+            }
+            if !check.errors.is_empty() {
+                return Err(identity_error(&self.extension, &check.errors));
+            }
         }
 
         let result = up_to_date
@@ -1544,5 +1771,261 @@ mod tests {
                 "excludes {path}"
             );
         }
+    }
+
+    fn found(path: &str, source: IdentitySource) -> IdentityFile {
+        IdentityFile {
+            path: path.to_string(),
+            source,
+        }
+    }
+
+    fn pkg(name: &str) -> IdentitySource {
+        IdentitySource::Package(name.to_string())
+    }
+
+    fn system() -> Vec<String> {
+        vec!["system".to_string()]
+    }
+
+    /// A merged confext puts etc/ over the running /etc, so etc/initrd-release
+    /// makes systemd's in_initrd() and avocadoctl treat the running system as
+    /// the initrd. The build fails and says where the file came from.
+    #[test]
+    fn test_identity_check_fails_for_etc_initrd_release_in_a_confext() {
+        let files = [found("etc/initrd-release", pkg("os-release-initrd"))];
+        let check = check_identity_files("my-ext", &["confext"], &system(), &files);
+        assert_eq!(check.errors.len(), 1, "{check:?}");
+        assert!(check.warnings.is_empty(), "{check:?}");
+        let err = &check.errors[0];
+        assert!(err.contains("/etc/initrd-release"), "{err}");
+        assert!(err.contains("package 'os-release-initrd'"), "{err}");
+        assert!(err.contains("initrd"), "{err}");
+        assert!(
+            err.contains("remove package 'os-release-initrd'"),
+            "the message says how to fix it: {err}"
+        );
+    }
+
+    /// systemd refuses a whole sysext or confext that contains
+    /// usr/lib/os-release (extension_has_forbidden_content), so it fails for
+    /// every extension type.
+    #[test]
+    fn test_identity_check_fails_for_usr_lib_os_release_in_any_extension() {
+        let files = [found("usr/lib/os-release", IdentitySource::Overlay)];
+        for types in [
+            &["sysext"][..],
+            &["confext"][..],
+            &["sysext", "confext"][..],
+        ] {
+            let check = check_identity_files("my-ext", types, &system(), &files);
+            assert_eq!(check.errors.len(), 1, "{types:?}: {check:?}");
+            let err = &check.errors[0];
+            assert!(err.contains("/usr/lib/os-release"), "{err}");
+            assert!(err.contains("overlay"), "{err}");
+        }
+    }
+
+    /// etc/os-release in a confext replaces the OS identity while merged, but
+    /// a user can ship it on purpose (PRETTY_NAME), so it only warns.
+    #[test]
+    fn test_identity_check_warns_for_etc_os_release_in_a_confext() {
+        let files = [found("etc/os-release", IdentitySource::Unknown)];
+        let check = check_identity_files("my-ext", &["sysext", "confext"], &system(), &files);
+        assert!(check.errors.is_empty(), "{check:?}");
+        assert_eq!(check.warnings.len(), 1, "{check:?}");
+        let warning = &check.warnings[0];
+        assert!(warning.contains("'my-ext'"), "{warning}");
+        assert!(warning.contains("/etc/os-release"), "{warning}");
+    }
+
+    /// A sysext merges /usr and /opt only, so its etc/ files never reach the
+    /// device's /etc.
+    #[test]
+    fn test_identity_check_ignores_etc_files_in_a_sysext_only_extension() {
+        let files = [
+            found("etc/initrd-release", pkg("os-release-initrd")),
+            found("etc/os-release", pkg("os-release")),
+        ];
+        let check = check_identity_files("my-ext", &["sysext"], &system(), &files);
+        assert!(check.errors.is_empty(), "{check:?}");
+        assert!(check.warnings.is_empty(), "{check:?}");
+    }
+
+    /// usr/lib/initrd-release only matters when a sysext merges in the initrd,
+    /// where /etc/initrd-release can be a symlink to it.
+    #[test]
+    fn test_identity_check_fails_for_usr_lib_initrd_release_only_in_an_initrd_sysext() {
+        let files = [found("usr/lib/initrd-release", IdentitySource::Unknown)];
+        let initrd = vec!["initrd".to_string()];
+        let check = check_identity_files("my-ext", &["sysext"], &initrd, &files);
+        assert_eq!(check.errors.len(), 1, "{check:?}");
+        assert!(check.errors[0].contains("/usr/lib/initrd-release"));
+
+        let check = check_identity_files("my-ext", &["sysext"], &system(), &files);
+        assert!(check.errors.is_empty(), "system scope: {check:?}");
+        let check = check_identity_files("my-ext", &["confext"], &initrd, &files);
+        assert!(
+            check.errors.is_empty(),
+            "confext does not merge /usr: {check:?}"
+        );
+    }
+
+    #[test]
+    fn test_identity_check_is_quiet_when_nothing_is_found() {
+        let check = check_identity_files("my-ext", &["sysext", "confext"], &system(), &[]);
+        assert!(check.errors.is_empty() && check.warnings.is_empty());
+    }
+
+    #[test]
+    fn test_identity_error_lists_every_file() {
+        let files = [
+            found("etc/initrd-release", IdentitySource::Overlay),
+            found("usr/lib/os-release", pkg("os-release")),
+        ];
+        let check = check_identity_files("my-ext", &["confext"], &system(), &files);
+        let err = identity_error("my-ext", &check.errors).to_string();
+        assert!(err.contains("'my-ext'"), "{err}");
+        assert!(err.contains("/etc/initrd-release"), "{err}");
+        assert!(err.contains("/usr/lib/os-release"), "{err}");
+    }
+
+    #[test]
+    fn test_parse_identity_probe() {
+        let out = "noise from the entrypoint\n\
+                   AVOCADO_OS_IDENTITY etc/initrd-release package=os-release-initrd\n\
+                   AVOCADO_OS_IDENTITY usr/lib/os-release overlay\n\
+                   AVOCADO_OS_IDENTITY etc/os-release unknown\n";
+        assert_eq!(
+            parse_identity_probe(out),
+            vec![
+                found("etc/initrd-release", pkg("os-release-initrd")),
+                found("usr/lib/os-release", IdentitySource::Overlay),
+                found("etc/os-release", IdentitySource::Unknown),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_sysext_scopes_follow_the_build() {
+        let parse = |y: &str| ext_sysext_scopes(&serde_yaml::from_str(y).unwrap());
+        assert_eq!(parse("version: '1'"), vec!["system"]);
+        assert_eq!(parse("scopes: [initrd]"), vec!["initrd"]);
+        assert_eq!(
+            parse("scopes: [system]\nsysext_scopes: [initrd, system]"),
+            vec!["initrd", "system"]
+        );
+    }
+
+    /// Runs the probe in `bash` against a fake sysroot. `rpm` is stubbed to
+    /// answer `rpm_owner`, or to fail (no owner), as in the ext build tests.
+    #[cfg(unix)]
+    fn run_identity_probe(root: &std::path::Path, rpm_owner: Option<&str>) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let rpm = match rpm_owner {
+            Some(name) => format!("#!/bin/sh\necho {name}\n"),
+            None => "#!/bin/sh\nexit 1\n".to_string(),
+        };
+        let path = bin.join("rpm");
+        std::fs::write(&path, rpm).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(identity_probe_script("my-ext"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("AVOCADO_EXT_SYSROOTS", root.join("sysroots"))
+            .env("AVOCADO_PREFIX", root.join("prefix"))
+            .output()
+            .expect("run probe");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn write(root: &std::path::Path, rel: &str, body: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_identity_probe_reports_each_file_and_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot = dir.path().join("sysroots/my-ext");
+        write(&sysroot, "etc/os-release", "ID=avocado\n");
+        write(&sysroot, "usr/lib/os-release", "ID=avocado\n");
+        // The initramfs layout: etc/initrd-release is a symlink. A dangling
+        // one counts too, because mkfs copies the link itself.
+        std::os::unix::fs::symlink("../usr/lib/missing", sysroot.join("etc/initrd-release"))
+            .unwrap();
+        write(&sysroot, "etc/myapp.conf", "key=value\n");
+        write(&sysroot, "usr/lib/myapp/os-release", "not the OS file\n");
+        std::fs::create_dir_all(sysroot.join("var/lib/rpm")).unwrap();
+        // ext build records what the overlay placed, NUL-delimited.
+        write(
+            dir.path(),
+            "prefix/.stamps/ext/my-ext/overlay.files",
+            "./etc/myapp.conf\0./usr/lib/os-release\0",
+        );
+
+        let out = run_identity_probe(dir.path(), Some("os-release"));
+        assert_eq!(
+            parse_identity_probe(&out),
+            vec![
+                found("etc/initrd-release", pkg("os-release")),
+                found("etc/os-release", pkg("os-release")),
+                found("usr/lib/os-release", IdentitySource::Overlay),
+            ],
+            "{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_identity_probe_without_owner_or_rpmdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot = dir.path().join("sysroots/my-ext");
+        write(&sysroot, "usr/lib/initrd-release", "ID=avocado\n");
+        let out = run_identity_probe(dir.path(), Some("ignored-without-rpmdb"));
+        assert_eq!(
+            parse_identity_probe(&out),
+            vec![found("usr/lib/initrd-release", IdentitySource::Unknown)],
+            "{out}"
+        );
+
+        std::fs::create_dir_all(sysroot.join("var/lib/rpm")).unwrap();
+        let out = run_identity_probe(dir.path(), None);
+        assert_eq!(
+            parse_identity_probe(&out),
+            vec![found("usr/lib/initrd-release", IdentitySource::Unknown)],
+            "{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_identity_probe_is_quiet_for_a_normal_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot = dir.path().join("sysroots/my-ext");
+        write(&sysroot, "etc/myapp.conf", "key=value\n");
+        write(
+            &sysroot,
+            "usr/lib/extension-release.d/extension-release.my-ext",
+            "ID=_any\n",
+        );
+        assert!(parse_identity_probe(&run_identity_probe(dir.path(), None)).is_empty());
     }
 }

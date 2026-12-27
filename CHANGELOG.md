@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **`ext image` checks for OS identity files.** The build fails when an
+  extension contains `usr/lib/os-release` (systemd refuses to merge such an
+  extension), when a confext contains `etc/initrd-release` (a merged copy makes
+  systemd and avocadoctl treat the running system as the initrd), or when an
+  initrd-scoped sysext contains `usr/lib/initrd-release`. The error gives the
+  file, the package or overlay it came from, and how to remove it. A confext
+  with `etc/os-release` gets a warning and keeps the file. Sysext-only
+  extensions are not checked for `etc/` files, because a sysext does not merge
+  `/etc`. A new ext image format revision makes cached images rebuild once, so
+  existing projects are checked too.
+
 ## [1.3.0] - 2026-12-18
 
 ### Added
