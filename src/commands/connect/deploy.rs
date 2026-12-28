@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::commands::connect::client::{
     self, CohortInfo, ConnectClient, CreateDeploymentParams, CreateDeploymentRequest,
-    RuntimeListItem,
+    DeploymentInfo, RuntimeListItem,
 };
 use crate::utils::output::{print_info, print_success, print_warning, OutputLevel};
 use crate::utils::output_format::{
@@ -26,6 +26,29 @@ pub(crate) fn check_max_failures(flag: &str, value: Option<u32>) -> Result<()> {
         anyhow::bail!("{flag} must be between 1 and {MAX_FAILURES_LIMIT}");
     }
     Ok(())
+}
+
+/// Create the deployment and check that Connect stored the failure limit. A
+/// Connect that does not know `max_failures` ignores it and still answers 201,
+/// so without this check the deployment would run with no limit.
+async fn create_checked(
+    client: &ConnectClient,
+    org: &str,
+    project: &str,
+    req: &CreateDeploymentRequest,
+) -> Result<DeploymentInfo> {
+    let deployment = client.create_deployment(org, project, req).await?;
+    if let Some(limit) = req.deployment.max_failures {
+        if deployment.max_failures != Some(limit) {
+            anyhow::bail!(
+                "Connect created deployment '{}' (id: {}) without the failure limit of {limit}; \
+                 this Connect may not support failure limits. The deployment was not activated.",
+                deployment.name,
+                deployment.id
+            );
+        }
+    }
+    Ok(deployment)
 }
 
 /// Run a phase, emitting `running` → `success`/`failed` (+ `step_error`) so the
@@ -139,7 +162,7 @@ impl ConnectDeployCommand {
 
         let deployment = run_phase(
             PHASE_CREATE,
-            client.create_deployment(&self.org, &self.project, &req),
+            create_checked(&client, &self.org, &self.project, &req),
         )
         .await?;
 
@@ -349,7 +372,7 @@ pub async fn deploy_after_upload(params: &DeployAfterUploadParams<'_>) -> Result
         *max_failures,
     );
 
-    let deployment = client.create_deployment(org, project, &req).await?;
+    let deployment = create_checked(client, org, project, &req).await?;
 
     let final_status = if *activate {
         print_info("Activating deployment...", OutputLevel::Normal);

@@ -436,6 +436,9 @@ pub struct DeploymentInfo {
     pub filter_tags: Option<Vec<String>>,
     #[serde(default)]
     pub is_targeted: bool,
+    /// Absent when no limit is set, or when Connect does not know the field.
+    #[serde(default)]
+    pub max_failures: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
