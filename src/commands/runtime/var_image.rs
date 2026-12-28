@@ -459,13 +459,12 @@ echo "Docker image priming complete.""#,
 /// deadline take the larger value, a value stone omits counting as its
 /// default. Refuses, before stone runs, a union over 16 units or 16 commands.
 /// Writes nothing when the variable is unset or empty, so a runtime without
-/// health bundles the stone manifest as it is. Brace-free on purpose, like
-/// [`LINK_OR_COPY_PY`].
+/// health bundles the stone manifest as it is, nor when the stone manifest has
+/// no `update`: that board takes no OS updates, so there is no OS trial to
+/// configure, and stone refuses an `update` holding only `health`. Brace-free
+/// on purpose, like [`LINK_OR_COPY_PY`].
 pub(crate) const HEALTH_MERGE_PY: &str = r#"def merge_health(stone, rt, runtime, default_settle, default_deadline):
-    update = stone.get("update")
-    if not isinstance(update, dict):
-        update = dict()
-        stone["update"] = update
+    update = stone["update"]
     base = update.get("health")
     if not isinstance(base, dict):
         base = dict()
@@ -499,6 +498,8 @@ def merge_health_file(src, dst, runtime, default_settle, default_deadline):
     except ValueError as e:
         sys.stderr.write("ERROR: runtime '" + runtime + "': the stone manifest " + src + " is not valid JSON: " + str(e) + "\n")
         raise SystemExit(1)
+    if not isinstance(stone.get("update"), dict):
+        return
     merged = merge_health(stone, json.loads(raw), runtime, default_settle, default_deadline)
     with open(dst, "w") as f:
         json.dump(merged, f, indent=2)
@@ -667,7 +668,8 @@ fi
 # the runtime trial. The copy lives in the (just cleared) stone build dir, never
 # over $STONE_MANIFEST, which is the SDK's own file or the project's source and
 # is the same input on every build. A union over the limit stops the build here.
-# Without runtime health the manifest is bundled exactly as it is.
+# Without runtime health, or on a board whose manifest has no update section,
+# no copy is written and the manifest is bundled exactly as it is.
 if [ -n "${{AVOCADO_RUNTIME_HEALTH:-}}" ]; then
     STONE_HEALTH_MANIFEST="$STONE_BUILD_DIR/stone-manifest.health.json"
     mkdir -p "$STONE_BUILD_DIR"
@@ -676,7 +678,9 @@ import json, os, sys
 {health_merge}
 merge_health_file(sys.argv[1], sys.argv[2], sys.argv[3], {health_default_settle}, {health_default_deadline})
 HEALTHEOF
-    STONE_MANIFEST="$STONE_HEALTH_MANIFEST"
+    if [ -f "$STONE_HEALTH_MANIFEST" ]; then
+        STONE_MANIFEST="$STONE_HEALTH_MANIFEST"
+    fi
 fi
 
 echo -e "\033[94m[INFO]\033[0m Running stone bundle."
@@ -2012,11 +2016,41 @@ extensions:
         assert!(r.merged.is_none(), "nothing written for a bad manifest");
     }
 
+    /// The `runtime` and `update` sections of meta-avocado's
+    /// stone-qemuarm64.json, which declares an update and no health.
+    const STONE_QEMUARM64: &str = r#"{
+        "runtime": {"platform": "avocado-qemuarm64", "architecture": "arm64",
+            "provision_default": "img", "update_strategy": "uboot-ab"},
+        "update": {
+            "slot_detection": {"type": "uboot-env", "var": "avocado_boot_slot"},
+            "os_artifacts": {
+                "boot": {"image_key": "boot", "slot_partitions": ["boot-a", "boot-b"]},
+                "rootfs": {"image_key": "rootfs", "slot_partitions": ["rootfs-a", "rootfs-b"]}
+            },
+            "activate": {"type": "uboot-env", "set": {"avocado_boot_slot": "{inactive_slot}"}}
+        }
+    }"#;
+
+    /// The `runtime` section of meta-avocado's stone-reterminal.json, a board
+    /// with no `update` section.
+    const STONE_RETERMINAL: &str = r#"{
+        "runtime": {"platform": "avocado-reterminal", "architecture": "arm64",
+            "provision_default": "img"}
+    }"#;
+
+    #[test]
+    fn health_merge_leaves_a_manifest_without_an_update_section_alone() {
+        let h = runtime_health(&["app.service"], &["true"], 600);
+        let r = run_health_merge(STONE_RETERMINAL, Some(&h), "prod");
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        assert_eq!(r.merged, None, "stone refuses an update of only health");
+        assert_eq!(r.source_after, STONE_RETERMINAL);
+    }
+
     #[test]
     fn health_merge_only_the_runtime_declares() {
-        let stone = r#"{"version": 1, "update": {"slots": ["a", "b"]}}"#;
         let h = runtime_health(&["app.service"], &["true"], 600);
-        let r = run_health_merge(stone, Some(&h), "prod");
+        let r = run_health_merge(STONE_QEMUARM64, Some(&h), "prod");
         assert_eq!(r.code, Some(0), "{}", r.stderr);
         let merged = r.merged.expect("merged manifest written");
         assert_eq!(
@@ -2029,8 +2063,11 @@ extensions:
                 "deadline_seconds": 600,
             })
         );
-        assert_eq!(merged["update"]["slots"], serde_json::json!(["a", "b"]));
-        assert_eq!(merged["version"], 1);
+        // Everything but the added health is what stone was given before.
+        let mut rest = merged;
+        rest["update"].as_object_mut().unwrap().remove("health");
+        let source: serde_json::Value = serde_json::from_str(STONE_QEMUARM64).unwrap();
+        assert_eq!(rest, source);
     }
 
     #[test]
@@ -2200,10 +2237,11 @@ extensions:
             .find("echo -e \"\\033[94m[INFO]\\033[0m Running stone bundle.\"")
             .unwrap();
         let block = &ota[start..end];
-        let run = |health: Option<&str>| {
+        let gated = r#"{"update": {"health": {"units": ["a.service"]}}}"#;
+        let run = |stone: &str, health: Option<&str>| {
             let dir = TempDir::new().unwrap();
             let src = dir.path().join("stone.json");
-            std::fs::write(&src, r#"{"update": {"health": {"units": ["a.service"]}}}"#).unwrap();
+            std::fs::write(&src, stone).unwrap();
             let mut cmd = std::process::Command::new("bash");
             cmd.arg("-c")
                 .arg(format!("{block}\necho \"MANIFEST=$STONE_MANIFEST\"\n"))
@@ -2223,7 +2261,7 @@ extensions:
             )
         };
 
-        let (code, out, dir, src) = run(Some(&runtime_health(&["b.service"], &[], 300)));
+        let (code, out, dir, src) = run(gated, Some(&runtime_health(&["b.service"], &[], 300)));
         assert_eq!(code, Some(0));
         let merged = dir.path().join("stone/stone-manifest.health.json");
         assert!(
@@ -2238,16 +2276,20 @@ extensions:
         );
         assert!(std::fs::read_to_string(&src).unwrap().contains("a.service"));
 
-        let (code, out, _dir, src) = run(None);
-        assert_eq!(code, Some(0));
-        assert!(
-            out.contains(&format!("MANIFEST={}", src.display())),
-            "{out}"
-        );
+        // No runtime health, or a board with no update section: the original.
+        let h = runtime_health(&["b.service"], &[], 300);
+        for (stone, health) in [(gated, None), (STONE_RETERMINAL, Some(h.as_str()))] {
+            let (code, out, _dir, src) = run(stone, health);
+            assert_eq!(code, Some(0));
+            assert!(
+                out.contains(&format!("MANIFEST={}", src.display())),
+                "{out}"
+            );
+        }
 
         let many: Vec<String> = (0..16).map(|i| format!("r{i}.service")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        let (code, out, _dir, _src) = run(Some(&runtime_health(&many, &[], 300)));
+        let (code, out, _dir, _src) = run(gated, Some(&runtime_health(&many, &[], 300)));
         assert_eq!(code, Some(1));
         assert!(
             !out.contains("MANIFEST="),
