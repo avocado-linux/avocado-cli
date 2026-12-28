@@ -1181,7 +1181,7 @@
         "health": {
           "title": "Update health check",
           "type": "object",
-          "description": "Conditions the device must meet after an update boots before the update is committed. Declare at least one of units, commands or network. On a board that takes OS updates the block is part of the OS bundle, so adding, editing or removing it is an OS update: each device downloads the bundle, writes the other slot and reboots, even when the OS did not change.",
+          "description": "Conditions the device must meet after an update boots before the update is committed. Declare at least one of units, commands or network. On a board that takes OS updates the block is part of the OS bundle, so adding, editing or removing it is an OS update: each device downloads the bundle, writes the other slot and reboots, even when the OS did not change. On a board whose stone manifest has no update section it goes into the runtime manifest only.",
           "properties": {
             "units": {
               "type": "array",
