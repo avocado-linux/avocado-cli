@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **A runtime can declare a post-update `health` block.** Under
+  `runtimes.<name>.health`, `units`, `commands`, `network` (`none` or
+  `default-route`), `settle_seconds` and `deadline_seconds` describe what a
+  device must satisfy after an update before it reports the update as good.
+  The block is checked when the config loads: unknown keys, a `deadline_seconds`
+  outside 30 to 3600, a deadline less than 30 seconds after `settle_seconds`,
+  more than 16 `units` or `commands`, and malformed unit names or empty commands
+  are refused with an error naming the runtime and key. The config schema
+  describes the block. `avocado build` writes it into the runtime manifest's
+  `health`, and the same block is merged into the OS bundle's `update.health`,
+  after any conditions the stone manifest already declares. A board whose stone
+  manifest has no `update` section takes no OS updates, so there the block goes
+  into the runtime manifest only. Adding, editing or removing the block makes
+  the runtime build stale. On a board that takes OS updates it also changes the
+  OS bundle, so the next update is an OS update even when the OS did not change:
+  each device downloads the bundle, writes the other slot and reboots.
+- **`--max-failures` halts a deployment after N device failures.**
+  `avocado connect deploy --max-failures <N>` sends the threshold with the new
+  deployment, and `avocado connect upload --deploy-max-failures <N>` does the
+  same for the deployment created after an upload. Both require a value from 1
+  to 1000000 and refuse anything else before any login, upload or request. If
+  Connect does not return the threshold with the new deployment, as a Connect
+  without this feature does not, the command fails and leaves the deployment in
+  draft. A halt stops re-sends and offline devices from picking up the runtime,
+  but it cannot recall devices that were already nudged: activation reaches
+  every device in the cohort at once.
+
 ## [1.3.0] - 2026-12-18
 
 ### Added

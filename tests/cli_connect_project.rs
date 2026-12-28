@@ -1991,6 +1991,68 @@ fn deploy_activation_failure_warns_and_still_succeeds_with_draft_status() {
     assert!(all.contains("  Status:   draft"), "{all}");
 }
 
+/// A create reply whose `max_failures` is `limit`; `None` leaves the field out,
+/// as a Connect that does not know it does.
+fn created_with_limit(limit: Option<u32>) -> Reply {
+    let mut d = json!({"id": "d1", "name": "n", "status": "draft",
+                       "cohort_id": "c1", "runtime_id": "r-1"});
+    if let Some(n) = limit {
+        d["max_failures"] = json!(n);
+    }
+    Reply::json(201, json!({ "data": d }))
+}
+
+#[test]
+fn deploy_max_failures_not_stored_by_connect_fails_and_never_activates() {
+    // Field absent, and a value other than the one asked for.
+    for (returned, cause) in [
+        (None, "this Connect may not support failure limits"),
+        (Some(5), "Connect stored a failure limit of 5"),
+    ] {
+        let api = FakeConnect::start();
+        script_deploy_except(&api, &[SKIP_CREATE]);
+        api.on("POST", DEPLOYMENTS, created_with_limit(returned));
+        let env = Env::logged_in(&api, Some("o1"));
+        let mut a = deploy_args();
+        a.extend(["--name", "n", "--max-failures", "3", "--activate"]);
+        let out = env.run(&a, "");
+        assert_eq!(out.code, 1, "{returned:?}: {}", out.all());
+        assert!(
+            out.stderr.contains("d1") && out.stderr.contains("failure limit of 3"),
+            "{returned:?}: {}",
+            out.all()
+        );
+        assert!(
+            api.requests_to("PUT", &format!("{DEPLOYMENTS}/d1"))
+                .is_empty(),
+            "{returned:?}: left in draft"
+        );
+        assert!(!out.all().contains("created (id: d1)"), "{}", out.all());
+        assert!(out.stderr.contains(cause), "{returned:?}: {}", out.all());
+        assert!(
+            out.stderr.contains("still in draft") && out.stderr.contains("Delete it"),
+            "{returned:?}: {}",
+            out.all()
+        );
+    }
+}
+
+#[test]
+fn deploy_max_failures_stored_by_connect_activates() {
+    let api = FakeConnect::start();
+    script_deploy_except(&api, &[SKIP_CREATE]);
+    api.on("POST", DEPLOYMENTS, created_with_limit(Some(3)));
+    let env = Env::logged_in(&api, Some("o1"));
+    let mut a = deploy_args();
+    a.extend(["--name", "n", "--max-failures", "3", "--activate"]);
+    let out = env.run(&a, "");
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert_eq!(
+        api.requests_to("PUT", &format!("{DEPLOYMENTS}/d1")).len(),
+        1
+    );
+}
+
 #[test]
 fn deploy_cohort_without_a_name_prints_only_its_id() {
     let api = FakeConnect::start();
@@ -2350,6 +2412,7 @@ fn lib_params<'a>(
         description: Some("after upload"),
         tags,
         activate,
+        max_failures: None,
     }
 }
 
@@ -2406,6 +2469,37 @@ async fn deploy_after_upload_survives_an_activation_failure() {
 }
 
 #[tokio::test]
+async fn deploy_after_upload_limit_not_stored_by_connect_fails_and_never_activates() {
+    let api = FakeConnect::start();
+    script_deploy_except(&api, &[SKIP_CREATE]);
+    api.on("POST", DEPLOYMENTS, created_with_limit(None));
+    let client = lib_client(&api);
+    let mut params = lib_params(&client, Some("fixed"), &[], true);
+    params.max_failures = Some(3);
+    let err = deploy_after_upload(&params).await.unwrap_err().to_string();
+    assert!(
+        err.contains("d1") && err.contains("failure limit of 3"),
+        "{err}"
+    );
+    assert_eq!(api.requests().len(), 1, "{:?}", paths(&api));
+}
+
+#[tokio::test]
+async fn deploy_after_upload_limit_stored_by_connect_activates() {
+    let api = FakeConnect::start();
+    script_deploy_except(&api, &[SKIP_CREATE]);
+    api.on("POST", DEPLOYMENTS, created_with_limit(Some(3)));
+    let client = lib_client(&api);
+    let mut params = lib_params(&client, Some("fixed"), &[], true);
+    params.max_failures = Some(3);
+    deploy_after_upload(&params).await.unwrap();
+    assert_eq!(
+        api.requests_to("PUT", &format!("{DEPLOYMENTS}/d1")).len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn deploy_after_upload_propagates_a_create_failure() {
     let api = FakeConnect::start();
     api.on("POST", DEPLOYMENTS, Reply::raw(422, "bad cohort"));
@@ -2424,20 +2518,23 @@ async fn deploy_after_upload_propagates_a_create_failure() {
 
 #[test]
 fn validate_deploy_flags_requires_a_cohort_for_every_deploy_option() {
-    let msg =
-        "--deploy-cohort is required when using --deploy-name, --deploy-tag, or --deploy-activate";
-    let name = validate_deploy_flags(&None, &Some("n".into()), &[], false).unwrap_err();
+    let msg = "--deploy-cohort is required when using --deploy-name, --deploy-tag, \
+               --deploy-activate, or --deploy-max-failures";
+    let name = validate_deploy_flags(&None, &Some("n".into()), &[], false, None).unwrap_err();
     assert_eq!(name.to_string(), msg);
-    let tag = validate_deploy_flags(&None, &None, &["t".to_string()], false).unwrap_err();
+    let tag = validate_deploy_flags(&None, &None, &["t".to_string()], false, None).unwrap_err();
     assert_eq!(tag.to_string(), msg);
-    let act = validate_deploy_flags(&None, &None, &[], true).unwrap_err();
+    let act = validate_deploy_flags(&None, &None, &[], true, None).unwrap_err();
     assert_eq!(act.to_string(), msg);
-    assert!(validate_deploy_flags(&None, &None, &[], false).is_ok());
+    let max = validate_deploy_flags(&None, &None, &[], false, Some(3)).unwrap_err();
+    assert_eq!(max.to_string(), msg);
+    assert!(validate_deploy_flags(&None, &None, &[], false, None).is_ok());
     assert!(validate_deploy_flags(
         &Some("c".into()),
         &Some("n".into()),
         &["t".to_string()],
-        true
+        true,
+        Some(3)
     )
     .is_ok());
 }

@@ -49,6 +49,45 @@ pub(crate) const LINK_OR_COPY_PY: &str = r#"def link_or_copy(src, dst):
     except OSError:
         shutil.copy2(real, dst)
 "#;
+/// Python helper spliced into the build script's manifest block: writes the
+/// runtime's `health` (exported as JSON in `AVOCADO_RUNTIME_HEALTH`, defaults
+/// already filled) into the manifest, and no key when the variable is unset or
+/// empty. Brace-free on purpose, like [`LINK_OR_COPY_PY`].
+pub(crate) const MANIFEST_HEALTH_PY: &str = r#"def apply_runtime_health(manifest):
+    raw = os.environ.get("AVOCADO_RUNTIME_HEALTH", "")
+    if raw:
+        manifest["health"] = json.loads(raw)
+"#;
+
+/// The runtime's `health` as the manifest carries it, every default filled, or
+/// `None` when the runtime declares none.
+fn runtime_health_json(
+    merged_runtime: &serde_yaml::Value,
+    runtime_name: &str,
+) -> Result<Option<String>> {
+    use crate::utils::config::{
+        HealthConfig, HEALTH_DEFAULT_DEADLINE_SECONDS, HEALTH_DEFAULT_SETTLE_SECONDS,
+    };
+    // Read from the target-merged runtime so a `target-<t>:` declaration or
+    // override counts, like every other per-runtime setting.
+    let Some(value) = merged_runtime.get("health").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let health: HealthConfig = serde_yaml::from_value(value.clone())
+        .with_context(|| format!("runtimes.{runtime_name}.health: invalid health block"))?;
+    health.validate(runtime_name)?;
+    Ok(Some(
+        serde_json::json!({
+            "units": health.units.clone().unwrap_or_default(),
+            "commands": health.commands.clone().unwrap_or_default(),
+            "network": health.network.as_deref().unwrap_or("none"),
+            "settle_seconds": health.settle_seconds.unwrap_or(HEALTH_DEFAULT_SETTLE_SECONDS),
+            "deadline_seconds": health.deadline_seconds.unwrap_or(HEALTH_DEFAULT_DEADLINE_SECONDS),
+        })
+        .to_string(),
+    ))
+}
+
 /// Which sysroot image sections a runtime build may replace with a reuse stub:
 /// the host found the section's stamp current for every input, install digest
 /// included. The gate still checks in-container that the image and its
@@ -1894,6 +1933,17 @@ fi"#
 
         let namespace_uuid = crate::utils::update_repo::AVOCADO_IMAGE_NAMESPACE.to_string();
 
+        // Single-quoted so the JSON reaches python untouched; empty when the
+        // runtime declares no health, so the manifest gets no key.
+        let health_export = runtime_health_json(&merged_runtime, &self.runtime_name)?
+            .map(|json| {
+                format!(
+                    "export AVOCADO_RUNTIME_HEALTH={}",
+                    crate::utils::shell::shell_escape(&json)
+                )
+            })
+            .unwrap_or_default();
+
         let manifest_section = format!(
             r#"
 # Generate Avocado Runtime Manifest with content-addressable image IDs
@@ -1921,6 +1971,7 @@ export AVOCADO_EXT_DISABLED="{ext_disabled_str}"
 export AVOCADO_ROOTFS_IMAGE_TYPE="{rootfs_image_type}"
 export AVOCADO_INITRAMFS_IMAGE_TYPE="{initramfs_image_type}"
 export AVOCADO_KERNEL_IMAGE_TYPE="{kernel_image_type}"
+{health_export}
 
 # sign_amf <manifest-path>: sign the AMF at the given path with the
 # KAB_KEYSET_FILE-pointed keyset. Idempotent — replaces any existing
@@ -2021,7 +2072,7 @@ echo "Computing content-addressable image IDs..."
 python3 << 'PYEOF'
 import json, hashlib, uuid, os, shutil, struct, sys
 {link_or_copy}
-
+{manifest_health}
 namespace = uuid.UUID(os.environ["AVOCADO_NS_UUID"])
 runtime_ext_dir = os.environ["AVOCADO_RT_EXT_DIR"]
 images_dir = os.environ["AVOCADO_IMAGES_DIR"]
@@ -2203,6 +2254,7 @@ if initramfs_entry:
 if kernel_entry:
     manifest["kernel"] = kernel_entry
 manifest["extensions"] = extensions
+apply_runtime_health(manifest)
 
 with open(manifest_path, "w") as f:
     json.dump(manifest, f, indent=2)
@@ -2273,6 +2325,8 @@ echo "Set active runtime -> runtimes/$BUILD_ID""#,
             initramfs_image_type = initramfs_image_type,
             kernel_image_type = kernel_image_type,
             link_or_copy = LINK_OR_COPY_PY,
+            manifest_health = MANIFEST_HEALTH_PY,
+            health_export = health_export,
         );
 
         // Generate update authority (root.json) for verified updates.
@@ -6082,6 +6136,151 @@ runtimes:
             "linked the target, not the symlink"
         );
         assert_eq!(m.ino(), a.ino(), "same inode as the real file");
+    }
+
+    /// Run the manifest `health` helper the way the build script does: the
+    /// variable in, the written manifest out.
+    fn run_manifest_health(health_json: Option<&str>) -> serde_json::Value {
+        let dir = TempDir::new().unwrap();
+        let script = format!(
+            "import json, os\n{MANIFEST_HEALTH_PY}\nmanifest = {{\"id\": \"x\"}}\n\
+             apply_runtime_health(manifest)\nprint(json.dumps(manifest))\n"
+        );
+        let mut cmd = std::process::Command::new("python3");
+        cmd.current_dir(dir.path()).arg("-c").arg(&script);
+        cmd.env_remove("AVOCADO_RUNTIME_HEALTH");
+        if let Some(v) = health_json {
+            cmd.env("AVOCADO_RUNTIME_HEALTH", v);
+        }
+        let out = cmd.output().expect("python3 on PATH");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// The JSON the generated script exports for a runtime's `health`, with
+    /// the shell quoting undone; `None` when the script exports nothing.
+    fn health_export_for(yaml_health: &str) -> Option<String> {
+        let tmp = TempDir::new().unwrap();
+        let yaml = format!("{DEV_RUNTIME_HEAD}{yaml_health}");
+        let script = dev_build_script(&tmp, &yaml);
+        let line = script
+            .lines()
+            .find(|l| l.starts_with("export AVOCADO_RUNTIME_HEALTH="))?;
+        let quoted = line.trim_start_matches("export AVOCADO_RUNTIME_HEALTH=");
+        let inner = quoted
+            .strip_prefix('\'')
+            .unwrap()
+            .strip_suffix('\'')
+            .unwrap();
+        Some(inner.replace("'\\''", "'"))
+    }
+
+    #[test]
+    fn runtime_manifest_health_is_written_with_defaults_filled() {
+        let export = health_export_for("    health:\n      units: [app.service]\n").unwrap();
+        let manifest = run_manifest_health(Some(&export));
+        assert_eq!(
+            manifest["health"],
+            serde_json::json!({
+                "units": ["app.service"],
+                "commands": [],
+                "network": "none",
+                "settle_seconds": 10,
+                "deadline_seconds": 300,
+            })
+        );
+        assert_eq!(manifest["id"], "x", "the rest of the manifest is untouched");
+    }
+
+    #[test]
+    fn runtime_manifest_health_keeps_declared_values() {
+        let export = health_export_for(
+            "    health:\n      commands: [[\"/bin/it's\", \"--ok\"]]\n      network: default-route\n      settle_seconds: 20\n      deadline_seconds: 600\n",
+        )
+        .unwrap();
+        let manifest = run_manifest_health(Some(&export));
+        assert_eq!(
+            manifest["health"],
+            serde_json::json!({
+                "units": [],
+                "commands": [["/bin/it's", "--ok"]],
+                "network": "default-route",
+                "settle_seconds": 20,
+                "deadline_seconds": 600,
+            })
+        );
+    }
+
+    #[test]
+    fn runtime_manifest_health_absent_writes_no_key() {
+        assert_eq!(health_export_for(""), None, "no export without health");
+        let manifest = run_manifest_health(None);
+        assert!(manifest.get("health").is_none());
+    }
+
+    #[test]
+    fn runtime_manifest_health_declared_only_under_target_is_honoured() {
+        let export = health_export_for(
+            "    target-qemux86-64:\n      health:\n        units: [t.service]\n",
+        )
+        .expect("a per-target health reaches the manifest export");
+        let manifest = run_manifest_health(Some(&export));
+        assert_eq!(
+            manifest["health"]["units"],
+            serde_json::json!(["t.service"])
+        );
+        assert_eq!(manifest["health"]["deadline_seconds"], 300);
+    }
+
+    #[test]
+    fn runtime_manifest_health_target_override_wins_over_base() {
+        let export = health_export_for(
+            "    health:\n      units: [a.service]\n      deadline_seconds: 100\n    target-qemux86-64:\n      health:\n        deadline_seconds: 900\n",
+        )
+        .unwrap();
+        let manifest = run_manifest_health(Some(&export));
+        assert_eq!(
+            manifest["health"]["units"],
+            serde_json::json!(["a.service"])
+        );
+        assert_eq!(manifest["health"]["deadline_seconds"], 900);
+    }
+
+    #[test]
+    fn runtime_manifest_health_malformed_per_target_block_fails_naming_runtime_and_key() {
+        let tmp = TempDir::new().unwrap();
+        let yaml = format!(
+            "{DEV_RUNTIME_HEAD}    target-qemux86-64:\n      health:\n        units: [a.service]\n        deadline_seconds: 10\n"
+        );
+        let path = create_test_config_file(&tmp, &yaml);
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        let cmd = RuntimeBuildCommand::new(
+            "dev".to_string(),
+            path,
+            false,
+            Some("qemux86-64".to_string()),
+            None,
+            None,
+        );
+        let config = Config::load(&cmd.config_path).unwrap();
+        let err = cmd
+            .create_build_script(
+                &config,
+                &parsed,
+                "qemux86-64",
+                &[],
+                SysrootImageReuse::default(),
+            )
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("runtimes.dev.health.deadline_seconds"),
+            "{msg}"
+        );
     }
 
     /// The build script stages images by link and clones its work trees, so

@@ -252,6 +252,7 @@ mod tests {
                 initramfs: None,
                 var: None,
                 container_dev: None,
+                health: None,
             },
         )
     }

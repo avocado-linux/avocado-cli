@@ -134,6 +134,7 @@ pub struct ConnectUploadCommand {
     pub deploy_name: Option<String>,
     pub deploy_tags: Vec<String>,
     pub deploy_activate: bool,
+    pub deploy_max_failures: Option<u32>,
     pub output: OutputFormat,
 }
 
@@ -177,12 +178,15 @@ impl ConnectUploadCommand {
     }
 
     async fn execute_inner(&self) -> Result<()> {
+        super::deploy::check_max_failures("--deploy-max-failures", self.deploy_max_failures)?;
+
         // 0. Validate deploy-after-upload flags
         super::deploy::validate_deploy_flags(
             &self.deploy_cohort,
             &self.deploy_name,
             &self.deploy_tags,
             self.deploy_activate,
+            self.deploy_max_failures,
         )?;
 
         // 1. Load config and resolve profile
@@ -826,6 +830,7 @@ impl ConnectUploadCommand {
                 description: self.description.as_deref(),
                 tags: &self.deploy_tags,
                 activate: self.deploy_activate,
+                max_failures: self.deploy_max_failures,
             })
             .await?;
         }
@@ -1864,8 +1869,32 @@ mod tests {
             deploy_name: None,
             deploy_tags: vec![],
             deploy_activate: false,
+            deploy_max_failures: None,
             output: OutputFormat::Human,
         }
+    }
+
+    #[tokio::test]
+    async fn upload_max_failures_zero_fails_locally_naming_the_flag() {
+        let mut cmd = upload_command();
+        cmd.deploy_cohort = Some("c".into());
+        cmd.deploy_max_failures = Some(0);
+        // Fails before the login lookup, so no request can have been built.
+        let err = cmd.execute().await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--deploy-max-failures"), "{msg}");
+        assert!(!msg.contains("Not logged in"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn upload_max_failures_above_limit_fails_locally_naming_the_flag() {
+        let mut cmd = upload_command();
+        cmd.deploy_cohort = Some("c".into());
+        cmd.deploy_max_failures = Some(1_000_001);
+        let err = cmd.execute().await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--deploy-max-failures"), "{msg}");
+        assert!(msg.contains("between 1 and 1000000"), "{msg}");
     }
 
     #[tokio::test]

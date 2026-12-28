@@ -3446,6 +3446,14 @@ pub fn compute_runtime_build_input_hash(
             var.clone(),
         );
     }
+    // Written into the runtime manifest and the OS bundle by this step. A null
+    // block builds like an absent one, so it hashes like one.
+    if let Some(health) = merged_runtime.get("health").filter(|v| !v.is_null()) {
+        hash_data.insert(
+            serde_yaml::Value::String(format!("runtime.{runtime_name}.health")),
+            health.clone(),
+        );
+    }
     if let Some(post_build) = merged_runtime.get("post_build").and_then(|v| v.as_str()) {
         fold_file_content(
             &mut hash_data,
@@ -5753,6 +5761,31 @@ kernel:
 
         // Hashes should differ when kernel config is added
         assert_ne!(hash_without.config_hash, hash_with.config_hash);
+    }
+
+    /// `health` is written into the runtime manifest and the OS bundle at
+    /// build time, so adding, editing or removing it must rebuild the runtime.
+    /// A runtime without one keeps the hash it had before the key existed.
+    #[test]
+    fn a_health_edit_moves_the_runtime_build_hash() {
+        let hash = |health: &str| {
+            let runtime: serde_yaml::Value =
+                serde_yaml::from_str(&format!("target: \"x86_64\"\n{health}")).unwrap();
+            compute_runtime_build_input_hash(
+                &runtime,
+                "dev",
+                &serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+                std::path::Path::new("."),
+                &Default::default(),
+            )
+            .unwrap()
+            .config_hash
+        };
+        let absent = hash("");
+        let declared = hash("health:\n  units: [a.service]\n");
+        assert_ne!(absent, declared);
+        assert_ne!(declared, hash("health:\n  units: [b.service]\n"));
+        assert_eq!(absent, hash("health: null\n"));
     }
 
     /// The command line export falls back to the top-level `kernel:` block for

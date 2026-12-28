@@ -169,3 +169,52 @@ fn distro_org_is_accepted_as_one_url_safe_segment() {
     ));
     assert!(!accepts("distro:\n  org: 5\n"));
 }
+
+const HEALTH_OK: &str = "runtimes:\n  dev:\n    health:\n      units: [peridiod.service]\n      commands:\n        - [/bin/true, --check]\n      network: default-route\n      settle_seconds: 10\n      deadline_seconds: 300\n";
+
+#[test]
+fn runtime_health_schema_valid_block_passes() {
+    assert!(accepts(HEALTH_OK));
+}
+
+#[test]
+fn runtime_health_schema_unknown_key_fails_naming_it() {
+    let yaml = format!("{HEALTH_OK}      retries: 3\n");
+    let cfg = config(&yaml);
+    let errors: Vec<String> = validator()
+        .iter_errors(&cfg)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(!errors.is_empty());
+    assert!(errors.iter().any(|e| e.contains("retries")), "{errors:?}");
+}
+
+#[test]
+fn runtime_health_schema_absent_passes() {
+    assert!(accepts("runtimes:\n  dev:\n    target: x\n"));
+}
+
+#[test]
+fn runtime_health_schema_bounds() {
+    let h = |body: &str| accepts(&format!("runtimes:\n  dev:\n    health:\n{body}"));
+    assert!(h("      units: [a.service]\n      deadline_seconds: 30\n"));
+    assert!(h(
+        "      units: [a.service]\n      deadline_seconds: 3600\n"
+    ));
+    assert!(!h("      units: [a.service]\n      deadline_seconds: 29\n"));
+    assert!(!h(
+        "      units: [a.service]\n      deadline_seconds: 3601\n"
+    ));
+    assert!(!h("      units: [a.service]\n      network: lan\n"));
+    assert!(!h("      units: [a.service]\n      settle_seconds: -1\n"));
+    let many = (0..17)
+        .map(|i| format!("u{i}.service"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(!h(&format!("      units: [{many}]\n")));
+    let cmds = (0..17)
+        .map(|_| "[/bin/true]")
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(!h(&format!("      commands: [{cmds}]\n")));
+}
