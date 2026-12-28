@@ -680,6 +680,8 @@ merge_health_file(sys.argv[1], sys.argv[2], sys.argv[3], {health_default_settle}
 HEALTHEOF
     if [ -f "$STONE_HEALTH_MANIFEST" ]; then
         STONE_MANIFEST="$STONE_HEALTH_MANIFEST"
+    else
+        echo -e "\033[94m[INFO]\033[0m The stone manifest has no update section, so the health of runtime '$RUNTIME_NAME' is not in the OS bundle: health goes into the runtime manifest only."
     fi
 fi
 
@@ -2283,6 +2285,12 @@ extensions:
             assert_eq!(code, Some(0));
             assert!(
                 out.contains(&format!("MANIFEST={}", src.display())),
+                "{out}"
+            );
+            // Declared health that misses the OS bundle is said in the output.
+            assert_eq!(
+                out.contains("health goes into the runtime manifest only"),
+                health.is_some(),
                 "{out}"
             );
         }
