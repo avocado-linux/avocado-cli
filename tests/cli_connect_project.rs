@@ -2005,7 +2005,10 @@ fn created_with_limit(limit: Option<u32>) -> Reply {
 #[test]
 fn deploy_max_failures_not_stored_by_connect_fails_and_never_activates() {
     // Field absent, and a value other than the one asked for.
-    for returned in [None, Some(5)] {
+    for (returned, cause) in [
+        (None, "this Connect may not support failure limits"),
+        (Some(5), "Connect stored a failure limit of 5"),
+    ] {
         let api = FakeConnect::start();
         script_deploy_except(&api, &[SKIP_CREATE]);
         api.on("POST", DEPLOYMENTS, created_with_limit(returned));
@@ -2025,6 +2028,12 @@ fn deploy_max_failures_not_stored_by_connect_fails_and_never_activates() {
             "{returned:?}: left in draft"
         );
         assert!(!out.all().contains("created (id: d1)"), "{}", out.all());
+        assert!(out.stderr.contains(cause), "{returned:?}: {}", out.all());
+        assert!(
+            out.stderr.contains("still in draft") && out.stderr.contains("Delete it"),
+            "{returned:?}: {}",
+            out.all()
+        );
     }
 }
 

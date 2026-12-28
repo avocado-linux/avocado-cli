@@ -40,9 +40,14 @@ async fn create_checked(
     let deployment = client.create_deployment(org, project, req).await?;
     if let Some(limit) = req.deployment.max_failures {
         if deployment.max_failures != Some(limit) {
+            let cause = match deployment.max_failures {
+                Some(stored) => format!("Connect stored a failure limit of {stored}"),
+                None => "this Connect may not support failure limits".to_string(),
+            };
             anyhow::bail!(
-                "Connect created deployment '{}' (id: {}) without the failure limit of {limit}; \
-                 this Connect may not support failure limits. The deployment was not activated.",
+                "Deployment '{}' (id: {}) was created without the requested failure limit of \
+                 {limit}: {cause}. It was not activated and is still in draft. Delete it in \
+                 Connect: activating it would not apply the requested limit.",
                 deployment.name,
                 deployment.id
             );
