@@ -155,7 +155,7 @@ impl VersionSource {
             bail!("`version.file` '{}' resolved to an empty string", self.file);
         }
 
-        crate::utils::version::validate_semver(&raw).with_context(|| match &self.key {
+        crate::utils::version::check_ext_version(&raw).with_context(|| match &self.key {
             Some(key) => format!(
                 "'{}' at key '{key}' in '{}' is not a valid version",
                 raw, self.file

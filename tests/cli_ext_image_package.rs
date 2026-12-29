@@ -1041,7 +1041,7 @@ fn package_missing_version_is_refused() {
 #[test]
 fn package_invalid_semver_is_refused() {
     let yaml = config(
-        "  myext:\n    version: \"1.2\"\n    types:\n      - sysext\n",
+        "  myext:\n    version: \"1\"\n    types:\n      - sysext\n",
         NO_RUNTIMES,
     );
     let ran = simple(

@@ -7,13 +7,18 @@ use semver::{Version, VersionReq};
 /// which is little help when the value was merged in from a remote extension's
 /// own `avocado.yaml` several hops away.
 pub fn validate_ext_version(ext_name: &str, version: &str, source_path: &str) -> Result<()> {
-    validate_semver(version).with_context(|| {
+    check_ext_version(version).with_context(|| {
         format!(
             "Extension '{ext_name}' has invalid version '{version}' (from {source_path}). \
-             Version must be in semantic versioning format \
-             (e.g., '1.0.0', '2.1.3', '1.0.0-rc.1', '1.0.0+build.5')"
+             Version must be MAJOR.MINOR[.PATCH] with an optional pre-release or build suffix \
+             (e.g., '2.0', '1.0.0', '1.0.0-rc.1', '1.0.0+build.5')"
         )
     })
+}
+
+/// Like [`validate_semver`], but PATCH may be left out (e.g. "2.0").
+pub fn check_ext_version(version: &str) -> Result<()> {
+    check_components(version, 2)
 }
 
 /// Validate semantic versioning format (X.Y.Z where X, Y, Z are non-negative integers).
@@ -21,11 +26,15 @@ pub fn validate_ext_version(ext_name: &str, version: &str, source_path: &str) ->
 /// Accepts standard semver with optional pre-release and build metadata
 /// (e.g., "1.0.0", "2024.0.0", "1.0.0-alpha", "1.0.0+build").
 pub fn validate_semver(version: &str) -> Result<()> {
+    check_components(version, 3)
+}
+
+fn check_components(version: &str, min: usize) -> Result<()> {
     let parts: Vec<&str> = version.split('.').collect();
 
-    if parts.len() < 3 {
+    if parts.len() < min {
         return Err(anyhow::anyhow!(
-            "Version must follow semantic versioning format with at least MAJOR.MINOR.PATCH components (e.g., '1.0.0', '2.1.3')"
+            "Version must have at least {min} dot-separated numbers"
         ));
     }
 
@@ -200,6 +209,19 @@ mod tests {
         assert!(validate_semver("*").is_err());
         assert!(validate_semver("2024.*").is_err());
         assert!(validate_semver("abc.def.ghi").is_err());
+    }
+
+    #[test]
+    fn ext_versions_may_leave_out_patch() {
+        for ok in ["2.0", "2.0-rc.1", "2.0+build.5", "2.0.0", "0.0.0-SNAPSHOT"] {
+            assert!(check_ext_version(ok).is_ok(), "{ok}");
+        }
+        for bad in ["2", "2.", "2.x", "x.0", ""] {
+            assert!(check_ext_version(bad).is_err(), "{bad}");
+        }
+        assert!(validate_semver("2.0").is_err());
+        let err = validate_ext_version("app", "2", "avocado.yaml").unwrap_err();
+        assert!(format!("{err:#}").contains("at least 2 dot-separated numbers"));
     }
 
     #[test]
