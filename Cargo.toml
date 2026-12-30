@@ -34,7 +34,7 @@ rpm = { version = "0.30.2", default-features = false }
 clap = { version = "4.0", features = ["derive"] }
 clap_complete = { version = "4", features = ["unstable-dynamic"] }
 serde_json = "1.0"
-serde_jcs = "0.2"
+serde_jcs = "1.0"
 tokio = { version = "1.0", features = [
     "macros",
     "rt-multi-thread",
