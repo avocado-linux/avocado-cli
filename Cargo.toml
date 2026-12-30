@@ -106,7 +106,7 @@ rcgen = { version = "0.14", default-features = false, features = [
     "pem",
     "aws_lc_rs",
 ] }
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 # Docker Engine API client behind `utils::engine`, so container commands need
 # no docker CLI on the host. Default features only: unix socket, named pipe and
 # plain HTTP; no TLS or ssh transport.
