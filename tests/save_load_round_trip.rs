@@ -10,7 +10,6 @@ mod fake_engine;
 
 use fake_engine::FakeEngine;
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -126,35 +125,13 @@ fn combined(out: &Output) -> String {
     )
 }
 
-struct Saved {
-    path: String,
-    kind: tar::EntryType,
-    data: Vec<u8>,
-}
-
-fn entries(archive: &Path) -> Vec<Saved> {
+fn entry_paths(archive: &Path) -> Vec<String> {
     let gz = flate2::read::GzDecoder::new(fs::File::open(archive).unwrap());
     let mut ar = tar::Archive::new(gz);
     ar.entries()
         .unwrap()
-        .map(|e| {
-            let mut e = e.unwrap();
-            let mut data = Vec::new();
-            e.read_to_end(&mut data).unwrap();
-            Saved {
-                path: e.path().unwrap().to_string_lossy().into_owned(),
-                kind: e.header().entry_type(),
-                data,
-            }
-        })
+        .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
         .collect()
-}
-
-fn entry<'a>(saved: &'a [Saved], path: &str) -> &'a Saved {
-    saved
-        .iter()
-        .find(|s| s.path.trim_end_matches('/') == path)
-        .unwrap_or_else(|| panic!("save wrote no {path}"))
 }
 
 /// A staged overlay label as a build leaves it: a `..` link, an absolute link
@@ -191,53 +168,121 @@ fn staged_project(fx: &Fixture, name: &str) -> PathBuf {
     stage_overlay(&avocado);
     fs::create_dir_all(avocado.join("cache")).unwrap();
     fs::write(avocado.join("cache/x.bin"), "cached").unwrap();
+    symlink("/dev/null", avocado.join("null")).unwrap();
     project
 }
 
+fn assert_has_no_staging(archive: &Path) {
+    let mut paths = entry_paths(archive);
+    paths.retain(|path| path.contains("overlay-staging"));
+    assert!(paths.is_empty(), "save archived staging: {paths:?}");
+}
+
 #[test]
-fn save_flattens_staged_overlay_links_and_load_restores_the_project_without_staging() {
+fn save_leaves_out_staged_overlays_and_load_restores_the_rest() {
     let fx = Fixture::new();
     let project = staged_project(&fx, "staged");
+    // Resolves in the target rootfs, not on the host.
+    symlink(
+        "../usr/lib/foo",
+        project.join(".avocado/overlay-staging/rt/foo"),
+    )
+    .unwrap();
 
     let archive = fx.save(&project);
 
-    // `save` follows symlinks, so no link survives into the archive. A relative
-    // link becomes a copy of its target and /dev/null becomes a device node.
-    let saved = entries(&archive);
-    let staged = "avocado-state/config/.avocado/overlay-staging/rt/etc";
-    let wants = entry(
-        &saved,
-        &format!("{staged}/systemd/system/multi-user.target.wants/x.service"),
-    );
-    assert_eq!(wants.kind, tar::EntryType::Regular);
-    assert_eq!(wants.data, b"[Service]\n");
-    let masked = entry(&saved, &format!("{staged}/systemd/system/masked.service"));
-    assert_eq!(masked.kind, tar::EntryType::Char);
-    assert_eq!(
-        entry(&saved, &format!("{staged}/app.conf")).data,
-        b"plain staged file"
-    );
-    assert!(
-        saved.iter().all(|s| s.kind != tar::EntryType::Symlink),
-        "save wrote a symlink"
-    );
-
+    assert_has_no_staging(&archive);
     assert_loads_without_staging(&fx, &archive);
 }
 
 #[test]
-fn save_include_src_with_staged_overlay_loads_without_staging() {
+fn save_include_src_leaves_out_staged_overlays() {
     let fx = Fixture::new();
     let project = staged_project(&fx, "staged-src");
 
     let archive = fx.save_with(&project, &["--include-src"]);
 
-    let saved = entries(&archive);
-    let masked = entry(
-        &saved,
-        "avocado-state/src/.avocado/overlay-staging/rt/etc/systemd/system/masked.service",
-    );
-    assert_eq!(masked.kind, tar::EntryType::Char);
-
+    assert_has_no_staging(&archive);
     assert_loads_without_staging(&fx, &archive);
+}
+
+#[test]
+fn save_include_src_leaves_out_the_archive_it_is_writing() {
+    let fx = Fixture::new();
+    let project = staged_project(&fx, "inside");
+    fs::create_dir(project.join("out")).unwrap();
+
+    for output in ["a.tar.gz", "z.tar.gz", "out/o.tar.gz", ".avocado/v.tar.gz"] {
+        let out = fx.run(&project, &["save", "-o", output, "--include-src"]);
+        assert!(out.status.success(), "save failed: {}", combined(&out));
+
+        let archive = project.join(output);
+        let paths = entry_paths(&archive);
+        assert!(!paths.iter().any(|p| p.ends_with(output)), "{paths:?}");
+        assert_loads_without_staging(&fx, &archive);
+        fs::remove_file(archive).unwrap();
+        fs::remove_dir_all(fx.work.path().join("restored")).unwrap();
+    }
+}
+
+#[test]
+fn save_include_src_copies_links_except_those_it_cannot_follow() {
+    let fx = Fixture::new();
+    let project = fx.project("links");
+    fs::create_dir_all(project.join("dir/sub")).unwrap();
+    fs::create_dir(project.join("other")).unwrap();
+    fs::write(project.join("dir/file"), "inside").unwrap();
+    let outside = fx.work.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), "outside").unwrap();
+    fs::rename(project.join("avocado.yaml"), project.join("conf.yaml")).unwrap();
+
+    let kept = [
+        ("self", "."),
+        ("dir/sub/up", "../.."),
+        ("dangling", "missing/file"),
+        ("dangling-absolute", "/nonexistent/file"),
+    ];
+    for (link, target) in kept {
+        symlink(target, project.join(link)).unwrap();
+    }
+    for (link, target) in [
+        ("to-dir", "dir"),
+        ("dir/sub/to-file", "../file"),
+        ("to-outside", "../outside"),
+        ("masked.service", "/dev/null"),
+        // `load` refuses this one as a link.
+        ("avocado.yaml", "conf.yaml"),
+        // Each leads into the other.
+        ("dir/to-other", "../other"),
+        ("other/to-dir", "../dir"),
+    ] {
+        symlink(target, project.join(link)).unwrap();
+    }
+
+    let archive = fx.save_with(&project, &["--include-src"]);
+    let (dest, out) = fx.load(&archive);
+
+    assert!(out.status.success(), "load failed: {}", combined(&out));
+    for (link, target) in kept {
+        assert_eq!(
+            fs::read_link(dest.join(link)).unwrap(),
+            Path::new(target),
+            "{link}"
+        );
+    }
+    for (copy, content) in [
+        ("to-dir/file", "inside"),
+        ("dir/sub/to-file", "inside"),
+        ("to-outside/file", "outside"),
+        ("masked.service", ""),
+        ("avocado.yaml", CONFIG),
+    ] {
+        let path = dest.join(copy);
+        assert!(path.symlink_metadata().unwrap().is_file(), "{copy}");
+        assert_eq!(fs::read_to_string(path).unwrap(), content);
+    }
+    for dir in ["to-dir", "to-outside", "dir/to-other", "other/to-dir"] {
+        assert!(dest.join(dir).symlink_metadata().unwrap().is_dir(), "{dir}");
+    }
 }

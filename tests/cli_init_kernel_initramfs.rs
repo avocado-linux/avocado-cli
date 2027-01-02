@@ -1371,15 +1371,15 @@ fn dir_entry(path: &str, kind: &str, download: Option<&str>) -> String {
 }
 
 /// A reference `demo` with a file, an executable, a directory holding a file,
-/// a symlink and a submodule that itself holds a file, a directory and a
-/// nested submodule.
+/// symlinks to a directory and to a file, and a submodule that itself holds a
+/// file, a directory, symlinks and a nested submodule.
 fn demo_reference(stub: &Stub, supported: &str) {
     let base = stub.url();
     stub.route(
         &format!("{REF_API}/contents/demo"),
         200,
         &format!(
-            "[{},{},{},{},{}]",
+            "[{},{},{},{},{},{},{}]",
             dir_entry(
                 "demo/avocado.yaml",
                 "file",
@@ -1387,7 +1387,14 @@ fn demo_reference(stub: &Stub, supported: &str) {
             ),
             dir_entry("demo/run.sh", "file", Some(&format!("{base}/raw/run.sh"))),
             dir_entry("demo/sub", "dir", None),
-            dir_entry("demo/link", "symlink", None),
+            // GitHub types a link to a file as `file`; only the tree mode tells.
+            dir_entry("demo/link", "symlink", Some(&format!("{base}/raw/link"))),
+            dir_entry("demo/abs", "symlink", Some(&format!("{base}/raw/abs"))),
+            dir_entry(
+                "demo/file-link",
+                "file",
+                Some(&format!("{base}/raw/file-link"))
+            ),
             "{\"path\":\"demo/vendor\",\"type\":\"submodule\",\"download_url\":null,\
              \"sha\":\"cafe01\",\"submodule_git_url\":\"https://github.com/other/vend.git\"}"
         ),
@@ -1405,6 +1412,9 @@ fn demo_reference(stub: &Stub, supported: &str) {
         &format!("{supported}default_target: qemux86-64\n"),
     );
     stub.route("/raw/run.sh", 200, "#!/bin/sh\necho hi\n");
+    stub.route("/raw/link", 200, "sub");
+    stub.route("/raw/abs", 200, "/usr/lib/foo.service");
+    stub.route("/raw/file-link", 200, "sub/inner.txt");
     stub.route(
         &format!("{REF_API}/contents/demo/sub"),
         200,
@@ -1423,20 +1433,24 @@ fn demo_reference(stub: &Stub, supported: &str) {
         200,
         "{\"tree\":[\
          {\"path\":\"demo/run.sh\",\"mode\":\"100755\",\"type\":\"blob\"},\
+         {\"path\":\"demo/file-link\",\"mode\":\"120000\",\"type\":\"blob\"},\
          {\"path\":\"demo/avocado.yaml\",\"mode\":\"100644\",\"type\":\"blob\"},\
          {\"path\":\"demo/sub/inner.txt\",\"mode\":\"100644\",\"type\":\"blob\"},\
          {\"path\":\"other/elsewhere\",\"mode\":\"100644\",\"type\":\"blob\"},\
          {\"path\":\"demo\",\"mode\":\"040000\",\"type\":\"tree\"}]}",
     );
-    // The submodule: a file, an executable, a directory, and a nested
+    // The submodule: a file, an executable, two links, a directory, and a nested
     // submodule that GitHub reports as a size-0 `file` pointing at another repo.
     stub.route(
         "/repos/other/vend/contents",
         200,
         &format!(
-            "[{},{},{},{}]",
+            "[{},{},{},{},{},{},{}]",
             dir_entry("vend.txt", "file", Some(&format!("{base}/raw/vend.txt"))),
             dir_entry("tool.sh", "file", Some(&format!("{base}/raw/tool.sh"))),
+            dir_entry("up", "file", Some(&format!("{base}/raw/up"))),
+            dir_entry("out", "file", Some(&format!("{base}/raw/out"))),
+            dir_entry("abs", "symlink", Some(&format!("{base}/raw/abs"))),
             dir_entry("dd", "dir", None),
             "{\"path\":\"deep\",\"type\":\"file\",\"size\":0,\"download_url\":null,\
              \"git_url\":\"https://api.github.com/repos/third/deep/git/trees/beef02\"}"
@@ -1444,10 +1458,15 @@ fn demo_reference(stub: &Stub, supported: &str) {
     );
     stub.route("/raw/vend.txt", 200, "vendored\n");
     stub.route("/raw/tool.sh", 200, "#!/bin/sh\n");
+    stub.route("/raw/up", 200, "../run.sh");
+    stub.route("/raw/out", 200, "../../outside");
     stub.route(
         "/repos/other/vend/git/trees/cafe01",
         200,
-        "{\"tree\":[{\"path\":\"tool.sh\",\"mode\":\"100755\",\"type\":\"blob\"}]}",
+        "{\"tree\":[\
+         {\"path\":\"tool.sh\",\"mode\":\"100755\",\"type\":\"blob\"},\
+         {\"path\":\"up\",\"mode\":\"120000\",\"type\":\"blob\"},\
+         {\"path\":\"out\",\"mode\":\"120000\",\"type\":\"blob\"}]}",
     );
     stub.route(
         "/repos/other/vend/contents/dd",
@@ -1512,7 +1531,30 @@ fn init_from_a_reference_downloads_files_directories_and_submodules_with_their_m
         std::fs::read_to_string(p.join("vendor/deep/bottom.txt")).unwrap(),
         "bottom\n"
     );
-    assert!(!p.join("link").exists(), "symlink entries are skipped");
+    for (link, target) in [
+        ("link", "sub"),
+        ("file-link", "sub/inner.txt"),
+        ("vendor/up", "../run.sh"),
+    ] {
+        assert_eq!(std::fs::read_link(p.join(link)).unwrap(), Path::new(target));
+    }
+    assert!(
+        !p.join("vendor/out").is_symlink(),
+        "leads out of the project"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("vendor/out")).unwrap(),
+        "../../outside"
+    );
+    assert!(p.join("abs").symlink_metadata().is_err());
+    assert!(p.join("vendor/abs").symlink_metadata().is_err());
+    let se = stderr(&out);
+    assert_eq!(se.matches("Warning:").count(), 3, "{se}");
+    assert!(se.contains("vendor/out' as a regular file"), "{se}");
+    assert!(
+        se.contains("abs' -> '/usr/lib/foo.service': it may lead outside"),
+        "{se}"
+    );
 
     assert_eq!(mode(&p.join("run.sh")), 0o755, "100755 in the tree");
     assert_eq!(mode(&p.join("avocado.yaml")), 0o644, "100644 in the tree");
@@ -1791,6 +1833,8 @@ fn init_from_a_reference_leaves_files_non_executable_when_the_mode_tree_is_unava
     let (out, dir) = init_via(&stub, &["--reference", "demo"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     assert_eq!(mode(&dir.path().join("run.sh")), 0o644);
+    assert!(dir.path().join("link").is_symlink(), "typed `symlink`");
+    assert!(!dir.path().join("file-link").is_symlink(), "typed `file`");
 }
 
 #[test]

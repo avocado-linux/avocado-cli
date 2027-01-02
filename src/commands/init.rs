@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::include_str;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::utils::output_format::{
@@ -14,6 +14,7 @@ const GITHUB_API_BASE: &str = "https://api.github.com";
 const REPO_OWNER: &str = "avocado-linux";
 const REPO_NAME: &str = "references";
 const REPO_BRANCH: &str = "main";
+const SYMLINK_MODE: &str = "120000";
 
 /// GitHub API response structure for directory contents
 #[derive(serde::Deserialize, Debug)]
@@ -30,6 +31,34 @@ struct GitHubContent {
     size: Option<u64>,
     /// The git URL - for submodules this points to the submodule repo's tree
     git_url: Option<String>,
+}
+
+impl GitHubContent {
+    /// GitHub lists a link to a directory as `symlink` and a link to a file as `file`.
+    fn mode<'a>(&self, modes: &'a HashMap<String, String>, path: &str) -> Option<&'a str> {
+        if self.is_listed_as_symlink() {
+            return Some(SYMLINK_MODE);
+        }
+        modes.get(path).map(String::as_str)
+    }
+
+    fn is_listed_as_symlink(&self) -> bool {
+        self.item_type == "symlink"
+    }
+
+    fn download_url_for_mode(&self, mode: Option<&str>) -> Result<Option<&str>> {
+        if mode == Some(SYMLINK_MODE) {
+            return self
+                .download_url
+                .as_deref()
+                .map(Some)
+                .with_context(|| format!("Missing download URL for symlink '{}'", self.path));
+        }
+        Ok(self
+            .download_url
+            .as_deref()
+            .filter(|_| self.item_type == "file"))
+    }
 }
 
 /// GitHub Git Trees API response structure
@@ -278,7 +307,7 @@ impl InitCommand {
             .with_context(|| format!("Failed to fetch tree from {url}"))?;
 
         if !response.status().is_success() {
-            // Return empty map if we can't fetch the tree - files will just not have execute bits
+            // Fall back to plain files when the tree API is unavailable.
             return Ok(HashMap::new());
         }
 
@@ -317,7 +346,9 @@ impl InitCommand {
     /// # Arguments
     /// * `download_url` - The URL to download the file from
     /// * `dest_path` - The destination path to save the file
-    /// * `is_executable` - Whether the file should have execute permissions
+    /// * `mode` - The Git tree mode, if available
+    /// * `project_root` - The directory the project is created in
+    /// * `listed_as_symlink` - Whether GitHub lists the item as a symlink
     ///
     /// # Returns
     /// * `Ok(())` if successful
@@ -325,7 +356,9 @@ impl InitCommand {
     async fn download_file(
         download_url: &str,
         dest_path: &Path,
-        is_executable: bool,
+        mode: Option<&str>,
+        project_root: &Path,
+        listed_as_symlink: bool,
     ) -> Result<()> {
         let client = reqwest::Client::builder()
             .user_agent("avocado-cli")
@@ -352,26 +385,145 @@ impl InitCommand {
                 .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
         }
 
-        fs::write(dest_path, &content)
+        Self::write_downloaded_file(dest_path, &content, mode, project_root, listed_as_symlink)
+    }
+
+    fn write_downloaded_file(
+        dest_path: &Path,
+        content: &[u8],
+        mode: Option<&str>,
+        project_root: &Path,
+        listed_as_symlink: bool,
+    ) -> Result<()> {
+        if mode == Some(SYMLINK_MODE) {
+            let path = dest_path.display();
+            anyhow::ensure!(!content.is_empty(), "Symlink '{path}' has an empty target");
+            anyhow::ensure!(
+                !content.contains(&0),
+                "Symlink '{path}' has a NUL byte in its target"
+            );
+
+            let Err(reason) = Self::create_symlink(dest_path, content, project_root) else {
+                return Ok(());
+            };
+            // Earlier releases skipped these, and wrote the rest as regular files.
+            if listed_as_symlink {
+                let target = String::from_utf8_lossy(content);
+                let target = target.escape_debug();
+                eprintln!("Warning: Skipping symlink '{path}' -> '{target}': {reason}");
+                return Ok(());
+            }
+            eprintln!("Warning: Writing symlink '{path}' as a regular file: {reason}");
+        }
+
+        Self::remove_destination_symlink(dest_path)?;
+        fs::write(dest_path, content)
             .with_context(|| format!("Failed to write file '{}'", dest_path.display()))?;
 
-        // Set executable permissions on Unix if the file should be executable
         #[cfg(unix)]
-        if is_executable {
+        if mode == Some("100755") {
             let mut perms = fs::metadata(dest_path)
                 .with_context(|| format!("Failed to get metadata for '{}'", dest_path.display()))?
                 .permissions();
-            // Add execute bits for owner, group, and others (respecting existing read bits)
+            // Add execute bits corresponding to existing read bits.
             let mode = perms.mode();
-            // Set execute bit for each read bit that's set (e.g., 0o644 -> 0o755)
-            let new_mode = mode | ((mode & 0o444) >> 2);
-            perms.set_mode(new_mode);
+            perms.set_mode(mode | ((mode & 0o444) >> 2));
             fs::set_permissions(dest_path, perms).with_context(|| {
                 format!("Failed to set permissions for '{}'", dest_path.display())
             })?;
         }
 
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn create_symlink(path: &Path, target: &[u8], project_root: &Path) -> std::io::Result<()> {
+        use std::io::Error;
+        use std::os::unix::ffi::OsStrExt;
+
+        let target = Path::new(std::ffi::OsStr::from_bytes(target));
+        let link = path.strip_prefix(project_root).map_err(Error::other)?;
+        if link.as_os_str().eq_ignore_ascii_case(".gitignore") {
+            return Err(Error::other("Git does not read a linked .gitignore"));
+        }
+        if !Self::link_stays_in_project(link, target) {
+            return Err(Error::other("it may lead outside the project"));
+        }
+        // Moved into place, so a failure leaves whatever is at `path` alone.
+        let staging = tempfile::tempdir_in(path.parent().unwrap_or(project_root))?;
+        let staged = staging.path().join("link");
+        symlink(target, &staged)?;
+        fs::rename(staged, path)
+    }
+
+    #[cfg(not(unix))]
+    fn create_symlink(_path: &Path, _target: &[u8], _project_root: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other(
+            "links are not supported on this platform",
+        ))
+    }
+
+    /// Commands write all over the project later, so no link may lead out of it.
+    /// `..` after a name is refused too: the name may be a link to somewhere shallower.
+    #[cfg(unix)]
+    fn link_stays_in_project(link: &Path, target: &Path) -> bool {
+        use std::path::Component;
+
+        // Overlay links are copied into `.avocado/` at another depth, so nothing may
+        // link to them there.
+        let in_scratch = |path: &Path| {
+            path.components()
+                .any(|part| part.as_os_str().eq_ignore_ascii_case(".avocado"))
+        };
+        if in_scratch(link) || in_scratch(target) {
+            return false;
+        }
+
+        let mut depth = link.components().count().saturating_sub(1);
+        let mut named = false;
+        target.components().all(|component| match component {
+            Component::CurDir => true,
+            Component::ParentDir if !named && depth > 0 => {
+                depth -= 1;
+                true
+            }
+            Component::Normal(_) => {
+                named = true;
+                true
+            }
+            _ => false,
+        })
+    }
+
+    fn remove_destination_symlink(path: &Path) -> Result<()> {
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to get metadata for '{}'", path.display()));
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileTypeExt;
+
+                if metadata.file_type().is_symlink_dir() {
+                    return fs::remove_dir(path)
+                        .with_context(|| format!("Failed to remove symlink '{}'", path.display()));
+                }
+            }
+            fs::remove_file(path)
+                .with_context(|| format!("Failed to remove symlink '{}'", path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn create_download_directory(path: &Path) -> Result<()> {
+        Self::remove_destination_symlink(path)?;
+        fs::create_dir_all(path)
+            .with_context(|| format!("Failed to create directory '{}'", path.display()))
     }
 
     /// Downloads the avocado.yaml file from a reference and returns its content.
@@ -516,7 +668,7 @@ impl InitCommand {
     /// * `repo_owner` - The repository owner
     /// * `repo_name` - The repository name
     /// * `git_ref` - The git ref (branch/commit) to fetch from
-    /// * `file_modes` - Optional map of file paths to their git modes
+    /// * `file_modes` - Map of file paths to their Git modes
     ///
     /// # Returns
     /// * `Ok(())` if successful
@@ -584,15 +736,14 @@ impl InitCommand {
                         if !is_json_output_active() {
                             println!("  Downloading submodule {relative_path} from {sub_owner}/{sub_repo}@{sha}...");
                         }
-                        fs::create_dir_all(&local_path).with_context(|| {
-                            format!("Failed to create directory '{}'", local_path.display())
-                        })?;
+                        Self::create_download_directory(&local_path)?;
                         Self::download_submodule_contents(
                             &sub_owner,
                             &sub_repo,
                             &sha,
                             "",
                             &local_path,
+                            local_base_path,
                         )
                         .await?;
                     } else if !is_json_output_active() {
@@ -601,40 +752,31 @@ impl InitCommand {
                         );
                     }
                 } else {
-                    match item.item_type.as_str() {
-                        "file" => {
-                            if let Some(ref download_url) = item.download_url {
-                                if !is_json_output_active() {
-                                    println!("  Downloading {relative_path}...");
-                                }
-                                // Check if this file should be executable based on its mode
-                                let is_executable = file_modes
-                                    .get(relative_path)
-                                    .map(|mode| mode == "100755")
-                                    .unwrap_or(false);
-                                Self::download_file(download_url, &local_path, is_executable)
-                                    .await?;
-                            }
+                    let mode = item.mode(file_modes, relative_path);
+                    if let Some(download_url) = item.download_url_for_mode(mode)? {
+                        if !is_json_output_active() {
+                            println!("  Downloading {relative_path}...");
                         }
-                        "dir" => {
-                            fs::create_dir_all(&local_path).with_context(|| {
-                                format!("Failed to create directory '{}'", local_path.display())
-                            })?;
-                            // Recursively download directory contents
-                            Self::download_reference_contents(
-                                reference_name,
-                                &item.path,
-                                local_base_path,
-                                repo_owner,
-                                repo_name,
-                                git_ref,
-                                file_modes,
-                            )
-                            .await?;
-                        }
-                        _ => {
-                            // Skip other types (symlinks, etc.)
-                        }
+                        Self::download_file(
+                            download_url,
+                            &local_path,
+                            mode,
+                            local_base_path,
+                            item.is_listed_as_symlink(),
+                        )
+                        .await?;
+                    } else if item.item_type == "dir" {
+                        Self::create_download_directory(&local_path)?;
+                        Self::download_reference_contents(
+                            reference_name,
+                            &item.path,
+                            local_base_path,
+                            repo_owner,
+                            repo_name,
+                            git_ref,
+                            file_modes,
+                        )
+                        .await?;
                     }
                 }
             }
@@ -741,6 +883,7 @@ impl InitCommand {
     /// * `git_ref` - The git ref (commit SHA) to fetch from
     /// * `path` - The path within the submodule repository (empty for root)
     /// * `local_path` - The local path to download to
+    /// * `project_root` - The directory the project is created in
     ///
     /// # Returns
     /// * `Ok(())` if successful
@@ -751,6 +894,7 @@ impl InitCommand {
         git_ref: &'a str,
         path: &'a str,
         local_path: &'a Path,
+        project_root: &'a Path,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             // Fetch file modes for the submodule
@@ -809,51 +953,39 @@ impl InitCommand {
                         if !is_json_output_active() {
                             println!("    Downloading nested submodule {item_name} from {sub_owner}/{sub_repo}@{sha}...");
                         }
-                        fs::create_dir_all(&item_local_path).with_context(|| {
-                            format!("Failed to create directory '{}'", item_local_path.display())
-                        })?;
+                        Self::create_download_directory(&item_local_path)?;
                         Self::download_submodule_contents(
                             &sub_owner,
                             &sub_repo,
                             &sha,
                             "",
                             &item_local_path,
+                            project_root,
                         )
                         .await?;
                     }
                 } else {
-                    match item.item_type.as_str() {
-                        "file" => {
-                            if let Some(ref download_url) = item.download_url {
-                                // Check if this file should be executable
-                                let is_executable = file_modes
-                                    .get(&item.path)
-                                    .or_else(|| file_modes.get(item_name))
-                                    .map(|mode| mode == "100755")
-                                    .unwrap_or(false);
-                                Self::download_file(download_url, &item_local_path, is_executable)
-                                    .await?;
-                            }
-                        }
-                        "dir" => {
-                            fs::create_dir_all(&item_local_path).with_context(|| {
-                                format!(
-                                    "Failed to create directory '{}'",
-                                    item_local_path.display()
-                                )
-                            })?;
-                            Self::download_submodule_contents(
-                                repo_owner,
-                                repo_name,
-                                git_ref,
-                                &item.path,
-                                &item_local_path,
-                            )
-                            .await?;
-                        }
-                        _ => {
-                            // Skip other types
-                        }
+                    let mode = item.mode(&file_modes, item_name);
+                    if let Some(download_url) = item.download_url_for_mode(mode)? {
+                        Self::download_file(
+                            download_url,
+                            &item_local_path,
+                            mode,
+                            project_root,
+                            item.is_listed_as_symlink(),
+                        )
+                        .await?;
+                    } else if item.item_type == "dir" {
+                        Self::create_download_directory(&item_local_path)?;
+                        Self::download_submodule_contents(
+                            repo_owner,
+                            repo_name,
+                            git_ref,
+                            &item.path,
+                            &item_local_path,
+                            project_root,
+                        )
+                        .await?;
                     }
                 }
             }
@@ -1036,7 +1168,7 @@ impl InitCommand {
                 ));
             }
 
-            // Fetch file modes for the reference directory to preserve execute permissions
+            // Fetch Git modes to preserve executable files and symlinks.
             let file_modes = Self::fetch_file_modes(
                 self.get_repo_owner(),
                 self.get_repo_name(),
@@ -1730,5 +1862,302 @@ mod tests {
             .map(|mode| mode == "100755")
             .unwrap_or(false);
         assert!(!is_executable, "avocado.yaml should not be executable");
+    }
+
+    #[test]
+    fn test_download_url_for_mode_requires_a_url_for_symlinks() {
+        let item = |item_type: &str, url: Option<&str>| -> GitHubContent {
+            serde_json::from_value(serde_json::json!({
+                "name": "link", "path": "ref/link", "type": item_type, "download_url": url
+            }))
+            .unwrap()
+        };
+        let url = Some("https://example.com/link");
+
+        for item_type in ["file", "symlink"] {
+            let link = item(item_type, url);
+            assert_eq!(link.download_url_for_mode(Some("120000")).unwrap(), url);
+        }
+        assert!(item("file", None)
+            .download_url_for_mode(Some("120000"))
+            .is_err());
+        assert_eq!(
+            item("file", url)
+                .download_url_for_mode(Some("100644"))
+                .unwrap(),
+            url
+        );
+        assert_eq!(item("dir", None).download_url_for_mode(None).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_downloaded_relative_symlink_preserves_target_bytes() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("link");
+        let target = b"././target \n";
+        fs::write(temp_dir.path().join("target \n"), b"contents").unwrap();
+
+        InitCommand::write_downloaded_file(&path, target, Some("120000"), temp_dir.path(), false)
+            .unwrap();
+
+        assert_eq!(
+            fs::read_link(&path).unwrap().as_os_str().as_encoded_bytes(),
+            target
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"contents");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_downloaded_dangling_symlink_replaces_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("link");
+        let target = b"missing-\xff";
+        fs::write(&path, b"old contents").unwrap();
+
+        InitCommand::write_downloaded_file(&path, target, Some("120000"), temp_dir.path(), false)
+            .unwrap();
+
+        assert_eq!(
+            fs::read_link(&path).unwrap().as_os_str().as_encoded_bytes(),
+            target
+        );
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_downloaded_symlink_replaces_link_without_touching_target() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("link");
+        let target = temp_dir.path().join("original");
+        fs::write(&target, b"original contents").unwrap();
+        symlink(&target, &path).unwrap();
+
+        InitCommand::write_downloaded_file(
+            &path,
+            b"new-target",
+            Some("120000"),
+            temp_dir.path(),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("new-target"));
+        assert_eq!(fs::read(&target).unwrap(), b"original contents");
+    }
+
+    #[test]
+    fn test_downloaded_symlink_rejects_invalid_targets() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("link");
+        fs::write(&path, b"original").unwrap();
+
+        for (target, message) in [
+            (b"".as_slice(), "empty target"),
+            (b"target\0suffix".as_slice(), "NUL byte"),
+        ] {
+            let err = InitCommand::write_downloaded_file(
+                &path,
+                target,
+                Some("120000"),
+                temp_dir.path(),
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(message), "{err}");
+            assert!(err.contains(&*path.to_string_lossy()), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_downloaded_file_mode_controls_link_and_execute_bits() {
+        let temp_dir = TempDir::new().unwrap();
+        for mode in [None, Some("100644"), Some("100755"), Some("120000")] {
+            let path = temp_dir.path().join(mode.unwrap_or("unknown"));
+            fs::write(&path, b"original").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+            InitCommand::write_downloaded_file(&path, b"target", mode, temp_dir.path(), false)
+                .unwrap();
+
+            let metadata = path.symlink_metadata().unwrap();
+            if mode == Some("120000") {
+                assert!(metadata.file_type().is_symlink());
+            } else {
+                assert!(metadata.is_file());
+                assert_eq!(fs::read(&path).unwrap(), b"target");
+                let expected = if mode == Some("100755") { 0o750 } else { 0o640 };
+                assert_eq!(metadata.permissions().mode() & 0o777, expected);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_downloaded_file_and_directory_replace_existing_links() {
+        let temp_dir = TempDir::new().unwrap();
+        let file = temp_dir.path().join("file");
+        let dir = temp_dir.path().join("dir");
+        let target_file = temp_dir.path().join("target-file");
+        let target_dir = temp_dir.path().join("target-dir");
+        fs::write(&target_file, b"original").unwrap();
+        fs::create_dir(&target_dir).unwrap();
+        symlink(&target_file, &file).unwrap();
+        symlink(&target_dir, &dir).unwrap();
+
+        InitCommand::write_downloaded_file(&file, b"new file", None, temp_dir.path(), false)
+            .unwrap();
+        InitCommand::create_download_directory(&dir).unwrap();
+
+        assert!(file.symlink_metadata().unwrap().is_file());
+        assert!(dir.symlink_metadata().unwrap().is_dir());
+        assert_eq!(fs::read(&file).unwrap(), b"new file");
+        assert_eq!(fs::read(&target_file).unwrap(), b"original");
+    }
+
+    #[test]
+    fn test_item_mode_trusts_the_symlink_type_without_file_modes() {
+        let item = |item_type: &str| -> GitHubContent {
+            serde_json::from_value(serde_json::json!({
+                "name": "link", "path": "ref/link", "type": item_type
+            }))
+            .unwrap()
+        };
+        let modes = HashMap::from([("link".to_string(), "100755".to_string())]);
+
+        assert_eq!(
+            item("symlink").mode(&HashMap::new(), "link"),
+            Some("120000")
+        );
+        assert_eq!(item("file").mode(&HashMap::new(), "link"), None);
+        assert_eq!(item("file").mode(&modes, "link"), Some("100755"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinks_are_created_only_inside_the_project() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("project");
+
+        for (link, target, kept) in [
+            ("link", "file", true),
+            ("link", "./dir/file", true),
+            ("a/b/link", "../../file", true),
+            ("a/b/link", "../c/file", true),
+            ("link", "../file", false),
+            ("a/b/link", "../../../file", false),
+            ("a/b/link", "other/../../../file", false),
+            ("link", "/etc/hosts", false),
+            (".Avocado/link", "file", false),
+            (".gitignore", "file", false),
+            ("a/.gitignore", "file", true),
+            (
+                "avocado.lock.tmp",
+                ".avocado/overlay-staging/rootfs/x",
+                false,
+            ),
+        ] {
+            let path = root.join(link);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+            InitCommand::write_downloaded_file(
+                &path,
+                target.as_bytes(),
+                Some("120000"),
+                &root,
+                false,
+            )
+            .unwrap();
+
+            let metadata = path.symlink_metadata().unwrap();
+            assert_eq!(metadata.is_symlink(), kept, "{link} -> {target}");
+            if kept {
+                assert_eq!(fs::read_link(&path).unwrap(), Path::new(target));
+            } else {
+                assert_eq!(fs::read(&path).unwrap(), target.as_bytes());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_refused_links_listed_as_symlinks_are_skipped() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        fs::write(root.join("kept"), b"mine").unwrap();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("dir/file"), b"mine").unwrap();
+
+        // Allowed, but longer than any PATH_MAX, so creating the link fails.
+        let too_long = "a".repeat(8192);
+
+        for (link, target) in [
+            ("absolute", "/usr/lib/systemd/system/foo.service"),
+            ("kept", "/etc/hosts"),
+            ("kept", too_long.as_str()),
+            ("dir", "other"),
+            (".gitignore", "other"),
+        ] {
+            InitCommand::write_downloaded_file(
+                &root.join(link),
+                target.as_bytes(),
+                Some("120000"),
+                root,
+                true,
+            )
+            .unwrap();
+        }
+
+        assert!(root.join("absolute").symlink_metadata().is_err());
+        assert!(root.join(".gitignore").symlink_metadata().is_err());
+        assert_eq!(fs::read(root.join("kept")).unwrap(), b"mine");
+        assert_eq!(fs::read(root.join("dir/file")).unwrap(), b"mine");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2, "no staging left");
+    }
+
+    // Lexically `a/b/up/../..` is the project root, but `up` leads to `a`.
+    #[cfg(unix)]
+    #[test]
+    fn test_chained_symlinks_cannot_leave_the_project() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("project");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        let write = |link: &str, target: &[u8]| {
+            InitCommand::write_downloaded_file(
+                &root.join(link),
+                target,
+                Some("120000"),
+                &root,
+                false,
+            )
+            .unwrap()
+        };
+
+        write("a/b/up", b"../../a");
+        write("a/b/out", b"up/../../outside");
+
+        assert!(root.join("a/b/up").is_symlink());
+        assert!(!root.join("a/b/out").is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_that_cannot_be_created_becomes_a_regular_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("link");
+        fs::write(&path, b"old").unwrap();
+        // Longer than any supported PATH_MAX, so symlink() fails.
+        let target = vec![b'a'; 8192];
+
+        InitCommand::write_downloaded_file(&path, &target, Some("120000"), temp_dir.path(), false)
+            .unwrap();
+
+        assert!(path.symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read(&path).unwrap(), target);
     }
 }
