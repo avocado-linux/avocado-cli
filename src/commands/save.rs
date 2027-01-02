@@ -8,7 +8,7 @@ use gzp::ZWriter;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -155,6 +155,98 @@ impl SaveCommand {
     }
 }
 
+/// Add `.avocado/`, without the overlay staging that `load` discards. Its links
+/// belong to a target rootfs and may not resolve on the host.
+fn append_avocado_dir<W: Write>(
+    tar: &mut tar::Builder<W>,
+    name: &Path,
+    dir: &Path,
+    output: &Path,
+) -> Result<()> {
+    tar.append_dir(name, dir)?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let (path, file_name) = (entry.path(), entry.file_name());
+        if file_name == "overlay-staging" || is_output(&path, output) {
+            continue;
+        }
+        if path.is_dir() {
+            tar.append_dir_all(name.join(file_name), &path)?;
+        } else {
+            append_file(tar, &name.join(file_name), &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Add a source directory. Links are followed, because older releases can't load
+/// a linked directory and Windows can't load any link. Only a link that can't be
+/// followed stays one: it dangles, or leads back to a directory in `parents`.
+/// `output` is the archive being written, which would otherwise grow forever.
+fn append_src_dir<W: Write>(
+    tar: &mut tar::Builder<W>,
+    name: &Path,
+    dir: &Path,
+    parents: &mut Vec<PathBuf>,
+    output: &Path,
+) -> Result<()> {
+    tar.append_dir(name, dir)?;
+    // A very long path can be read but not canonicalized.
+    parents.push(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+    // Collected first, so no directory handle stays open while descending.
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        entries.push((entry.path(), entry.file_name(), entry.file_type()?));
+    }
+    for (path, file_name, file_type) in entries {
+        if is_output(&path, output) {
+            continue;
+        }
+        let entry_name = name.join(&file_name);
+        let stays_link = file_type.is_symlink()
+            && match fs::metadata(&path) {
+                Ok(_) => path
+                    .canonicalize()
+                    .is_ok_and(|target| parents.contains(&target)),
+                Err(err) => err.kind() != std::io::ErrorKind::PermissionDenied,
+            };
+        if stays_link {
+            tar.follow_symlinks(false);
+            let added = tar.append_path_with_name(&path, &entry_name);
+            tar.follow_symlinks(true);
+            added?;
+        } else if !path.is_dir() {
+            append_file(tar, &entry_name, &path)?;
+        } else if parents.len() == 1 && file_name == ".avocado" {
+            append_avocado_dir(tar, &entry_name, &path, output)?;
+        } else {
+            append_src_dir(tar, &entry_name, &path, parents, output)?;
+        }
+    }
+    parents.pop();
+    Ok(())
+}
+
+fn is_output(path: &Path, output: &Path) -> bool {
+    path.file_name() == output.file_name() && path.canonicalize().is_ok_and(|p| p == output)
+}
+
+/// Like `append_path_with_name`, which stores a device or FIFO under its own path.
+fn append_file<W: Write>(tar: &mut tar::Builder<W>, name: &Path, path: &Path) -> Result<()> {
+    let metadata =
+        fs::metadata(path).with_context(|| format!("Failed to archive {}", path.display()))?;
+    if metadata.is_file() {
+        tar.append_path_with_name(path, name)?;
+    } else {
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&metadata);
+        header.set_size(0);
+        tar.append_data(&mut header, name, std::io::empty())?;
+    }
+    Ok(())
+}
+
 fn build_save_archive(
     output_path: &Path,
     config_path: &Path,
@@ -166,6 +258,9 @@ fn build_save_archive(
 ) -> Result<()> {
     let file = File::create(output_path)
         .with_context(|| format!("Failed to create {}", output_path.display()))?;
+    let output = output_path
+        .canonicalize()
+        .unwrap_or_else(|_| output_path.to_path_buf());
     let encoder: ParCompress<'static, Gzip, File> = ParCompressBuilder::new()
         .num_threads(num_cpus::get())
         .map_err(|e| anyhow::anyhow!("Failed to configure parallel compression: {e}"))?
@@ -221,7 +316,8 @@ fn build_save_archive(
 
     let avocado_dir = config_dir.join(".avocado");
     if avocado_dir.is_dir() {
-        tar.append_dir_all(format!("{ARCHIVE_PREFIX}/config/.avocado"), &avocado_dir)?;
+        let name = format!("{ARCHIVE_PREFIX}/config/.avocado");
+        append_avocado_dir(&mut tar, Path::new(&name), &avocado_dir, &output)?;
     }
 
     // 3b. Add the top-level avocado.lock (relocated out of .avocado/) if present.
@@ -240,7 +336,14 @@ fn build_save_archive(
         );
         pb.set_message("Packing src_dir...");
         pb.enable_steady_tick(std::time::Duration::from_millis(100));
-        tar.append_dir_all(format!("{ARCHIVE_PREFIX}/src"), src_dir)?;
+        let name = format!("{ARCHIVE_PREFIX}/src");
+        append_src_dir(
+            &mut tar,
+            Path::new(&name),
+            src_dir,
+            &mut Vec::new(),
+            &output,
+        )?;
         pb.finish_and_clear();
     }
 

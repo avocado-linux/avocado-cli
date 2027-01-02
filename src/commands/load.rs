@@ -920,6 +920,42 @@ mod tests {
         assert!(calls.contains("volume rm avo-previous\n"), "{calls}");
     }
 
+    /// `save` in 1.3.0 and earlier archived overlay staging, device nodes included.
+    #[test]
+    fn host_entries_from_older_archives_unpack_without_overlay_staging() {
+        let mut buf = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut buf);
+            let mut add = |kind: tar::EntryType, path: &str| {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(kind);
+                h.set_size(0);
+                h.set_mode(0o755);
+                tar.append_data(&mut h, path, std::io::empty()).unwrap();
+            };
+            for root in ["avocado-state/config", "avocado-state/src"] {
+                let staging = format!("{root}/.avocado/overlay-staging");
+                add(tar::EntryType::Directory, &staging);
+                add(tar::EntryType::Regular, &format!("{staging}/rt/app.conf"));
+                add(
+                    tar::EntryType::Char,
+                    &format!("{staging}/rt/masked.service"),
+                );
+                add(tar::EntryType::Regular, &format!("{root}/.avocado/kept"));
+            }
+            tar.finish().unwrap();
+        }
+        let temp = TempDir::new().unwrap();
+
+        unpack_host_entries(&mut tar::Archive::new(&buf[..]), temp.path()).unwrap();
+
+        for root in ["avocado-state/config", "avocado-state/src"] {
+            let avocado = temp.path().join(root).join(".avocado");
+            assert!(avocado.join("kept").is_file());
+            assert!(!avocado.join("overlay-staging").exists());
+        }
+    }
+
     /// A read-only directory in an included src_dir gets its mode only after
     /// its children are written, as `Archive::unpack` does; unpacking entry by
     /// entry applied 0555 first and the child failed with Permission denied.

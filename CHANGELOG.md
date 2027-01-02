@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `avocado init --reference` preserves symbolic links in references and their submodules on Unix. `init` prints a warning for a link it can't create, such as on Windows, or won't create because it leads outside the project.
+- `avocado save --include-src` no longer fails on links that dangle or lead back to a parent directory. It saves those as links, and still saves the content behind every other link. `avocado save` also leaves out generated overlay staging, which `avocado load` already discards. An archive written inside the project no longer includes itself, which could fill the disk.
 
 ## [1.3.0] - 2026-12-18
 
